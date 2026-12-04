@@ -1,0 +1,24 @@
+# Dependencies & TypeScript build cache
+node_modules/
+*.tsbuildinfo
+
+# Build & release artifacts (publish via GitHub Releases / GitHub Pages)
+dist/
+release/
+build_exe_tmp/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Logs
+npm-debug.log*
+*.log
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
