@@ -44,7 +44,7 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
 
 export async function downloadTextFile(
   content: string,
-  suggestedName = 'easing-output.txt'
+  suggestedName = 'regular text output.txt'
 ): Promise<{ saved: boolean; path?: string; cancelled?: boolean }> {
   // Use native Windows Save Dialog when running inside PyWebView desktop executable
   if (window.pywebview?.api?.save_text_file) {

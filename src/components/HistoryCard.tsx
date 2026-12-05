@@ -1,13 +1,24 @@
 import React from 'react';
-import { Clock, RotateCcw, Trash2, X } from 'lucide-react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  CheckCircle2,
+  Clock,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { GeneratorConfig } from '../core/generator';
 import { UI_TEXT } from '../config/uiText';
+
+export type HistoryEntryStatus = 'ok' | 'warn' | 'error';
 
 export interface HistoryEntry {
   id: string;
   timestamp: string;
   summary: string;
   charCount: number;
+  status: HistoryEntryStatus;
+  statusTitle?: string;
   outputText: string;
   config: GeneratorConfig;
 }
@@ -71,11 +82,34 @@ const HistoryCardInner: React.FC<HistoryCardProps> = ({
                     <Clock size={11} />
                     <span>{item.timestamp}</span>
                   </span>
-                  <span className="history-meta">
-                    {item.summary} · {item.charCount}
+                  <span className="history-meta" title={item.summary}>
+                    {item.summary}
                   </span>
-                  <span className="history-reload-tag" aria-hidden="true">
-                    <RotateCcw size={11} />
+                  <span
+                    className={`history-status-icon status-${item.status}`}
+                    title={
+                      item.statusTitle ??
+                      (item.status === 'error'
+                        ? '存在报错'
+                        : item.status === 'warn'
+                        ? '存在警告'
+                        : '无报错')
+                    }
+                    aria-label={
+                      item.status === 'error'
+                        ? '存在报错'
+                        : item.status === 'warn'
+                        ? '存在警告'
+                        : '正常'
+                    }
+                  >
+                    {item.status === 'error' ? (
+                      <AlertCircle size={13} />
+                    ) : item.status === 'warn' ? (
+                      <AlertTriangle size={13} />
+                    ) : (
+                      <CheckCircle2 size={13} />
+                    )}
                   </span>
                   <button
                     type="button"

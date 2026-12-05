@@ -1,0 +1,78 @@
+name: Build and Publish Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build single-file web bundle
+        run: npm run build
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install desktop packaging dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pywebview pyinstaller pillow
+
+      - name: Build standalone Windows EXE and HTML
+        env:
+          PYTHONUTF8: '1'
+          PYTHONIOENCODING: 'utf-8'
+        run: python desktop/build_exe.py
+
+      - name: Prepare release assets and notes
+        shell: pwsh
+        run: |
+          $html = Get-ChildItem -Path "release" -Filter "*.html" | Select-Object -First 1
+          $exe  = Get-ChildItem -Path "release" -Filter "*.exe"  | Select-Object -First 1
+          if (-not $html -or -not $exe) {
+            throw "Expected .html and .exe artifacts in release/ directory"
+          }
+          New-Item -ItemType Directory -Path "release_assets" -Force | Out-Null
+          Copy-Item $html.FullName "release_assets/Regular-Text-Generator.html" -Force
+          Copy-Item $exe.FullName  "release_assets/Regular-Text-Generator.exe"  -Force
+
+          $tag = $env:GITHUB_REF_NAME
+          $notes = git tag -l --format="%(contents)" $tag
+          if ([string]::IsNullOrWhiteSpace(($notes -join "`n"))) {
+            $notes = "Release $tag"
+          }
+          [System.IO.File]::WriteAllText(
+            "release_notes.md",
+            ($notes -join "`n"),
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.ref_name }}
+          body_path: release_notes.md
+          files: |
+            release_assets/Regular-Text-Generator.exe
+            release_assets/Regular-Text-Generator.html

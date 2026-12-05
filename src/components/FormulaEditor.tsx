@@ -1,5 +1,5 @@
 import React, { useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronUp } from 'lucide-react';
+import { Check, ChevronDown, ChevronUp } from 'lucide-react';
 import {
   FORMULA_EXTRA_ITEMS,
   FORMULA_QUICK_ITEMS,
@@ -8,10 +8,22 @@ import {
   MATH_FUNCTIONS,
 } from '../core/mathExpr';
 import { UI_TEXT } from '../config/uiText';
+import { playTap, playToggle } from '../utils/sound';
 
 interface FormulaEditorProps {
+  /** Left prefix variable name, e.g. 'y', 'y1', 'R', 'G', 'B' */
+  prefixName?: string;
+  /** CSS class for prefix color ('formula-prefix-y' | 'formula-prefix-r' | 'formula-prefix-g' | 'formula-prefix-b') */
+  prefixColorClass?: string;
+  /** Variable names allowed in this expression (e.g. ['x1', 'x2'] or ['G', 'B']) */
+  availableVars?: string[];
+  /** Optional RGB hex-base toggle */
+  showHexToggle?: boolean;
+  hexMode?: boolean;
+  onHexModeChange?: (next: boolean) => void;
   value: string;
   error?: string;
+  placeholder?: string;
   onChange: (next: string) => void;
 }
 
@@ -23,12 +35,20 @@ interface HighlightSpan {
   cls: string;
 }
 
-/**
- * Tokenize expression for syntax coloring.
- * - `forButton === false` (input box): operators/parens are muted gray (`fn-hl-op`)
- * - `forButton === true` (quick buttons): operators/parens are crisp white (`fn-hl-btn-op`)
- */
-function tokenizeForHighlight(src: string, forButton: boolean): HighlightSpan[] {
+function getVarHighlightClass(name: string): string {
+  if (name === 'R') return 'fn-hl-r';
+  if (name === 'G') return 'fn-hl-g';
+  if (name === 'B') return 'fn-hl-b';
+  return 'fn-hl-var';
+}
+
+function tokenizeForHighlight(
+  src: string,
+  forButton: boolean,
+  varSet: Set<string>,
+  caseSensitiveVars: boolean,
+  hexMode: boolean
+): HighlightSpan[] {
   if (!src) return [];
   const spans: HighlightSpan[] = [];
   const regex = /([a-zA-Z_][a-zA-Z0-9_]*)|(\d+(?:\.\d+)?)|([+\-*/%^(),])|(\s+)|(.)/g;
@@ -38,12 +58,15 @@ function tokenizeForHighlight(src: string, forButton: boolean): HighlightSpan[] 
     const [full, ident, num, op] = match;
     if (ident) {
       const lower = ident.toLowerCase();
+      const lookup = caseSensitiveVars ? ident : lower;
       if (FN_SET.has(lower)) {
         spans.push({ text: full, cls: 'fn-hl-func' });
-      } else if (lower === 'x' || lower === 't') {
-        spans.push({ text: full, cls: 'fn-hl-var' });
+      } else if (varSet.has(lookup)) {
+        spans.push({ text: full, cls: getVarHighlightClass(lookup) });
       } else if (CONST_SET.has(lower)) {
         spans.push({ text: full, cls: 'fn-hl-const' });
+      } else if (hexMode && /^[0-9a-fA-F]+$/.test(ident)) {
+        spans.push({ text: full, cls: 'fn-hl-num' });
       } else {
         spans.push({ text: full, cls: 'fn-hl-plain' });
       }
@@ -59,8 +82,15 @@ function tokenizeForHighlight(src: string, forButton: boolean): HighlightSpan[] 
 }
 
 export const FormulaEditor: React.FC<FormulaEditorProps> = ({
+  prefixName = 'y',
+  prefixColorClass = 'formula-prefix-y',
+  availableVars = ['x'],
+  showHexToggle = false,
+  hexMode = false,
+  onHexModeChange,
   value,
   error,
+  placeholder,
   onChange,
 }) => {
   const inputRef = useRef<HTMLInputElement>(null);
@@ -70,7 +100,18 @@ export const FormulaEditor: React.FC<FormulaEditorProps> = ({
     null
   );
 
-  const spans = useMemo(() => tokenizeForHighlight(value, false), [value]);
+  const isRgbFormula = showHexToggle;
+  const varSet = useMemo(() => {
+    const list = isRgbFormula
+      ? [...availableVars, 't']
+      : [...availableVars.map((v) => v.toLowerCase()), 't'];
+    return new Set(list);
+  }, [availableVars, isRgbFormula]);
+
+  const spans = useMemo(
+    () => tokenizeForHighlight(value, false, varSet, isRgbFormula, hexMode),
+    [value, varSet, isRgbFormula, hexMode]
+  );
 
   const syncScroll = () => {
     if (inputRef.current && backdropRef.current) {
@@ -78,18 +119,19 @@ export const FormulaEditor: React.FC<FormulaEditorProps> = ({
     }
   };
 
-  const handleQuickInsert = (item: FormulaQuickItem) => {
+  const insertRaw = (insert: string, cursorBack = 0) => {
+    playTap();
     const input = inputRef.current;
     if (!input) {
-      onChange(value + item.insert);
+      onChange(value + insert);
       return;
     }
     const start = input.selectionStart ?? value.length;
     const end = input.selectionEnd ?? value.length;
-    const nextVal = value.slice(0, start) + item.insert + value.slice(end);
+    const nextVal = value.slice(0, start) + insert + value.slice(end);
     onChange(nextVal);
 
-    const nextCaret = start + item.insert.length - (item.cursorBack ?? 0);
+    const nextCaret = start + insert.length - cursorBack;
     requestAnimationFrame(() => {
       input.focus();
       input.setSelectionRange(nextCaret, nextCaret);
@@ -98,7 +140,7 @@ export const FormulaEditor: React.FC<FormulaEditorProps> = ({
   };
 
   const renderQuickButton = (item: FormulaQuickItem) => {
-    const labelSpans = tokenizeForHighlight(item.label, true);
+    const labelSpans = tokenizeForHighlight(item.label, true, varSet, isRgbFormula, hexMode);
     const hasDoc = Boolean(item.syntax && item.desc);
     return (
       <button
@@ -114,7 +156,7 @@ export const FormulaEditor: React.FC<FormulaEditorProps> = ({
           }
         }}
         onMouseLeave={() => setHoveredDoc(null)}
-        onClick={() => handleQuickInsert(item)}
+        onClick={() => insertRaw(item.insert, item.cursorBack ?? 0)}
       >
         {labelSpans.map((s, idx) => (
           <span key={idx} className={s.cls}>
@@ -129,7 +171,7 @@ export const FormulaEditor: React.FC<FormulaEditorProps> = ({
     <div className="formula-editor-block">
       <div className="formula-input-row">
         <span className="formula-prefix">
-          <span className="formula-prefix-y">y</span>
+          <span className={prefixColorClass}>{prefixName}</span>
           <span className="formula-prefix-eq"> =</span>
         </span>
         <div className={`formula-input-shell ${error ? 'input-error' : ''}`}>
@@ -142,13 +184,13 @@ export const FormulaEditor: React.FC<FormulaEditorProps> = ({
               ))
             ) : (
               <span className="formula-placeholder">
-                {UI_TEXT.config.formulaPlaceholder}
+                {placeholder ?? UI_TEXT.config.formulaPlaceholder}
               </span>
             )}
           </div>
           <input
             ref={inputRef}
-            id="input-y-formula"
+            id={`input-formula-${prefixName}`}
             type="text"
             className="formula-native-input"
             value={value}
@@ -158,11 +200,29 @@ export const FormulaEditor: React.FC<FormulaEditorProps> = ({
             onScroll={syncScroll}
           />
         </div>
+
+        {/* Optional independent Hexadecimal base checkbox for RGB channel formulas */}
+        {showHexToggle && onHexModeChange && (
+          <label className="preserve-check compact-hex-check" title="开启后表达式中数字按十六进制解析，关闭则按十进制解析">
+            <input
+              type="checkbox"
+              checked={hexMode}
+              onChange={(e) => {
+                playToggle(e.target.checked);
+                onHexModeChange(e.target.checked);
+              }}
+            />
+            <span className="preserve-check-box" aria-hidden="true">
+              {hexMode && <Check size={11} strokeWidth={3} />}
+            </span>
+            <span className="preserve-check-label">16进制</span>
+          </label>
+        )}
       </div>
 
       {error && <div className="error-hint">{error}</div>}
 
-      {/* Quick Functions & Expandable Full Reference Buttons */}
+      {/* Quick Variable Chips (for multi-x or RGB channels) + Math Function Buttons */}
       <div className="formula-quick-wrap">
         {hoveredDoc && (
           <div className="formula-doc-tooltip" role="tooltip">
@@ -173,6 +233,18 @@ export const FormulaEditor: React.FC<FormulaEditorProps> = ({
         )}
 
         <div className="formula-quick-row">
+          {availableVars.map((vName) => (
+            <button
+              key={`var-${vName}`}
+              type="button"
+              className="formula-quick-btn"
+              onMouseDown={(e) => e.preventDefault()}
+              onMouseEnter={() => setHoveredDoc(null)}
+              onClick={() => insertRaw(vName)}
+            >
+              <span className={getVarHighlightClass(vName)}>{vName}</span>
+            </button>
+          ))}
           {FORMULA_QUICK_ITEMS.map(renderQuickButton)}
           {expanded && FORMULA_EXTRA_ITEMS.map(renderQuickButton)}
           <button
@@ -180,7 +252,11 @@ export const FormulaEditor: React.FC<FormulaEditorProps> = ({
             className={`formula-expand-btn ${expanded ? 'active' : ''}`}
             onMouseDown={(e) => e.preventDefault()}
             onMouseEnter={() => setHoveredDoc(null)}
-            onClick={() => setExpanded((v) => !v)}
+            onClick={() => {
+              const next = !expanded;
+              playToggle(next);
+              setExpanded(next);
+            }}
           >
             <span>
               {expanded ? UI_TEXT.config.formulaCollapse : UI_TEXT.config.formulaExpand}

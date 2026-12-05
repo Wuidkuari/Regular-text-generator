@@ -21,26 +21,41 @@ import {
 } from '../easings/easings';
 import {
   CurveChannelConfig,
+  GeneratorConfig,
+  RgbAxis,
   SamplePoint,
-  TokenKey,
-  YMode,
+  compileRgbVariablePlan,
   evaluateChannelAt,
+  evaluateRgbAt,
   formatNumericValue,
+  getAllowedXVarNames,
+  getVariableMetas,
 } from '../core/generator';
 import { compileMathExpression } from '../core/mathExpr';
+import {
+  RGB_GRADIENT_ALGO_MAP,
+  interpolateRgbGradient,
+  rgb255ToHex,
+} from '../core/colorGradient';
 import { UI_TEXT } from '../config/uiText';
 import { copyTextToClipboard } from '../utils/platform';
+import {
+  playNodeAdd,
+  playSoftDelete,
+  playSuccess,
+  playTap,
+  playToggle,
+} from '../utils/sound';
 
 interface CurveCardProps {
-  activeChannel: TokenKey;
-  xChannel: CurveChannelConfig;
-  yChannel: CurveChannelConfig;
-  yMode: YMode;
-  yFormula: string;
-  precision: number;
+  config: GeneratorConfig;
   samples: SamplePoint[];
-  onAnchorsChange: (channel: TokenKey, next: BezierAnchor[]) => void;
-  onResetAnchors: (channel: TokenKey) => void;
+  onAnchorsChange: (
+    varId: string,
+    next: BezierAnchor[],
+    rgbAxis?: RgbAxis
+  ) => void;
+  onResetAnchors: (varId: string, rgbAxis?: RgbAxis) => void;
 }
 
 interface HoverState {
@@ -69,6 +84,12 @@ const CURVE_GRAD_STOPS: Array<{ t: number; rgb: [number, number, number] }> = [
   { t: 0.65, rgb: [236, 72, 153] },
   { t: 1.0, rgb: [244, 114, 182] },
 ];
+
+const RGB_AXIS_COLORS: Record<RgbAxis, { main: string; soft: string }> = {
+  R: { main: '#f87171', soft: 'rgba(248, 113, 113, 0.85)' },
+  G: { main: '#4ade80', soft: 'rgba(74, 222, 128, 0.85)' },
+  B: { main: '#60a5fa', soft: 'rgba(96, 165, 250, 0.85)' },
+};
 
 function sampleCurveGradientColor(tRaw: number): string {
   const t = Math.max(0, Math.min(1, tRaw));
@@ -117,10 +138,8 @@ function applyDragToAnchors(
   nextAnchors[idx] = updated;
 
   if (target.kind === 'anchor') {
-    const clampedY = Math.max(-5, Math.min(5, dataY));
-    updated.y = clampedY;
+    updated.y = dataY;
     if (isInterior) {
-      // Allow freely dragging interior anchor across [0.005, 0.995] past neighbor anchors, then re-sort by x
       updated.x = Math.max(0.005, Math.min(0.995, dataX));
       const start = nextAnchors[0];
       const end = nextAnchors[nextAnchors.length - 1];
@@ -129,9 +148,8 @@ function applyDragToAnchors(
     }
   } else if (target.kind === 'outHandle') {
     if (!hasNext) return anchors;
-    // Free dragging without blocking on neighboring anchor x
     const dx = Math.max(-1.5, Math.min(1.5, dataX - anchor.x));
-    const dy = Math.max(-5, Math.min(5, dataY - anchor.y));
+    const dy = dataY - anchor.y;
     updated.outHandle = { dx, dy };
 
     if (isInterior) {
@@ -150,9 +168,8 @@ function applyDragToAnchors(
     }
   } else if (target.kind === 'inHandle') {
     if (!hasPrev) return anchors;
-    // Free dragging without blocking on neighboring anchor x
     const dx = Math.max(-1.5, Math.min(1.5, dataX - anchor.x));
-    const dy = Math.max(-5, Math.min(5, dataY - anchor.y));
+    const dy = dataY - anchor.y;
     updated.inHandle = { dx, dy };
 
     if (isInterior) {
@@ -175,24 +192,64 @@ function applyDragToAnchors(
 }
 
 const CurveCardInner: React.FC<CurveCardProps> = ({
-  activeChannel,
-  xChannel,
-  yChannel,
-  yMode,
-  yFormula,
-  precision,
+  config,
   samples,
   onAnchorsChange,
   onResetAnchors,
 }) => {
-  const isFormulaView = activeChannel === 'y' && yMode === 'formula';
-  const channelCfg = activeChannel === 'x' ? xChannel : yChannel;
-  const easing = EASING_MAP[channelCfg.easingId] ?? EASINGS[0];
-  const useBezierEdit = !isFormulaView && channelCfg.useBezierEdit;
+  const variables = useMemo(() => getVariableMetas(config), [config]);
+  const activeMeta =
+    variables.find((v) => v.id === config.activeVarId) ?? variables[0];
 
-  // Local high-FPS draft state during active dragging so parent App / textarea aren't re-rendered at 1000Hz
+  const activeX =
+    activeMeta.category === 'x'
+      ? config.xVars.find((v) => v.id === activeMeta.id) ?? config.xVars[0]
+      : null;
+  const activeY =
+    activeMeta.category === 'y'
+      ? config.yVars.find((v) => v.id === activeMeta.id) ?? config.yVars[0]
+      : null;
+  const activeRgb =
+    activeMeta.category === 'rgb'
+      ? config.rgbVars.find((v) => v.id === activeMeta.id) ?? config.rgbVars[0]
+      : null;
+
+  const isRgbGradient = Boolean(activeRgb && activeRgb.rgbMode === 'gradient');
+  const isRgbGradientFormula = Boolean(
+    isRgbGradient && activeRgb && activeRgb.gradient.mode === 'formula'
+  );
+  const isRgbMerged = Boolean(
+    activeRgb && activeRgb.rgbMode === 'channels' && activeRgb.activeSub === 'merged'
+  );
+  const activeRgbAxis: RgbAxis | undefined =
+    activeRgb && activeRgb.rgbMode === 'channels' && activeRgb.activeSub !== 'merged'
+      ? activeRgb.activeSub
+      : undefined;
+  const activeRgbAxisCfg = activeRgb && activeRgbAxis ? activeRgb[activeRgbAxis] : null;
+
+  const isFormulaView = Boolean(
+    (activeY && activeY.mode === 'formula') ||
+      (activeRgbAxisCfg && activeRgbAxisCfg.mode === 'formula') ||
+      isRgbGradientFormula
+  );
+
+  const channelCfg: CurveChannelConfig | null = activeX
+    ? activeX.channel
+    : activeY && activeY.mode === 'curve'
+    ? activeY.channel
+    : isRgbGradient && !isRgbGradientFormula && activeRgb
+    ? activeRgb.gradient.channel
+    : activeRgbAxisCfg && activeRgbAxisCfg.mode === 'curve'
+    ? activeRgbAxisCfg.channel
+    : null;
+
+  const easing = channelCfg
+    ? EASING_MAP[channelCfg.easingId] ?? EASINGS[0]
+    : EASINGS[0];
+  const useBezierEdit = Boolean(channelCfg && channelCfg.useBezierEdit);
+
   const [draftAnchors, setDraftAnchors] = useState<BezierAnchor[] | null>(null);
-  const bezierAnchors = draftAnchors ?? channelCfg.bezierAnchors;
+  const bezierAnchors = draftAnchors ?? channelCfg?.bezierAnchors ?? [];
   const isDragging = draftAnchors !== null;
 
   const [isPlaying, setIsPlaying] = useState(false);
@@ -205,35 +262,50 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
   const scrubberRef = useRef<HTMLDivElement>(null);
   const isScrubbingRef = useRef(false);
 
-  // Refs for zero-teardown rAF-batched dragging
   const lockedYRangeRef = useRef<{ yMin: number; yMax: number } | null>(null);
   const dragRectRef = useRef<DOMRect | null>(null);
   const dragTargetRef = useRef<DragTarget | null>(null);
   const dragAnchorsRef = useRef<BezierAnchor[]>(bezierAnchors);
-  const pendingPointerRef = useRef<{ clientX: number; clientY: number; altKey: boolean } | null>(
-    null
-  );
+  const pendingPointerRef = useRef<{
+    clientX: number;
+    clientY: number;
+    altKey: boolean;
+  } | null>(null);
   const dragRafRef = useRef<number>(0);
-  const activeChannelRef = useRef<TokenKey>(activeChannel);
+
+  const activeVarIdRef = useRef(activeMeta.id);
+  const activeRgbAxisRef = useRef(activeRgbAxis);
   const onAnchorsChangeRef = useRef(onAnchorsChange);
 
-  activeChannelRef.current = activeChannel;
+  activeVarIdRef.current = activeMeta.id;
+  activeRgbAxisRef.current = activeRgbAxis;
   onAnchorsChangeRef.current = onAnchorsChange;
-  if (!isDragging) {
+
+  if (!isDragging && channelCfg) {
     dragAnchorsRef.current = channelCfg.bezierAnchors;
   }
 
-  const compiledFormula = useMemo(
-    () => (isFormulaView ? compileMathExpression(yFormula) : null),
-    [isFormulaView, yFormula]
-  );
+  // Compiled Y formula (when viewing Y in formula mode)
+  const compiledYFormula = useMemo(() => {
+    if (!activeY || activeY.mode !== 'formula') return null;
+    return compileMathExpression(activeY.formula, {
+      allowedVars: getAllowedXVarNames(config),
+      hexMode: false,
+      caseSensitiveVars: false,
+    });
+  }, [activeY, config]);
 
-  // Clear draft if channel switches
+  // Compiled RGB plan (when viewing any RGB variable)
+  const rgbPlan = useMemo(() => {
+    if (!activeRgb) return null;
+    return compileRgbVariablePlan(activeRgb);
+  }, [activeRgb]);
+
   useEffect(() => {
     setDraftAnchors(null);
     dragTargetRef.current = null;
     lockedYRangeRef.current = null;
-  }, [activeChannel, useBezierEdit]);
+  }, [activeMeta.id, activeRgb?.rgbMode, activeRgbAxis, useBezierEdit]);
 
   useEffect(() => {
     if (selectedAnchorId && !bezierAnchors.some((a) => a.id === selectedAnchorId)) {
@@ -241,7 +313,6 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
     }
   }, [bezierAnchors, selectedAnchorId]);
 
-  // Linear playback: uniform t from 0 -> 1 and stop cleanly at 1
   useEffect(() => {
     if (!isPlaying) return;
     let rafId = 0;
@@ -269,12 +340,11 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
   }, [isPlaying]);
 
   const handleTogglePlay = () => {
+    playTap();
     if (isPlaying) {
       setIsPlaying(false);
     } else {
-      if (playT >= 0.999) {
-        setPlayT(0);
-      }
+      if (playT >= 0.999) setPlayT(0);
       setIsPlaying(true);
     }
   };
@@ -295,9 +365,11 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
         const idx = bezierAnchors.findIndex((a) => a.id === selectedAnchorId);
         if (idx > 0 && idx < bezierAnchors.length - 1) {
           e.preventDefault();
+          playSoftDelete();
           onAnchorsChange(
-            activeChannel,
-            bezierAnchors.filter((a) => a.id !== selectedAnchorId)
+            activeMeta.id,
+            bezierAnchors.filter((a) => a.id !== selectedAnchorId),
+            activeRgbAxis
           );
           setSelectedAnchorId(null);
         }
@@ -305,48 +377,129 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [useBezierEdit, selectedAnchorId, bezierAnchors, activeChannel, onAnchorsChange]);
+  }, [
+    useBezierEdit,
+    selectedAnchorId,
+    bezierAnchors,
+    activeMeta.id,
+    activeRgbAxis,
+    onAnchorsChange,
+  ]);
 
   const evalDisplayAt = useCallback(
-    (t: number): { raw: number; mapped: number } => {
-      if (isFormulaView) {
-        const xEval = evaluateChannelAt(xChannel, t);
+    (t: number): { raw: number; mapped: number; rgbHex?: string } => {
+      if (activeRgb && isRgbGradient) {
+        if (isRgbGradientFormula) {
+          const progress =
+            rgbPlan?.gradientCompiled && !rgbPlan.gradientError
+              ? rgbPlan.gradientCompiled.evaluate({ t })
+              : 0;
+          const [r, g, b] = interpolateRgbGradient(
+            activeRgb.gradient.startHex,
+            activeRgb.gradient.endHex,
+            activeRgb.gradient.algorithm,
+            progress
+          );
+          return { raw: progress, mapped: progress, rgbHex: `#${rgb255ToHex(r, g, b)}` };
+        }
+        if (channelCfg) {
+          const raw = evaluateEasing(
+            easing,
+            t,
+            useBezierEdit,
+            bezierAnchors,
+            channelCfg.power
+          );
+          const mapped =
+            channelCfg.leftValue + (channelCfg.rightValue - channelCfg.leftValue) * raw;
+          const [r, g, b] = interpolateRgbGradient(
+            activeRgb.gradient.startHex,
+            activeRgb.gradient.endHex,
+            activeRgb.gradient.algorithm,
+            mapped
+          );
+          return { raw, mapped, rgbHex: `#${rgb255ToHex(r, g, b)}` };
+        }
+      }
+
+      if (activeRgb && rgbPlan) {
+        if (isRgbMerged) {
+          const s = evaluateRgbAt(activeRgb, rgbPlan, t);
+          const lum = (0.299 * s.clampedR + 0.587 * s.clampedG + 0.114 * s.clampedB) / 255;
+          return { raw: lum, mapped: lum * 255, rgbHex: `#${s.hexClamped}` };
+        }
+        if (activeRgbAxis && activeRgbAxisCfg) {
+          if (activeRgbAxisCfg.mode === 'curve' && channelCfg) {
+            const raw = evaluateEasing(
+              easing,
+              t,
+              useBezierEdit,
+              bezierAnchors,
+              channelCfg.power
+            );
+            const mapped =
+              channelCfg.leftValue + (channelCfg.rightValue - channelCfg.leftValue) * raw;
+            return { raw, mapped };
+          }
+          const s = evaluateRgbAt(activeRgb, rgbPlan, t);
+          const val = s[activeRgbAxis];
+          return { raw: val, mapped: val };
+        }
+      }
+
+      if (activeY && activeY.mode === 'formula') {
+        const vars: Record<string, number> = { t };
+        config.xVars.forEach((xv, idx) => {
+          const v = evaluateChannelAt(xv.channel, t).mapped;
+          if (config.xVars.length === 1) vars['x'] = v;
+          else vars[`x${idx + 1}`] = v;
+        });
         const yVal =
-          compiledFormula && compiledFormula.ok
-            ? compiledFormula.evaluate({ x: xEval.mapped, t })
-            : 0;
+          compiledYFormula && compiledYFormula.ok ? compiledYFormula.evaluate(vars) : 0;
         return { raw: yVal, mapped: yVal };
       }
-      const raw = evaluateEasing(
-        easing,
-        t,
-        useBezierEdit,
-        bezierAnchors,
-        channelCfg.power
-      );
-      const mapped =
-        channelCfg.leftValue + (channelCfg.rightValue - channelCfg.leftValue) * raw;
-      return { raw, mapped };
+
+      if (channelCfg) {
+        const raw = evaluateEasing(
+          easing,
+          t,
+          useBezierEdit,
+          bezierAnchors,
+          channelCfg.power
+        );
+        const mapped =
+          channelCfg.leftValue + (channelCfg.rightValue - channelCfg.leftValue) * raw;
+        return { raw, mapped };
+      }
+
+      return { raw: t, mapped: t };
     },
     [
-      isFormulaView,
-      xChannel,
-      compiledFormula,
+      activeRgb,
+      isRgbGradient,
+      isRgbGradientFormula,
+      rgbPlan,
+      isRgbMerged,
+      activeRgbAxis,
+      activeRgbAxisCfg,
+      activeY,
+      config.xVars,
+      compiledYFormula,
+      channelCfg,
       easing,
       useBezierEdit,
       bezierAnchors,
-      channelCfg.power,
-      channelCfg.leftValue,
-      channelCfg.rightValue,
     ]
   );
 
-  // Dense curve points & Y-axis bounds (frozen during drag so cursor never jitters)
+  // Dense curve points & Y-axis domain
   const { densePoints, yMin, yMax, yTicks } = useMemo(() => {
     const steps = isDragging ? 96 : 150;
     const pts: Array<{ t: number; y: number }> = [];
-    let minVal = isFormulaView ? Infinity : 0;
-    let maxVal = isFormulaView ? -Infinity : 1;
+    const usesDirectValueAxis = isFormulaView;
+
+    let minVal = usesDirectValueAxis ? Infinity : 0;
+    let maxVal = usesDirectValueAxis ? -Infinity : 1;
 
     for (let i = 0; i <= steps; i++) {
       const t = i / steps;
@@ -371,7 +524,12 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
     let paddedMin: number;
     let paddedMax: number;
 
-    if (isFormulaView) {
+    if (usesDirectValueAxis) {
+      // For RGB formula axis, keep [0, 255] comfortably visible
+      if (activeRgbAxis) {
+        minVal = Math.min(minVal, 0);
+        maxVal = Math.max(maxVal, 255);
+      }
       const span = maxVal - minVal;
       if (span < 1e-4) {
         paddedMin = minVal - 1;
@@ -395,7 +553,7 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
     }
 
     let ticks: number[];
-    if (isFormulaView) {
+    if (usesDirectValueAxis) {
       ticks = [0, 0.25, 0.5, 0.75, 1].map((r) => paddedMin + (paddedMax - paddedMin) * r);
     } else {
       const set = new Set<number>([0, 0.25, 0.5, 0.75, 1]);
@@ -405,13 +563,123 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
     }
 
     return { densePoints: pts, yMin: paddedMin, yMax: paddedMax, yTicks: ticks };
-  }, [isDragging, isFormulaView, evalDisplayAt, useBezierEdit, bezierAnchors]);
+  }, [isDragging, isFormulaView, activeRgbAxis, evalDisplayAt, useBezierEdit, bezierAnchors]);
 
   const toX = (t: number) => PAD_L + t * PLOT_W;
   const toY = (y: number) => {
     const span = yMax - yMin || 1;
     return PAD_T + PLOT_H - ((y - yMin) / span) * PLOT_H;
   };
+
+  // Compute SVG clip rectangle for RGB single-channel valid [0, 255] zone (outside becomes ghosted/faded!)
+  const rgbValidClip = useMemo(() => {
+    if (!activeRgbAxis) return null;
+    let rawAt0: number;
+    let rawAt255: number;
+    if (activeRgbAxisCfg?.mode === 'formula') {
+      rawAt0 = 0;
+      rawAt255 = 255;
+    } else if (channelCfg) {
+      const diff = channelCfg.rightValue - channelCfg.leftValue;
+      if (Math.abs(diff) < 1e-9) {
+        // Constant value: either entirely inside or entirely outside [0, 255]
+        const inside = channelCfg.leftValue >= 0 && channelCfg.leftValue <= 255;
+        return {
+          yTop: inside ? 0 : VIEW_H,
+          yBottom: inside ? VIEW_H : VIEW_H,
+          rawAt0: null as number | null,
+          rawAt255: null as number | null,
+        };
+      }
+      rawAt0 = (0 - channelCfg.leftValue) / diff;
+      rawAt255 = (255 - channelCfg.leftValue) / diff;
+    } else {
+      return null;
+    }
+
+    const y0 = toY(rawAt0);
+    const y255 = toY(rawAt255);
+    return {
+      yTop: Math.max(0, Math.min(y0, y255)),
+      yBottom: Math.min(VIEW_H, Math.max(y0, y255)),
+      rawAt0,
+      rawAt255,
+    };
+  }, [activeRgbAxis, activeRgbAxisCfg?.mode, channelCfg, yMin, yMax]);
+
+  // Dynamic real-RGB gradient stops for Merged RGB & RGB Gradient Transition preview
+  const mergedRgbStops = useMemo(() => {
+    if (!activeRgb) return null;
+    if (isRgbGradient) {
+      const count = 32;
+      const stops: Array<{ offset: string; color: string }> = [];
+      for (let i = 0; i <= count; i++) {
+        const t = i / count;
+        let progress = 0;
+        if (isRgbGradientFormula) {
+          progress =
+            rgbPlan?.gradientCompiled && !rgbPlan.gradientError
+              ? rgbPlan.gradientCompiled.evaluate({ t })
+              : 0;
+        } else if (channelCfg) {
+          const raw = evaluateEasing(
+            easing,
+            t,
+            useBezierEdit,
+            bezierAnchors,
+            channelCfg.power
+          );
+          progress =
+            channelCfg.leftValue + (channelCfg.rightValue - channelCfg.leftValue) * raw;
+        }
+        const [r, g, b] = interpolateRgbGradient(
+          activeRgb.gradient.startHex,
+          activeRgb.gradient.endHex,
+          activeRgb.gradient.algorithm,
+          progress
+        );
+        stops.push({ offset: `${(t * 100).toFixed(1)}%`, color: `#${rgb255ToHex(r, g, b)}` });
+      }
+      return stops;
+    }
+    if (!isRgbMerged || !rgbPlan) return null;
+    const count = 20;
+    const stops: Array<{ offset: string; color: string }> = [];
+    for (let i = 0; i <= count; i++) {
+      const t = i / count;
+      const s = evaluateRgbAt(activeRgb, rgbPlan, t);
+      stops.push({ offset: `${(t * 100).toFixed(1)}%`, color: `#${s.hexClamped}` });
+    }
+    return stops;
+  }, [
+    isRgbMerged,
+    isRgbGradient,
+    isRgbGradientFormula,
+    activeRgb,
+    rgbPlan,
+    channelCfg,
+    easing,
+    useBezierEdit,
+    bezierAnchors,
+  ]);
+
+  // Subtle R/G/B reference trace paths for Merged RGB preview
+  const mergedSubPaths = useMemo(() => {
+    if (!isRgbMerged || !activeRgb || !rgbPlan) return null;
+    const steps = 80;
+    const paths: Record<RgbAxis, string> = { R: '', G: '', B: '' };
+    for (const ax of ['R', 'G', 'B'] as RgbAxis[]) {
+      const segs: string[] = [];
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        const s = evaluateRgbAt(activeRgb, rgbPlan, t);
+        const norm = s[ax] / 255;
+        segs.push(`${i === 0 ? 'M' : 'L'} ${toX(t).toFixed(1)} ${toY(norm).toFixed(1)}`);
+      }
+      paths[ax] = segs.join(' ');
+    }
+    return paths;
+  }, [isRgbMerged, activeRgb, rgbPlan, yMin, yMax]);
 
   const clientToDataWithRect = (
     clientX: number,
@@ -427,7 +695,6 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
     return { x, y };
   };
 
-  // Cleanup any in-flight drag listeners on unmount
   const finishDragRef = useRef<(() => void) | null>(null);
   useEffect(() => {
     return () => {
@@ -440,15 +707,27 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
     e.stopPropagation();
     e.preventDefault();
     const svg = svgRef.current;
-    if (!svg) return;
+    if (!svg || !channelCfg) return;
 
-    // Snapshot bounding rect & Y-axis range ONCE at drag start (zero layout reflow mid-drag)
     const rect = svg.getBoundingClientRect();
     const lockedRange = { yMin, yMax };
     dragRectRef.current = rect;
     lockedYRangeRef.current = lockedRange;
     dragTargetRef.current = target;
     dragAnchorsRef.current = channelCfg.bezierAnchors;
+
+    // Mode-specific attenuation threshold in Raw Y units:
+    // - x / y: ±100
+    // - RGB single channels (R/G/B): 0~255 in Mapped units
+    // - RGB gradient progress: ±10
+    const mappedSpan = Math.abs(channelCfg.rightValue - channelCfg.leftValue);
+    const dragThresholdSpan = isRgbGradient
+      ? 10
+      : activeRgbAxis
+      ? mappedSpan > 1e-6
+        ? 255 / mappedSpan
+        : 1
+      : 100;
 
     setHover(null);
     setSelectedAnchorId(target.anchorId);
@@ -462,12 +741,29 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
       const activeRange = lockedYRangeRef.current;
       if (!ptr || !activeTarget || !activeRect || !activeRange) return;
 
-      const { x, y } = clientToDataWithRect(
+      const mapped = clientToDataWithRect(
         ptr.clientX,
         ptr.clientY,
         activeRect,
         activeRange
       );
+      const x = mapped.x;
+
+      // Exact 1:1 visual mouse tracking inside the visible chart [yMin, yMax].
+      // Beyond top or bottom edges, cap rate symmetrically using mode-specific thresholdSpan.
+      const span = Math.max(1e-6, activeRange.yMax - activeRange.yMin);
+      const plotTopPx = activeRect.top + (PAD_T / VIEW_H) * activeRect.height;
+      const plotBottomPx = activeRect.top + ((PAD_T + PLOT_H) / VIEW_H) * activeRect.height;
+      const plotHeightPx = Math.max(1, plotBottomPx - plotTopPx);
+      const edgeRate = Math.min(span / plotHeightPx, dragThresholdSpan / plotHeightPx);
+
+      let y = mapped.y;
+      if (ptr.clientY < plotTopPx) {
+        y = activeRange.yMax + (plotTopPx - ptr.clientY) * edgeRate;
+      } else if (ptr.clientY > plotBottomPx) {
+        y = activeRange.yMin - (ptr.clientY - plotBottomPx) * edgeRate;
+      }
+
       const next = applyDragToAnchors(
         dragAnchorsRef.current,
         activeTarget,
@@ -509,7 +805,11 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
       lockedYRangeRef.current = null;
       pendingPointerRef.current = null;
       setDraftAnchors(null);
-      onAnchorsChangeRef.current(activeChannelRef.current, committed);
+      onAnchorsChangeRef.current(
+        activeVarIdRef.current,
+        committed,
+        activeRgbAxisRef.current
+      );
     };
 
     finishDragRef.current = cleanup;
@@ -538,7 +838,8 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
       closest.segIdx,
       closest.u
     );
-    onAnchorsChange(activeChannel, next);
+    playNodeAdd();
+    onAnchorsChange(activeMeta.id, next, activeRgbAxis);
     setSelectedAnchorId(insertedId);
   };
 
@@ -552,9 +853,11 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
 
   const handleDeleteSelectedNode = () => {
     if (!selectedIsInterior || !selectedAnchorId) return;
+    playSoftDelete();
     onAnchorsChange(
-      activeChannel,
-      bezierAnchors.filter((a) => a.id !== selectedAnchorId)
+      activeMeta.id,
+      bezierAnchors.filter((a) => a.id !== selectedAnchorId),
+      activeRgbAxis
     );
     setSelectedAnchorId(null);
   };
@@ -563,10 +866,11 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
     if (!selectedIsInterior || !selectedAnchor) return;
     const nextMode: BezierAnchor['handleMode'] =
       selectedAnchor.handleMode === 'aligned' ? 'broken' : 'aligned';
+    playToggle(nextMode === 'aligned');
     const nextAnchors = bezierAnchors.map((a) =>
       a.id === selectedAnchor.id ? { ...a, handleMode: nextMode } : a
     );
-    onAnchorsChange(activeChannel, nextAnchors);
+    onAnchorsChange(activeMeta.id, nextAnchors, activeRgbAxis);
   };
 
   const curvePath = useMemo(() => {
@@ -578,24 +882,100 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
       .join(' ');
   }, [densePoints, yMin, yMax]);
 
-  // Precompute sample dot positions directly from draftAnchors during drag for 120fps lockstep sync
+  const strokePaint = activeRgbAxis
+    ? RGB_AXIS_COLORS[activeRgbAxis].main
+    : isRgbMerged || isRgbGradient
+    ? 'url(#rgbMergedGrad)'
+    : 'url(#curveStrokeGrad)';
+
   const dotCoords = useMemo(() => {
     if (samples.length > 128) return [];
     return samples.map((s) => {
-      const rawVal =
-        isDragging && useBezierEdit
-          ? evaluatePiecewiseBezier(bezierAnchors, s.t)
-          : activeChannel === 'x'
-          ? s.rawX
-          : s.rawY;
-      return {
-        sample: s,
-        cx: toX(s.t),
-        cy: toY(rawVal),
-        color: sampleCurveGradientColor(s.t),
-      };
+      let rawVal = 0;
+      let color = sampleCurveGradientColor(s.t);
+      let isOob = false;
+
+      if (activeRgb) {
+        const rgbSample = s.rgbMap[activeRgb.id];
+        if (isRgbGradient) {
+          let progress = 0;
+          if (isRgbGradientFormula) {
+            progress =
+              rgbPlan?.gradientCompiled && !rgbPlan.gradientError
+                ? rgbPlan.gradientCompiled.evaluate({ t: s.t })
+                : 0;
+            rawVal = progress;
+          } else if (channelCfg) {
+            rawVal = evaluateEasing(
+              easing,
+              s.t,
+              useBezierEdit,
+              bezierAnchors,
+              channelCfg.power
+            );
+            progress =
+              channelCfg.leftValue + (channelCfg.rightValue - channelCfg.leftValue) * rawVal;
+          }
+          const [r, g, b] = interpolateRgbGradient(
+            activeRgb.gradient.startHex,
+            activeRgb.gradient.endHex,
+            activeRgb.gradient.algorithm,
+            progress
+          );
+          color = `#${rgb255ToHex(r, g, b)}`;
+        } else if (isRgbMerged && rgbSample) {
+          rawVal =
+            (0.299 * rgbSample.clampedR +
+              0.587 * rgbSample.clampedG +
+              0.114 * rgbSample.clampedB) /
+            255;
+          color = `#${rgbSample.hexClamped}`;
+        } else if (activeRgbAxis) {
+          color = RGB_AXIS_COLORS[activeRgbAxis].main;
+          if (isDragging && useBezierEdit && channelCfg) {
+            rawVal = evaluatePiecewiseBezier(bezierAnchors, s.t);
+            const mapped =
+              channelCfg.leftValue +
+              (channelCfg.rightValue - channelCfg.leftValue) * rawVal;
+            isOob = mapped < 0 || mapped > 255;
+          } else if (rgbSample) {
+            const val = rgbSample[activeRgbAxis];
+            isOob = val < 0 || val > 255;
+            if (activeRgbAxisCfg?.mode === 'formula') {
+              rawVal = val;
+            } else if (channelCfg) {
+              const span = channelCfg.rightValue - channelCfg.leftValue;
+              rawVal = Math.abs(span) > 1e-9 ? (val - channelCfg.leftValue) / span : 0;
+            }
+          }
+        }
+      } else {
+        rawVal =
+          isDragging && useBezierEdit
+            ? evaluatePiecewiseBezier(bezierAnchors, s.t)
+            : s.rawMap[activeMeta.id] ?? 0;
+      }
+
+      return { sample: s, cx: toX(s.t), cy: toY(rawVal), color, isOob };
     });
-  }, [samples, isDragging, useBezierEdit, bezierAnchors, activeChannel, yMin, yMax]);
+  }, [
+    samples,
+    activeRgb,
+    isRgbGradient,
+    isRgbGradientFormula,
+    rgbPlan,
+    isRgbMerged,
+    activeRgbAxis,
+    activeRgbAxisCfg?.mode,
+    isDragging,
+    useBezierEdit,
+    bezierAnchors,
+    channelCfg,
+    easing,
+    activeMeta.id,
+    yMin,
+    yMax,
+  ]);
 
   const currentEval = evalDisplayAt(playT);
   const linearPercent = Math.max(0, Math.min(100, playT * 100));
@@ -608,18 +988,20 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
     setPlayT(ratio);
   };
 
-  const liveCssFormula = isFormulaView
-    ? null
-    : useBezierEdit
-    ? formatPiecewiseBezierCss(bezierAnchors)
-    : easing.cssText;
+  const liveCssFormula =
+    isFormulaView || isRgbMerged
+      ? null
+      : useBezierEdit
+      ? formatPiecewiseBezierCss(bezierAnchors)
+      : easing.cssText;
 
-  const stripIsChinese = !isFormulaView && !liveCssFormula;
+  const stripIsChinese = !isFormulaView && !isRgbMerged && !liveCssFormula;
 
   const handleCopyCss = async () => {
     if (!liveCssFormula) return;
     const ok = await copyTextToClipboard(liveCssFormula);
     if (ok) {
+      playSuccess();
       setCopiedCss(true);
       setTimeout(() => setCopiedCss(false), 1600);
     }
@@ -627,8 +1009,29 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
 
   const xTicks = [0, 0.25, 0.5, 0.75, 1];
   const sampleCount = samples.length;
-  const channelBadgeText =
-    activeChannel === 'x' ? UI_TEXT.config.channelX : UI_TEXT.config.channelY;
+
+  const rightAxisAccent = activeRgbAxis
+    ? RGB_AXIS_COLORS[activeRgbAxis].main
+    : activeMeta.category === 'x'
+    ? '#38e8ff'
+    : activeMeta.category === 'y'
+    ? '#f472b6'
+    : '#c084fc';
+
+  const heroFormulaText =
+    activeY && activeY.mode === 'formula'
+      ? activeY.formula.trim()
+      : activeRgbAxisCfg && activeRgbAxisCfg.mode === 'formula'
+      ? activeRgbAxisCfg.formula.trim()
+      : isRgbGradientFormula && activeRgb
+      ? activeRgb.gradient.formula.trim()
+      : '';
+
+  const heroFormulaPrefix = isRgbGradientFormula
+    ? 'Progress ='
+    : activeRgbAxis
+    ? `${activeRgbAxis} =`
+    : `${activeMeta.name} =`;
 
   return (
     <section className="panel-card curve-card" aria-label={UI_TEXT.curve.title}>
@@ -640,23 +1043,35 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
         </div>
         <div className="curve-badges">
           <span
-            className={`pill ${activeChannel === 'x' ? 'pill-cyan' : 'pill-pink'}`}
+            className={`pill ${
+              activeMeta.category === 'x'
+                ? 'pill-cyan'
+                : activeMeta.category === 'y'
+                ? 'pill-pink'
+                : 'pill-purple'
+            }`}
           >
-            {channelBadgeText}
+            {activeRgbAxis ? `${activeMeta.name}.${activeRgbAxis}` : activeMeta.name}
           </span>
           <span className="pill pill-neutral">
             {sampleCount} {UI_TEXT.curve.sampleCountSuffix}
           </span>
           <span
             className={`pill ${
-              isFormulaView
+              isRgbMerged
+                ? 'pill-purple'
+                : isFormulaView
                 ? 'pill-pink'
                 : useBezierEdit
                 ? 'pill-purple'
                 : 'pill-cyan'
             }`}
           >
-            {isFormulaView
+            {isRgbGradient
+              ? '渐变进度'
+              : isRgbMerged
+              ? 'RGB 合并'
+              : isFormulaView
               ? UI_TEXT.curve.modeFormula
               : useBezierEdit
               ? `${UI_TEXT.curve.modeBezier} · ${bezierAnchors.length}`
@@ -668,11 +1083,31 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
       {/* Hero Title */}
       <div className="curve-hero-row">
         <div className="curve-hero-main">
-          <h3 className="curve-name" title={isFormulaView ? `y = ${yFormula.trim()}` : undefined}>
-            {isFormulaView ? (
+          <h3
+            className="curve-name"
+            title={isFormulaView ? `${heroFormulaPrefix} ${heroFormulaText}` : undefined}
+          >
+            {isRgbMerged ? (
               <>
-                <span className="curve-index">y =</span>
-                <span className="curve-formula-text">{yFormula.trim() || '—'}</span>
+                <span className="curve-index rgb-text-grad">{activeMeta.name}</span>
+                <span className="curve-title-text">RGB 色彩渐变</span>
+              </>
+            ) : isRgbGradient && activeRgb ? (
+              <>
+                <span className="curve-index rgb-text-grad">{activeMeta.name}</span>
+                <span className="curve-title-text">
+                  #{activeRgb.gradient.startHex} → #{activeRgb.gradient.endHex}
+                </span>
+                {useBezierEdit && (
+                  <span className="curve-free-tag">
+                    {UI_TEXT.curve.freeEditSuffix}
+                  </span>
+                )}
+              </>
+            ) : isFormulaView ? (
+              <>
+                <span className="curve-index">{heroFormulaPrefix}</span>
+                <span className="curve-formula-text">{heroFormulaText || '—'}</span>
               </>
             ) : (
               <>
@@ -686,31 +1121,56 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
               </>
             )}
           </h3>
-          {!isFormulaView && (
+          {isRgbGradient && activeRgb ? (
+            <div className="curve-subtitle">
+              {RGB_GRADIENT_ALGO_MAP[activeRgb.gradient.algorithm]?.shortLabel ?? 'RGB 渐变'} ·{' '}
+              {isRgbGradientFormula
+                ? `Progress = ${activeRgb.gradient.formula.trim() || '—'}`
+                : `${easing.name}${
+                    easing.supportsPower && !useBezierEdit ? ` (p = ${channelCfg?.power})` : ''
+                  }`}
+            </div>
+          ) : !isFormulaView && !isRgbMerged && channelCfg ? (
             <div className="curve-subtitle">
               {easing.subtitle}
               {easing.supportsPower && !useBezierEdit ? ` · p = ${channelCfg.power}` : ''}
             </div>
-          )}
+          ) : null}
         </div>
         <span className="pill pill-mono">
-          {isFormulaView ? 'Y = F(X)' : easing.badge}
+          {isRgbGradient
+            ? isRgbGradientFormula
+              ? 'RGB / F(T)'
+              : 'RGB / GRADIENT'
+            : isRgbMerged
+            ? 'RGB / MERGED'
+            : isFormulaView
+            ? activeRgbAxis
+              ? `${activeRgbAxis} = F(...)`
+              : 'Y = F(X)'
+            : easing.badge}
         </span>
       </div>
 
-      {/* Formula / CSS / Free Bezier Info Bar */}
+      {/* Formula / CSS / Free Bezier Strip */}
       <div className="css-strip">
         <div className="css-strip-left">
           <span className="css-tag">
-            {isFormulaView
+            {isRgbMerged
+              ? 'RGB'
+              : isRgbGradientFormula
+              ? 'f(t)'
+              : isFormulaView
               ? UI_TEXT.curve.tagFormula
               : useBezierEdit
               ? UI_TEXT.curve.tagBezier
               : UI_TEXT.curve.tagCss}
           </span>
-          <span className={`css-value ${stripIsChinese ? 'sans' : ''}`}>
-            {isFormulaView
-              ? `y = ${yFormula.trim() || '—'}`
+          <span className={`css-value ${stripIsChinese || isRgbMerged ? 'sans' : ''}`}>
+            {isRgbMerged
+              ? '合并预览RGB色彩渐变'
+              : isFormulaView
+              ? `${heroFormulaPrefix} ${heroFormulaText || '—'}`
               : liveCssFormula ??
                 (useBezierEdit
                   ? UI_TEXT.curve.customPiecewiseText
@@ -730,7 +1190,7 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
       </div>
 
       {/* Compact Bezier Edit Toolbar */}
-      {useBezierEdit && (
+      {useBezierEdit && channelCfg && (
         <div className="bezier-toolbar">
           <span className="bezier-node-stat">
             {selectedAnchor
@@ -774,8 +1234,9 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
               type="button"
               className="mini-tool-btn"
               onClick={() => {
+                playTap();
                 setSelectedAnchorId(null);
-                onResetAnchors(activeChannel);
+                onResetAnchors(activeMeta.id, activeRgbAxis);
               }}
             >
               <RotateCcw size={12} />
@@ -785,7 +1246,7 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
         </div>
       )}
 
-      {/* High-FPS Interactive SVG Curve Chart (zero Gaussian blur filter overhead) */}
+      {/* High-FPS Interactive SVG Curve Chart */}
       <div
         className={`chart-stage ${useBezierEdit ? 'edit-mode' : ''}`}
         onMouseLeave={() => setHover(null)}
@@ -817,6 +1278,44 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
               <stop offset="65%" stopColor="#ec4899" />
               <stop offset="100%" stopColor="#f472b6" />
             </linearGradient>
+
+            {mergedRgbStops && (
+              <linearGradient
+                id="rgbMergedGrad"
+                gradientUnits="userSpaceOnUse"
+                x1={PAD_L}
+                y1={0}
+                x2={VIEW_W - PAD_R}
+                y2={0}
+              >
+                {mergedRgbStops.map((st, i) => (
+                  <stop key={i} offset={st.offset} stopColor={st.color} />
+                ))}
+              </linearGradient>
+            )}
+
+            {/* Clip paths for RGB single-channel [0, 255] in-bounds crisp vs out-of-bounds faded preview */}
+            {rgbValidClip && (
+              <>
+                <clipPath id="rgbInBoundsClip">
+                  <rect
+                    x={0}
+                    y={rgbValidClip.yTop}
+                    width={VIEW_W}
+                    height={Math.max(0, rgbValidClip.yBottom - rgbValidClip.yTop)}
+                  />
+                </clipPath>
+                <clipPath id="rgbOutBoundsClip">
+                  <rect x={0} y={0} width={VIEW_W} height={Math.max(0, rgbValidClip.yTop)} />
+                  <rect
+                    x={0}
+                    y={rgbValidClip.yBottom}
+                    width={VIEW_W}
+                    height={Math.max(0, VIEW_H - rgbValidClip.yBottom)}
+                  />
+                </clipPath>
+              </>
+            )}
           </defs>
 
           {/* English Dual Axis Titles */}
@@ -830,28 +1329,32 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
             letterSpacing="0.06em"
             fontFamily="var(--font-mono)"
           >
-            {UI_TEXT.curve.leftAxisName}
+            {isRgbMerged ? 'Lum' : UI_TEXT.curve.leftAxisName}
           </text>
           <text
-            x={VIEW_W - PAD_R + 8}
+            x={isRgbGradient ? VIEW_W - 4 : VIEW_W - PAD_R + 8}
             y={15}
-            textAnchor="start"
-            fill={activeChannel === 'x' ? '#38e8ff' : '#f472b6'}
+            textAnchor={isRgbGradient ? 'end' : 'start'}
+            fill={rightAxisAccent}
             fontSize="10"
             fontWeight="600"
             letterSpacing="0.06em"
             fontFamily="var(--font-mono)"
           >
-            {UI_TEXT.curve.rightAxisName}
+            {isRgbGradient ? 'Progress' : activeRgb ? '0-255' : UI_TEXT.curve.rightAxisName}
           </text>
 
           {/* Horizontal Grid + Dual Y Ticks */}
           {yTicks.map((tick, tIdx) => {
             const yPos = toY(tick);
             const isPrimary = !isFormulaView && (tick === 0 || tick === 1);
-            const mappedTick = isFormulaView
+            const mappedTick = isRgbMerged
+              ? tick * 255
+              : isFormulaView
               ? tick
-              : channelCfg.leftValue + (channelCfg.rightValue - channelCfg.leftValue) * tick;
+              : channelCfg
+              ? channelCfg.leftValue + (channelCfg.rightValue - channelCfg.leftValue) * tick
+              : tick;
             return (
               <g key={`y-${tIdx}-${tick}`}>
                 <line
@@ -880,11 +1383,8 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                   x={VIEW_W - PAD_R + 8}
                   y={yPos + 3.5}
                   textAnchor="start"
-                  fill={
-                    activeChannel === 'x'
-                      ? 'rgba(56, 232, 255, 0.78)'
-                      : 'rgba(244, 114, 182, 0.82)'
-                  }
+                  fill={rightAxisAccent}
+                  opacity={0.82}
                   fontSize="10"
                   fontFamily="var(--font-mono)"
                 >
@@ -893,6 +1393,30 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
               </g>
             );
           })}
+
+          {/* RGB [0, 255] dashed limit guide lines */}
+          {rgbValidClip &&
+            rgbValidClip.rawAt0 !== null &&
+            rgbValidClip.rawAt255 !== null && (
+              <>
+                {[rgbValidClip.rawAt0, rgbValidClip.rawAt255].map((limRaw, idx) => {
+                  const ly = toY(limRaw);
+                  if (ly < PAD_T - 4 || ly > VIEW_H - PAD_B + 4) return null;
+                  return (
+                    <line
+                      key={`lim-${idx}`}
+                      x1={PAD_L}
+                      y1={ly}
+                      x2={VIEW_W - PAD_R}
+                      y2={ly}
+                      stroke="rgba(251, 113, 133, 0.35)"
+                      strokeWidth={1}
+                      strokeDasharray="4 4"
+                    />
+                  );
+                })}
+              </>
+            )}
 
           {/* Vertical Grid & X Labels */}
           {xTicks.map((tick) => {
@@ -925,7 +1449,7 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
             );
           })}
 
-          {/* Linear time-playhead vertical guide line */}
+          {/* Linear playhead guide line */}
           <line
             x1={toX(playT)}
             y1={PAD_T}
@@ -936,32 +1460,94 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
             strokeDasharray="3 3"
           />
 
-          {/* Zero-filter lightweight layered neon glow */}
-          <path
-            d={curvePath}
-            fill="none"
-            stroke="url(#curveStrokeGrad)"
-            strokeWidth={8}
-            strokeLinecap="round"
-            opacity={0.11}
-          />
-          <path
-            d={curvePath}
-            fill="none"
-            stroke="url(#curveStrokeGrad)"
-            strokeWidth={4.4}
-            strokeLinecap="round"
-            opacity={0.22}
-          />
+          {/* Subtle R/G/B background traces in Merged RGB mode */}
+          {mergedSubPaths && (
+            <g opacity={0.28}>
+              <path d={mergedSubPaths.R} fill="none" stroke={RGB_AXIS_COLORS.R.main} strokeWidth={1.3} />
+              <path d={mergedSubPaths.G} fill="none" stroke={RGB_AXIS_COLORS.G.main} strokeWidth={1.3} />
+              <path d={mergedSubPaths.B} fill="none" stroke={RGB_AXIS_COLORS.B.main} strokeWidth={1.3} />
+            </g>
+          )}
 
-          {/* Crisp main curve */}
-          <path
-            d={curvePath}
-            fill="none"
-            stroke="url(#curveStrokeGrad)"
-            strokeWidth={2.35}
-            strokeLinecap="round"
-          />
+          {/* Main Curve (with out-of-bounds ghosting for RGB channels!) */}
+          <g className="curve-intro-sweep">
+            {rgbValidClip ? (
+              <>
+                {/* Out-of-bounds faded/ghosted curve */}
+                <g clipPath="url(#rgbOutBoundsClip)">
+                  <path
+                    d={curvePath}
+                    fill="none"
+                    stroke={strokePaint}
+                    strokeWidth={6}
+                    strokeLinecap="round"
+                    opacity={0.08}
+                  />
+                  <path
+                    d={curvePath}
+                    fill="none"
+                    stroke={strokePaint}
+                    strokeWidth={2}
+                    strokeDasharray="5 4"
+                    strokeLinecap="round"
+                    opacity={0.34}
+                  />
+                </g>
+                {/* In-bounds crisp glowing curve */}
+                <g clipPath="url(#rgbInBoundsClip)">
+                  <path
+                    d={curvePath}
+                    fill="none"
+                    stroke={strokePaint}
+                    strokeWidth={8}
+                    strokeLinecap="round"
+                    opacity={0.12}
+                  />
+                  <path
+                    d={curvePath}
+                    fill="none"
+                    stroke={strokePaint}
+                    strokeWidth={4.4}
+                    strokeLinecap="round"
+                    opacity={0.24}
+                  />
+                  <path
+                    d={curvePath}
+                    fill="none"
+                    stroke={strokePaint}
+                    strokeWidth={2.45}
+                    strokeLinecap="round"
+                  />
+                </g>
+              </>
+            ) : (
+              <>
+                <path
+                  d={curvePath}
+                  fill="none"
+                  stroke={strokePaint}
+                  strokeWidth={isRgbMerged ? 11 : 8}
+                  strokeLinecap="round"
+                  opacity={isRgbMerged ? 0.2 : 0.11}
+                />
+                <path
+                  d={curvePath}
+                  fill="none"
+                  stroke={strokePaint}
+                  strokeWidth={isRgbMerged ? 6.5 : 4.4}
+                  strokeLinecap="round"
+                  opacity={isRgbMerged ? 0.36 : 0.22}
+                />
+                <path
+                  d={curvePath}
+                  fill="none"
+                  stroke={strokePaint}
+                  strokeWidth={isRgbMerged ? 3.8 : 2.35}
+                  strokeLinecap="round"
+                />
+              </>
+            )}
+          </g>
 
           {/* Clickable hit curve in Bezier Edit mode */}
           {useBezierEdit && (
@@ -975,8 +1561,8 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
             />
           )}
 
-          {/* Smooth gradient sample dots */}
-          {dotCoords.map(({ sample: s, cx, cy, color }, idx) => {
+          {/* Sample Dots */}
+          {dotCoords.map(({ sample: s, cx, cy, color, isOob }, idx) => {
             const isEdge = idx === 0 || idx === dotCoords.length - 1;
             if (useBezierEdit && isEdge) return null;
             return (
@@ -990,7 +1576,7 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                 {!useBezierEdit && <circle cx={cx} cy={cy} r={7} fill="transparent" />}
                 {isEdge ? (
                   <>
-                    <circle cx={cx} cy={cy} r={5.5} fill={color} opacity={0.24} />
+                    <circle cx={cx} cy={cy} r={5.5} fill={color} opacity={isOob ? 0.14 : 0.26} />
                     <circle
                       cx={cx}
                       cy={cy}
@@ -998,6 +1584,7 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                       fill={idx === 0 ? '#0b1220' : color}
                       stroke={color}
                       strokeWidth={1.75}
+                      opacity={isOob ? 0.42 : 1}
                     />
                   </>
                 ) : (
@@ -1006,7 +1593,7 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                     cy={cy}
                     r={dotCoords.length > 64 ? 1.85 : useBezierEdit ? 2.0 : 2.6}
                     fill="#0b1020"
-                    opacity={useBezierEdit ? 0.55 : 1}
+                    opacity={isOob ? 0.35 : useBezierEdit ? 0.55 : 1}
                     stroke={color}
                     strokeWidth={1.35}
                   />
@@ -1019,10 +1606,16 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
           <circle
             cx={toX(playT)}
             cy={toY(currentEval.raw)}
-            r={5.8}
-            fill="rgba(56, 232, 255, 0.24)"
+            r={6}
+            fill={currentEval.rgbHex ?? 'rgba(56, 232, 255, 0.24)'}
+            opacity={currentEval.rgbHex ? 0.35 : 1}
           />
-          <circle cx={toX(playT)} cy={toY(currentEval.raw)} r={2.8} fill="#67e8f9" />
+          <circle
+            cx={toX(playT)}
+            cy={toY(currentEval.raw)}
+            r={3}
+            fill={currentEval.rgbHex ?? '#67e8f9'}
+          />
 
           {/* PR / AE Bezier Handles & Editable Nodes */}
           {useBezierEdit &&
@@ -1114,9 +1707,11 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                     onDoubleClick={(e) => {
                       e.stopPropagation();
                       if (isInterior) {
+                        playSoftDelete();
                         onAnchorsChange(
-                          activeChannel,
-                          bezierAnchors.filter((a) => a.id !== anchor.id)
+                          activeMeta.id,
+                          bezierAnchors.filter((a) => a.id !== anchor.id),
+                          activeRgbAxis
                         );
                         setSelectedAnchorId(null);
                       }
@@ -1158,12 +1753,19 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
           <div
             className="chart-tooltip"
             style={{
-              left: `${Math.min(72, Math.max(6, (hover.px / VIEW_W) * 100))}%`,
+              left: `${Math.min(70, Math.max(6, (hover.px / VIEW_W) * 100))}%`,
               top: `${Math.max(8, (hover.py / VIEW_H) * 100 - 18)}%`,
             }}
           >
-            #{hover.sample.index} · t {hover.sample.t.toFixed(3)} · x{' '}
-            {hover.sample.formattedX} · y {hover.sample.formattedY}
+            #{hover.sample.index} · t {hover.sample.t.toFixed(3)} ·{' '}
+            {activeRgb && hover.sample.rgbMap[activeRgb.id]
+              ? activeRgbAxis
+                ? `${activeRgbAxis} ${Math.round(hover.sample.rgbMap[activeRgb.id][activeRgbAxis])}`
+                : `#${hover.sample.rgbMap[activeRgb.id].hexClamped}`
+              : `${activeMeta.name} ${formatNumericValue(
+                  hover.sample.valMap[activeMeta.id] ?? 0,
+                  config.precision
+                )}`}
           </div>
         )}
       </div>
@@ -1210,14 +1812,38 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
         <div className="telemetry-readout">
           <span className="dim">t </span>
           {playT.toFixed(3)}
-          {!isFormulaView && (
+          {(isRgbMerged || isRgbGradient) && currentEval.rgbHex ? (
             <>
-              <span className="dim"> · raw </span>
-              {currentEval.raw.toFixed(3)}
+              {isRgbGradient && (
+                <>
+                  <span className="dim"> · p </span>
+                  {currentEval.mapped.toFixed(2)}
+                </>
+              )}
+              <span className="dim"> · </span>
+              <span
+                className="rgb-swatch-dot"
+                style={{ backgroundColor: currentEval.rgbHex }}
+              />
+              <span>{currentEval.rgbHex}</span>
+            </>
+          ) : (
+            <>
+              {!isFormulaView && (
+                <>
+                  <span className="dim"> · raw </span>
+                  {currentEval.raw.toFixed(3)}
+                </>
+              )}
+              <span className="dim">
+                {' '}
+                · {activeRgbAxis ?? activeMeta.name}{' '}
+              </span>
+              {activeRgbAxis
+                ? Math.round(currentEval.mapped)
+                : formatNumericValue(currentEval.mapped, config.precision)}
             </>
           )}
-          <span className="dim"> · {activeChannel} </span>
-          {formatNumericValue(currentEval.mapped, precision)}
         </div>
       </div>
     </section>

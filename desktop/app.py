@@ -32,7 +32,7 @@ class DesktopApi:
     def bind_window(self, window: webview.Window) -> None:
         self._window = window
 
-    def save_text_file(self, content: str, suggested_name: str = "easing-output.txt") -> dict:
+    def save_text_file(self, content: str, suggested_name: str = "regular text output.txt") -> dict:
         if self._window is None:
             return {"saved": False, "error": "Window not ready"}
 

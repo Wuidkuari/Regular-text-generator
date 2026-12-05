@@ -1,9 +1,14 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Check,
   ChevronDown,
   Download,
+  Plus,
+  Sliders,
+  Sparkles,
   Upload,
+  Volume2,
+  VolumeX,
   Wand2,
   X,
 } from 'lucide-react';
@@ -16,20 +21,61 @@ import {
 import {
   CurveChannelConfig,
   GeneratorConfig,
-  TokenKey,
+  RgbAxis,
+  RgbAxisConfig,
+  RgbEditMode,
+  RgbGradientConfig,
+  RgbSubChannel,
+  VarCategory,
+  YVariableConfig,
+  getAllowedXVarNames,
+  getVariableMetas,
 } from '../core/generator';
+import {
+  RGB_GRADIENT_ALGORITHMS,
+  RgbGradientAlgorithm,
+  normalizeHex6,
+} from '../core/colorGradient';
+import { AlphaAnalysisReport } from '../core/alphaSyntax';
 import { exportConfigCode, importConfigCode } from '../core/configCodec';
 import { UI_TEXT } from '../config/uiText';
 import { copyTextToClipboard } from '../utils/platform';
+import {
+  isSoundEnabled,
+  playRainbowToggle,
+  playSoftDelete,
+  playSuccess,
+  playTap,
+  playToggle,
+  setSoundEnabled,
+} from '../utils/sound';
 import { TemplateEditor } from './TemplateEditor';
 import { FormulaEditor } from './FormulaEditor';
+import { NumericInput } from './NumericInput';
 
 interface ConfigPanelProps {
   config: GeneratorConfig;
-  formulaError?: string;
+  formulaErrors: Record<string, string>;
+  alphaTemplateReport: AlphaAnalysisReport | null;
   pulseGenerate: boolean;
   onChange: (patch: Partial<GeneratorConfig>) => void;
-  onChannelChange: (channel: TokenKey, patch: Partial<CurveChannelConfig>) => void;
+  onToggleAlphaMode: (next: boolean) => void;
+  onAddVariable: (category: VarCategory) => void;
+  onRemoveVariable: (varId: string) => void;
+  onXChannelChange: (varId: string, patch: Partial<CurveChannelConfig>) => void;
+  onYVarChange: (varId: string, patch: Partial<YVariableConfig>) => void;
+  onYChannelChange: (varId: string, patch: Partial<CurveChannelConfig>) => void;
+  onRgbSubChange: (varId: string, sub: RgbSubChannel) => void;
+  onRgbModeChange: (varId: string, mode: RgbEditMode) => void;
+  onRgbGradientChange: (varId: string, patch: Partial<RgbGradientConfig>) => void;
+  onRgbGradientChannelChange: (varId: string, patch: Partial<CurveChannelConfig>) => void;
+  onConvertRgbGradientToChannels: (varId: string) => void;
+  onRgbAxisChange: (varId: string, axis: RgbAxis, patch: Partial<RgbAxisConfig>) => void;
+  onRgbAxisChannelChange: (
+    varId: string,
+    axis: RgbAxis,
+    patch: Partial<CurveChannelConfig>
+  ) => void;
   onImportConfig: (next: GeneratorConfig) => void;
   onGenerate: () => void;
 }
@@ -38,12 +84,134 @@ const SAMPLE_PRESETS = [16, 32, 64, 128];
 const WRAP_PRESETS = [2, 4, 8, 16];
 const POWER_PRESETS = [1.5, 2, 3, 4, 5];
 
+/**
+ * Deferred 6-digit RRGGBB hex input paired with a live native color swatch picker.
+ * - Accepts digits 0-9, a-z, A-Z, and a single leading `#` (ignores other chars or mid-string `#`).
+ * - Supports lowercase & mixed case while typing.
+ * - On blur/Enter: if valid 6-digit hex, normalizes to uppercase without `#` and commits;
+ *   if invalid, keeps user's text intact and shows an inline error (never silently reverts).
+ */
+const HexColorField: React.FC<{
+  id: string;
+  label: string;
+  value: string;
+  onCommit: (hex6: string) => void;
+}> = ({ id, label, value, onCommit }) => {
+  const [draft, setDraft] = useState(value);
+  const [focused, setFocused] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!focused && !error) {
+      setDraft(value);
+    }
+  }, [value, focused, error]);
+
+  const filterInput = (raw: string): string => {
+    let out = '';
+    for (let i = 0; i < raw.length; i++) {
+      const ch = raw[i];
+      if (ch === '#') {
+        if (out.length === 0) out += '#';
+      } else if (/^[0-9a-zA-Z]$/.test(ch)) {
+        out += ch;
+      }
+    }
+    return out;
+  };
+
+  const commit = (raw: string) => {
+    const stripped = raw.startsWith('#') ? raw.slice(1) : raw;
+    if (/^[0-9a-fA-F]{6}$/.test(stripped)) {
+      const normalized = stripped.toUpperCase();
+      setError(null);
+      setDraft(normalized);
+      if (normalized !== value) onCommit(normalized);
+    } else {
+      setError('请输入 6 位十六进制颜色代码');
+    }
+  };
+
+  return (
+    <div className="field-group hex-field-group">
+      <label className="field-label" htmlFor={id}>
+        {label}
+      </label>
+      <div className={`hex-color-shell ${error ? 'input-error' : ''}`}>
+        <label className="hex-swatch-wrap" title="选择颜色">
+          <input
+            type="color"
+            className="hex-native-picker"
+            value={`#${normalizeHex6(value, 'FFFFFF')}`}
+            onChange={(e) => {
+              const hex = normalizeHex6(e.target.value, value);
+              setError(null);
+              setDraft(hex);
+              onCommit(hex);
+            }}
+          />
+          <span
+            className="hex-swatch-preview"
+            style={{ backgroundColor: `#${normalizeHex6(value, 'FFFFFF')}` }}
+          />
+        </label>
+        <input
+          id={id}
+          type="text"
+          className="hex-text-input"
+          value={draft}
+          maxLength={12}
+          spellCheck={false}
+          autoComplete="off"
+          placeholder="RRGGBB"
+          onFocus={() => setFocused(true)}
+          onChange={(e) => {
+            const filtered = filterInput(e.target.value);
+            setDraft(filtered);
+            if (error) {
+              const stripped = filtered.startsWith('#') ? filtered.slice(1) : filtered;
+              if (/^[0-9a-fA-F]{6}$/.test(stripped)) {
+                setError(null);
+              }
+            }
+          }}
+          onBlur={() => {
+            setFocused(false);
+            commit(draft);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              commit(draft);
+              e.currentTarget.blur();
+            }
+          }}
+        />
+      </div>
+      {error && <div className="error-hint">{error}</div>}
+    </div>
+  );
+};
+
 const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
   config,
-  formulaError,
+  formulaErrors,
+  alphaTemplateReport,
   pulseGenerate,
   onChange,
-  onChannelChange,
+  onToggleAlphaMode,
+  onAddVariable,
+  onRemoveVariable,
+  onXChannelChange,
+  onYVarChange,
+  onYChannelChange,
+  onRgbSubChange,
+  onRgbModeChange,
+  onRgbGradientChange,
+  onRgbGradientChannelChange,
+  onConvertRgbGradientToChannels,
+  onRgbAxisChange,
+  onRgbAxisChannelChange,
   onImportConfig,
   onGenerate,
 }) => {
@@ -51,78 +219,41 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
   const [importOpen, setImportOpen] = useState(false);
   const [importText, setImportText] = useState('');
   const [importError, setImportError] = useState<string | null>(null);
+  const [soundOn, setSoundOn] = useState<boolean>(() => isSoundEnabled());
 
-  const activeKey = config.activeChannel;
-  const activeChannel = activeKey === 'x' ? config.xChannel : config.yChannel;
-  const activeEasing = EASING_MAP[activeChannel.easingId] ?? EASINGS[0];
-  const isYFormula = activeKey === 'y' && config.yMode === 'formula';
+  const variables = useMemo(() => getVariableMetas(config), [config]);
+  const activeMeta =
+    variables.find((v) => v.id === config.activeVarId) ?? variables[0];
 
-  const liveBezierCss = activeChannel.useBezierEdit
-    ? formatPiecewiseBezierCss(activeChannel.bezierAnchors)
-    : activeEasing.cssText;
+  const activeX =
+    activeMeta.category === 'x'
+      ? config.xVars.find((v) => v.id === activeMeta.id) ?? config.xVars[0]
+      : null;
+  const activeY =
+    activeMeta.category === 'y'
+      ? config.yVars.find((v) => v.id === activeMeta.id) ?? config.yVars[0]
+      : null;
+  const activeRgb =
+    activeMeta.category === 'rgb'
+      ? config.rgbVars.find((v) => v.id === activeMeta.id) ?? config.rgbVars[0]
+      : null;
 
-  const handleChannelNumber = (key: 'leftValue' | 'rightValue', raw: string) => {
-    const parsed = parseFloat(raw);
-    onChannelChange(activeKey, { [key]: Number.isNaN(parsed) ? 0 : parsed });
-  };
+  const allowedXVars = useMemo(() => {
+    return getAllowedXVarNames(config).filter((n) => n !== 't');
+  }, [config]);
 
-  const handlePowerChange = (raw: string) => {
-    const parsed = parseFloat(raw);
-    if (Number.isNaN(parsed)) {
-      onChannelChange(activeKey, { power: 2 });
-      return;
-    }
-    onChannelChange(activeKey, { power: Math.max(0.01, parsed) });
-  };
-
-  const handleSampleCountChange = (raw: string) => {
-    const parsed = parseInt(raw, 10);
-    if (Number.isNaN(parsed)) {
-      onChange({ sampleCount: 1 });
-      return;
-    }
-    onChange({ sampleCount: Math.max(1, parsed) });
-  };
-
-  const handlePrecisionChange = (raw: string) => {
-    const parsed = parseInt(raw, 10);
-    if (Number.isNaN(parsed)) {
-      onChange({ precision: 3 });
-      return;
-    }
-    onChange({ precision: Math.max(0, Math.min(6, parsed)) });
-  };
-
-  const handleWrapEveryChange = (raw: string) => {
-    if (raw.trim() === '') {
-      onChange({ wrapEvery: 0 });
-      return;
-    }
-    const parsed = parseInt(raw, 10);
-    if (Number.isNaN(parsed) || parsed <= 0) {
-      onChange({ wrapEvery: 0 });
-      return;
-    }
-    onChange({ wrapEvery: parsed });
-  };
-
-  const handleWrapCharsChange = (raw: string) => {
-    if (raw.trim() === '') {
-      onChange({ wrapChars: 0 });
-      return;
-    }
-    const parsed = parseInt(raw, 10);
-    if (Number.isNaN(parsed) || parsed <= 0) {
-      onChange({ wrapChars: 0 });
-      return;
-    }
-    onChange({ wrapChars: parsed });
+  const handleToggleSound = () => {
+    const next = !soundOn;
+    setSoundEnabled(next);
+    setSoundOn(next);
+    if (next) playToggle(true);
   };
 
   const handleExport = async () => {
     const code = exportConfigCode(config);
     const ok = await copyTextToClipboard(code);
     if (ok) {
+      playSuccess();
       setExportToast(true);
       setTimeout(() => setExportToast(false), 2200);
     }
@@ -134,15 +265,476 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
       setImportError(res.error);
       return;
     }
+    playSuccess();
     onImportConfig(res.config);
     setImportOpen(false);
     setImportText('');
     setImportError(null);
   };
 
+  const renderChannelControls = (
+    channel: CurveChannelConfig,
+    onPatch: (patch: Partial<CurveChannelConfig>) => void,
+    showPrecision: boolean
+  ) => {
+    const easing = EASING_MAP[channel.easingId] ?? EASINGS[0];
+    const liveBezierCss = channel.useBezierEdit
+      ? formatPiecewiseBezierCss(channel.bezierAnchors)
+      : easing.cssText;
+
+    return (
+      <>
+        <div className="field-group">
+          <div className="field-label-row">
+            <label className="field-label" htmlFor="select-easing">
+              {UI_TEXT.config.easingLabel}
+            </label>
+          </div>
+          <div className="select-wrap">
+            <select
+              id="select-easing"
+              className="dark-select"
+              value={channel.easingId}
+              onChange={(e) => {
+                playTap();
+                onPatch({ easingId: e.target.value });
+              }}
+            >
+              {EASING_GROUPS.map((grp) => (
+                <optgroup
+                  key={grp.group}
+                  label={grp.group}
+                  style={{ background: '#0b101d', color: '#94a3b8' }}
+                >
+                  {grp.items.map((item) => (
+                    <option
+                      key={item.id}
+                      value={item.id}
+                      style={{ background: '#0e1320', color: '#f1f5f9' }}
+                    >
+                      {item.selectLabel}
+                    </option>
+                  ))}
+                </optgroup>
+              ))}
+            </select>
+            <ChevronDown size={15} className="select-chevron" />
+          </div>
+          <div className="meta-line">
+            <span className={`pill ${channel.useBezierEdit ? 'pill-purple' : 'pill-cyan'}`}>
+              {channel.useBezierEdit ? UI_TEXT.curve.modeBezier : UI_TEXT.curve.modeMath}
+            </span>
+            <span className={liveBezierCss ? 'meta-muted' : 'meta-muted-sans'}>
+              {liveBezierCss ??
+                (channel.useBezierEdit
+                  ? UI_TEXT.curve.customPiecewiseText
+                  : UI_TEXT.curve.mathFormulaFallback)}
+            </span>
+          </div>
+        </div>
+
+        {/* Power Exponent (unbounded, deferred validation) */}
+        {easing.supportsPower && !channel.useBezierEdit && (
+          <div className="field-group">
+            <div className="field-label-row">
+              <label className="field-label" htmlFor="input-power">
+                {UI_TEXT.config.powerLabel}
+              </label>
+            </div>
+            <div className="divisions-row">
+              <NumericInput
+                id="input-power"
+                value={channel.power}
+                mode="scientific"
+                allowNegative={false}
+                min={0.01}
+                fallback={2}
+                onCommit={(power) => onPatch({ power })}
+              />
+              <div className="preset-group">
+                {POWER_PRESETS.map((p) => (
+                  <button
+                    key={p}
+                    type="button"
+                    className={`preset-btn preset-btn-sm ${
+                      Math.abs(channel.power - p) < 0.001 ? 'active' : ''
+                    }`}
+                    onClick={() => {
+                      playTap();
+                      onPatch({ power: p });
+                    }}
+                  >
+                    {p}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Start / End / Precision (supports negatives & scientific notation, precision 0..10) */}
+        <div className={showPrecision ? 'three-col' : 'two-col'}>
+          <div className="field-group">
+            <label className="field-label" htmlFor="input-left">
+              {UI_TEXT.config.leftValueLabel}
+            </label>
+            <NumericInput
+              id="input-left"
+              value={channel.leftValue}
+              mode="scientific"
+              allowNegative
+              fallback={0}
+              onCommit={(leftValue) => onPatch({ leftValue })}
+            />
+          </div>
+          <div className="field-group">
+            <label className="field-label" htmlFor="input-right">
+              {UI_TEXT.config.rightValueLabel}
+            </label>
+            <NumericInput
+              id="input-right"
+              value={channel.rightValue}
+              mode="scientific"
+              allowNegative
+              fallback={1}
+              onCommit={(rightValue) => onPatch({ rightValue })}
+            />
+          </div>
+          {showPrecision && (
+            <div className="field-group">
+              <label className="field-label" htmlFor="input-precision">
+                {UI_TEXT.config.precisionLabel}
+              </label>
+              <NumericInput
+                id="input-precision"
+                value={config.precision}
+                mode="integer"
+                allowNegative={false}
+                min={0}
+                max={10}
+                fallback={2}
+                onCommit={(precision) => onChange({ precision })}
+              />
+            </div>
+          )}
+        </div>
+
+        {/* Bezier Free Edit Toggle */}
+        <div
+          className="toggle-card compact"
+          role="switch"
+          aria-checked={channel.useBezierEdit}
+          tabIndex={0}
+          onClick={() => {
+            const next = !channel.useBezierEdit;
+            playToggle(next);
+            onPatch({ useBezierEdit: next });
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              const next = !channel.useBezierEdit;
+              playToggle(next);
+              onPatch({ useBezierEdit: next });
+            }
+          }}
+        >
+          <div className={`switch-track ${channel.useBezierEdit ? 'checked' : ''}`}>
+            <div className="switch-thumb" />
+          </div>
+          <div className="toggle-title">{UI_TEXT.config.bezierToggleTitle}</div>
+        </div>
+      </>
+    );
+  };
+
+  const renderRgbPanel = () => {
+    if (!activeRgb) return null;
+    const sub = activeRgb.activeSub;
+    const subAxes: RgbAxis[] = ['R', 'G', 'B'];
+
+    return (
+      <div className="rgb-editor-section">
+        {/* Conflicting Mode Switch: 分通道编辑 vs 渐变过渡 */}
+        <div className="field-label-row">
+          <span className="field-label">{activeMeta.name} 模式</span>
+          <div className="mini-segment" role="group">
+            <button
+              type="button"
+              className={`mini-seg-btn seg-cyan ${
+                activeRgb.rgbMode === 'channels' ? 'active' : ''
+              }`}
+              onClick={() => {
+                if (activeRgb.rgbMode !== 'channels') playTap();
+                onRgbModeChange(activeRgb.id, 'channels');
+              }}
+            >
+              分通道编辑
+            </button>
+            <button
+              type="button"
+              className={`mini-seg-btn ${
+                activeRgb.rgbMode === 'gradient' ? 'active' : ''
+              }`}
+              onClick={() => {
+                if (activeRgb.rgbMode !== 'gradient') playTap();
+                onRgbModeChange(activeRgb.id, 'gradient');
+              }}
+            >
+              渐变过渡
+            </button>
+          </div>
+        </div>
+
+        {activeRgb.rgbMode === 'gradient' ? (
+          <div className="rgb-gradient-panel">
+            <div className="two-col">
+              <HexColorField
+                id="input-rgb-grad-start"
+                label="起点颜色 (RRGGBB)"
+                value={activeRgb.gradient.startHex}
+                onCommit={(startHex) =>
+                  onRgbGradientChange(activeRgb.id, { startHex })
+                }
+              />
+              <HexColorField
+                id="input-rgb-grad-end"
+                label="终点颜色 (RRGGBB)"
+                value={activeRgb.gradient.endHex}
+                onCommit={(endHex) =>
+                  onRgbGradientChange(activeRgb.id, { endHex })
+                }
+              />
+            </div>
+
+            <div className="field-group">
+              <label className="field-label" htmlFor="select-rgb-grad-algo">
+                渐变过渡算法
+              </label>
+              <div className="select-wrap">
+                <select
+                  id="select-rgb-grad-algo"
+                  className="dark-select"
+                  value={activeRgb.gradient.algorithm}
+                  onChange={(e) => {
+                    playTap();
+                    onRgbGradientChange(activeRgb.id, {
+                      algorithm: e.target.value as RgbGradientAlgorithm,
+                    });
+                  }}
+                >
+                  {RGB_GRADIENT_ALGORITHMS.map((algo) => (
+                    <option
+                      key={algo.id}
+                      value={algo.id}
+                      style={{ background: '#0e1320', color: '#f1f5f9' }}
+                    >
+                      {algo.label}
+                    </option>
+                  ))}
+                </select>
+                <ChevronDown size={15} className="select-chevron" />
+              </div>
+            </div>
+
+            <div className="field-label-row">
+              <span className="field-label">进度控制</span>
+              <div className="mini-segment" role="group">
+                <button
+                  type="button"
+                  className={`mini-seg-btn seg-cyan ${
+                    activeRgb.gradient.mode === 'curve' ? 'active' : ''
+                  }`}
+                  onClick={() => {
+                    if (activeRgb.gradient.mode !== 'curve') playTap();
+                    onRgbGradientChange(activeRgb.id, { mode: 'curve' });
+                  }}
+                >
+                  {UI_TEXT.config.yModeCurve}
+                </button>
+                <button
+                  type="button"
+                  className={`mini-seg-btn ${
+                    activeRgb.gradient.mode === 'formula' ? 'active' : ''
+                  }`}
+                  onClick={() => {
+                    if (activeRgb.gradient.mode !== 'formula') playTap();
+                    onRgbGradientChange(activeRgb.id, { mode: 'formula' });
+                  }}
+                >
+                  函数 f(t)
+                </button>
+              </div>
+            </div>
+
+            {activeRgb.gradient.mode === 'formula' ? (
+              <FormulaEditor
+                prefixName="Progress"
+                prefixColorClass="formula-prefix-progress"
+                availableVars={['t']}
+                value={activeRgb.gradient.formula}
+                error={formulaErrors[`${activeRgb.id}:gradient`]}
+                placeholder="t、t * 2、sin(t * pi)"
+                onChange={(formula) =>
+                  onRgbGradientChange(activeRgb.id, { formula })
+                }
+              />
+            ) : (
+              renderChannelControls(
+                activeRgb.gradient.channel,
+                (patch) => onRgbGradientChannelChange(activeRgb.id, patch),
+                false
+              )
+            )}
+
+            <button
+              type="button"
+              className="rgb-convert-btn"
+              onClick={() => {
+                playSuccess();
+                onConvertRgbGradientToChannels(activeRgb.id);
+              }}
+            >
+              <Sliders size={13} />
+              <span>转换为分通道编辑</span>
+            </button>
+          </div>
+        ) : (
+          <>
+            <div className="rgb-sub-tabs" role="tablist">
+              <button
+                type="button"
+                className={`rgb-sub-tab sub-merged ${sub === 'merged' ? 'active' : ''}`}
+                onClick={() => {
+                  if (sub !== 'merged') playTap();
+                  onRgbSubChange(activeRgb.id, 'merged');
+                }}
+              >
+                合并
+              </button>
+              {subAxes.map((ax) => (
+                <button
+                  key={ax}
+                  type="button"
+                  className={`rgb-sub-tab sub-${ax.toLowerCase()} ${sub === ax ? 'active' : ''}`}
+                  onClick={() => {
+                    if (sub !== ax) playTap();
+                    onRgbSubChange(activeRgb.id, ax);
+                  }}
+                >
+                  {ax}
+                </button>
+              ))}
+            </div>
+
+            {sub === 'merged' ? (
+              <div className="rgb-summary-grid">
+                {subAxes.map((ax) => {
+                  const cfg = activeRgb[ax];
+                  const err = formulaErrors[`${activeRgb.id}:${ax}`];
+                  return (
+                    <button
+                      key={ax}
+                      type="button"
+                      className={`rgb-summary-chip chip-${ax.toLowerCase()} ${err ? 'has-err' : ''}`}
+                      onClick={() => {
+                        playTap();
+                        onRgbSubChange(activeRgb.id, ax);
+                      }}
+                    >
+                      <span className={`rgb-chip-key fn-hl-${ax.toLowerCase()}`}>{ax}</span>
+                      <span className="rgb-chip-val">
+                        {cfg.mode === 'formula'
+                          ? `= ${cfg.formula}`
+                          : cfg.channel.useBezierEdit
+                          ? `贝塞尔(${cfg.channel.bezierAnchors.length}点)`
+                          : `${cfg.channel.leftValue} → ${cfg.channel.rightValue}`}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              (() => {
+                const axisCfg = activeRgb[sub];
+                const otherAxes = subAxes.filter((a) => a !== sub);
+                const axisErr = formulaErrors[`${activeRgb.id}:${sub}`];
+
+                return (
+                  <>
+                    <div className="field-label-row">
+                      <span className="field-label">
+                        通道 <span className={`fn-hl-${sub.toLowerCase()}`}>{sub}</span>
+                      </span>
+                      <div className="mini-segment" role="group">
+                        <button
+                          type="button"
+                          className={`mini-seg-btn seg-cyan ${
+                            axisCfg.mode === 'curve' ? 'active' : ''
+                          }`}
+                          onClick={() => {
+                            if (axisCfg.mode !== 'curve') playTap();
+                            onRgbAxisChange(activeRgb.id, sub, { mode: 'curve' });
+                          }}
+                        >
+                          {UI_TEXT.config.yModeCurve}
+                        </button>
+                        <button
+                          type="button"
+                          className={`mini-seg-btn ${
+                            axisCfg.mode === 'formula' ? 'active' : ''
+                          }`}
+                          onClick={() => {
+                            if (axisCfg.mode !== 'formula') playTap();
+                            onRgbAxisChange(activeRgb.id, sub, { mode: 'formula' });
+                          }}
+                        >
+                          函数
+                        </button>
+                      </div>
+                    </div>
+
+                    {axisCfg.mode === 'formula' ? (
+                      <FormulaEditor
+                        prefixName={sub}
+                        prefixColorClass={`formula-prefix-${sub.toLowerCase()}`}
+                        availableVars={[...otherAxes, 't']}
+                        showHexToggle
+                        hexMode={axisCfg.hexMode}
+                        onHexModeChange={(hexMode) =>
+                          onRgbAxisChange(activeRgb.id, sub, { hexMode })
+                        }
+                        value={axisCfg.formula}
+                        error={axisErr}
+                        placeholder={
+                          axisCfg.hexMode
+                            ? `${otherAxes[0]} + 20 或 t * FF（16进制）`
+                            : `${otherAxes[0]} + 32 或 t * 255（10进制）`
+                        }
+                        onChange={(formula) =>
+                          onRgbAxisChange(activeRgb.id, sub, { formula })
+                        }
+                      />
+                    ) : (
+                      renderChannelControls(
+                        axisCfg.channel,
+                        (patch) => onRgbAxisChannelChange(activeRgb.id, sub, patch),
+                        false
+                      )
+                    )}
+                  </>
+                );
+              })()
+            )}
+          </>
+        )}
+      </div>
+    );
+  };
+
   return (
     <section className="panel-card config-card" aria-label={UI_TEXT.config.title}>
-      {/* Header (Load Example removed; clean Import & Export buttons) */}
+      {/* Header */}
       <div className="panel-header">
         <div>
           <div className="panel-eyebrow">{UI_TEXT.config.eyebrow}</div>
@@ -151,8 +743,20 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
         <div className="header-btn-group">
           <button
             type="button"
+            className={`ghost-btn compact-btn sound-toggle-btn ${soundOn ? '' : 'muted'}`}
+            onClick={handleToggleSound}
+            title={soundOn ? UI_TEXT.config.soundOnTitle : UI_TEXT.config.soundOffTitle}
+            aria-label={
+              soundOn ? UI_TEXT.config.soundOnTitle : UI_TEXT.config.soundOffTitle
+            }
+          >
+            {soundOn ? <Volume2 size={13} /> : <VolumeX size={13} />}
+          </button>
+          <button
+            type="button"
             className="ghost-btn compact-btn"
             onClick={() => {
+              playTap();
               setImportOpen((v) => !v);
               setImportError(null);
             }}
@@ -237,250 +841,220 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
         </div>
       )}
 
-      {/* Field 1: Generic Repeat Template */}
+      {/* Field 1: Generic Repeat Template + Sweeping Rainbow Alpha Syntax Mode Toggle */}
       <div className="field-group">
         <div className="field-label-row">
           <span className="field-label">{UI_TEXT.config.templateLabel}</span>
+          <button
+            type="button"
+            className={`alpha-rainbow-btn ${config.alphaMode ? 'active' : ''}`}
+            aria-pressed={config.alphaMode}
+            onClick={() => {
+              const next = !config.alphaMode;
+              playRainbowToggle(next);
+              onToggleAlphaMode(next);
+            }}
+          >
+            <span className="alpha-rainbow-content">
+              <Sparkles size={11} />
+              <span>{UI_TEXT.config.alphaModeBtn}</span>
+            </span>
+          </button>
         </div>
         <TemplateEditor
           value={config.template}
+          variables={variables}
+          alphaMode={config.alphaMode}
+          alphaReport={alphaTemplateReport}
           onChange={(template) => onChange({ template })}
         />
       </div>
 
-      {/* Field 2: Variable Channel Tabs (x / y) */}
-      <div className="field-group">
+      {/* Separated Curve Editing Section (from 曲线应用对象 to before 采样数) */}
+      <div className="curve-config-section">
+        {/* Field 2: Variable Selector (supports multi-x, multi-y, and Alpha multi-RGB) */}
+        <div className="field-group">
         <div className="field-label-row">
           <span className="field-label">{UI_TEXT.config.activeChannelLabel}</span>
-          {activeKey === 'y' && (
+          <div className="var-add-group">
+            <button
+              type="button"
+              className="var-add-btn add-x"
+              title="添加新的 x 变量"
+              onClick={() => {
+                playTap();
+                onAddVariable('x');
+              }}
+            >
+              <Plus size={10} />
+              <span>x</span>
+            </button>
+            <button
+              type="button"
+              className="var-add-btn add-y"
+              title="添加新的 y 变量"
+              onClick={() => {
+                playTap();
+                onAddVariable('y');
+              }}
+            >
+              <Plus size={10} />
+              <span>y</span>
+            </button>
+            {config.alphaMode && (
+              <button
+                type="button"
+                className="var-add-btn add-rgb"
+                title="添加新的 RGB 变量"
+                onClick={() => {
+                  playTap();
+                  onAddVariable('rgb');
+                }}
+              >
+                <Plus size={10} />
+                <span>RGB</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div
+          className={`channel-tabs ${variables.length > 2 ? 'multi-tabs' : ''}`}
+          role="tablist"
+        >
+          {variables.map((meta) => {
+            const isActive = meta.id === activeMeta.id;
+            const catCount =
+              meta.category === 'x'
+                ? config.xVars.length
+                : meta.category === 'y'
+                ? config.yVars.length
+                : config.rgbVars.length;
+            const canRemove = catCount > 1;
+            const displayLabel =
+              variables.length <= 2 ? `变量 ${meta.name}` : meta.name;
+
+            return (
+              <div
+                key={meta.id}
+                role="tab"
+                tabIndex={0}
+                aria-selected={isActive}
+                className={`channel-tab tab-${meta.category} ${isActive ? 'active' : ''}`}
+                onClick={() => {
+                  if (!isActive) playTap();
+                  onChange({ activeVarId: meta.id });
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    if (!isActive) playTap();
+                    onChange({ activeVarId: meta.id });
+                  }
+                }}
+              >
+                <span className={meta.category === 'rgb' ? 'rgb-text-grad' : undefined}>
+                  {displayLabel}
+                </span>
+                {canRemove && (
+                  <button
+                    type="button"
+                    className="tab-remove-btn"
+                    title={`删除 ${meta.name}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      playSoftDelete();
+                      onRemoveVariable(meta.id);
+                    }}
+                  >
+                    <X size={10} />
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Active Variable Editor Area */}
+      {activeX &&
+        renderChannelControls(
+          activeX.channel,
+          (patch) => onXChannelChange(activeX.id, patch),
+          true
+        )}
+
+      {activeY && (
+        <>
+          <div className="field-label-row">
+            <span className="field-label">{activeMeta.name} 模式</span>
             <div className="mini-segment" role="group">
               <button
                 type="button"
-                className={`mini-seg-btn ${config.yMode === 'curve' ? 'active' : ''}`}
-                onClick={() => onChange({ yMode: 'curve' })}
+                className={`mini-seg-btn ${activeY.mode === 'curve' ? 'active' : ''}`}
+                onClick={() => {
+                  if (activeY.mode !== 'curve') playTap();
+                  onYVarChange(activeY.id, { mode: 'curve' });
+                }}
               >
                 {UI_TEXT.config.yModeCurve}
               </button>
               <button
                 type="button"
-                className={`mini-seg-btn ${config.yMode === 'formula' ? 'active' : ''}`}
-                onClick={() => onChange({ yMode: 'formula' })}
+                className={`mini-seg-btn ${activeY.mode === 'formula' ? 'active' : ''}`}
+                onClick={() => {
+                  if (activeY.mode !== 'formula') playTap();
+                  onYVarChange(activeY.id, { mode: 'formula' });
+                }}
               >
                 {UI_TEXT.config.yModeFormula}
               </button>
             </div>
-          )}
-        </div>
-        <div className="channel-tabs" role="tablist">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeKey === 'x'}
-            className={`channel-tab tab-x ${activeKey === 'x' ? 'active' : ''}`}
-            onClick={() => onChange({ activeChannel: 'x' })}
-          >
-            {UI_TEXT.config.channelX}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeKey === 'y'}
-            className={`channel-tab tab-y ${activeKey === 'y' ? 'active' : ''}`}
-            onClick={() => onChange({ activeChannel: 'y' })}
-          >
-            {UI_TEXT.config.channelY}
-          </button>
-        </div>
-      </div>
-
-      {/* Formula Mode for y = f(x) */}
-      {isYFormula ? (
-        <div className="field-group">
-          <div className="field-label-row">
-            <label className="field-label" htmlFor="input-y-formula">
-              {UI_TEXT.config.formulaLabel}
-            </label>
-          </div>
-          <FormulaEditor
-            value={config.yFormula}
-            error={formulaError}
-            onChange={(yFormula) => onChange({ yFormula })}
-          />
-          <div className="field-group" style={{ marginTop: 4 }}>
-            <label className="field-label" htmlFor="input-precision">
-              {UI_TEXT.config.precisionLabel}
-            </label>
-            <input
-              id="input-precision"
-              type="number"
-              min={0}
-              max={6}
-              step={1}
-              className="dark-input"
-              value={config.precision}
-              onChange={(e) => handlePrecisionChange(e.target.value)}
-            />
-          </div>
-        </div>
-      ) : (
-        <>
-          {/* Easing Preset Select */}
-          <div className="field-group">
-            <div className="field-label-row">
-              <label className="field-label" htmlFor="select-easing">
-                {UI_TEXT.config.easingLabel}
-              </label>
-            </div>
-            <div className="select-wrap">
-              <select
-                id="select-easing"
-                className="dark-select"
-                value={activeChannel.easingId}
-                onChange={(e) => onChannelChange(activeKey, { easingId: e.target.value })}
-              >
-                {EASING_GROUPS.map((grp) => (
-                  <optgroup
-                    key={grp.group}
-                    label={grp.group}
-                    style={{ background: '#0b101d', color: '#94a3b8' }}
-                  >
-                    {grp.items.map((item) => (
-                      <option
-                        key={item.id}
-                        value={item.id}
-                        style={{ background: '#0e1320', color: '#f1f5f9' }}
-                      >
-                        {item.selectLabel}
-                      </option>
-                    ))}
-                  </optgroup>
-                ))}
-              </select>
-              <ChevronDown size={15} className="select-chevron" />
-            </div>
-            <div className="meta-line">
-              <span
-                className={`pill ${activeChannel.useBezierEdit ? 'pill-purple' : 'pill-cyan'}`}
-              >
-                {activeChannel.useBezierEdit
-                  ? UI_TEXT.curve.modeBezier
-                  : UI_TEXT.curve.modeMath}
-              </span>
-              <span className={liveBezierCss ? 'meta-muted' : 'meta-muted-sans'}>
-                {liveBezierCss ??
-                  (activeChannel.useBezierEdit
-                    ? UI_TEXT.curve.customPiecewiseText
-                    : UI_TEXT.curve.mathFormulaFallback)}
-              </span>
-            </div>
           </div>
 
-          {/* Power Exponent (No upper limit) */}
-          {activeEasing.supportsPower && !activeChannel.useBezierEdit && (
+          {activeY.mode === 'formula' ? (
             <div className="field-group">
               <div className="field-label-row">
-                <label className="field-label" htmlFor="input-power">
-                  {UI_TEXT.config.powerLabel}
+                <label className="field-label" htmlFor={`input-formula-${activeMeta.name}`}>
+                  {UI_TEXT.config.formulaLabel}
                 </label>
               </div>
-              <div className="divisions-row">
-                <input
-                  id="input-power"
-                  type="number"
-                  min={0.01}
-                  step="any"
-                  className="dark-input"
-                  value={activeChannel.power}
-                  onChange={(e) => handlePowerChange(e.target.value)}
+              <FormulaEditor
+                prefixName={activeMeta.name}
+                prefixColorClass="formula-prefix-y"
+                availableVars={allowedXVars}
+                value={activeY.formula}
+                error={formulaErrors[activeY.id]}
+                onChange={(formula) => onYVarChange(activeY.id, { formula })}
+              />
+              <div className="field-group" style={{ marginTop: 4 }}>
+                <label className="field-label" htmlFor="input-precision">
+                  {UI_TEXT.config.precisionLabel}
+                </label>
+                <NumericInput
+                  id="input-precision"
+                  value={config.precision}
+                  mode="integer"
+                  allowNegative={false}
+                  min={0}
+                  max={10}
+                  fallback={2}
+                  onCommit={(precision) => onChange({ precision })}
                 />
-                <div className="preset-group">
-                  {POWER_PRESETS.map((p) => (
-                    <button
-                      key={p}
-                      type="button"
-                      className={`preset-btn preset-btn-sm ${
-                        Math.abs(activeChannel.power - p) < 0.001 ? 'active' : ''
-                      }`}
-                      onClick={() => onChannelChange(activeKey, { power: p })}
-                    >
-                      {p}
-                    </button>
-                  ))}
-                </div>
               </div>
             </div>
+          ) : (
+            renderChannelControls(
+              activeY.channel,
+              (patch) => onYChannelChange(activeY.id, patch),
+              true
+            )
           )}
-
-          {/* Endpoints & Precision */}
-          <div className="three-col">
-            <div className="field-group">
-              <label className="field-label" htmlFor="input-left">
-                {UI_TEXT.config.leftValueLabel}
-              </label>
-              <input
-                id="input-left"
-                type="number"
-                step="any"
-                className="dark-input"
-                value={activeChannel.leftValue}
-                onChange={(e) => handleChannelNumber('leftValue', e.target.value)}
-              />
-            </div>
-            <div className="field-group">
-              <label className="field-label" htmlFor="input-right">
-                {UI_TEXT.config.rightValueLabel}
-              </label>
-              <input
-                id="input-right"
-                type="number"
-                step="any"
-                className="dark-input"
-                value={activeChannel.rightValue}
-                onChange={(e) => handleChannelNumber('rightValue', e.target.value)}
-              />
-            </div>
-            <div className="field-group">
-              <label className="field-label" htmlFor="input-precision">
-                {UI_TEXT.config.precisionLabel}
-              </label>
-              <input
-                id="input-precision"
-                type="number"
-                min={0}
-                max={6}
-                step={1}
-                className="dark-input"
-                value={config.precision}
-                onChange={(e) => handlePrecisionChange(e.target.value)}
-              />
-            </div>
-          </div>
-
-          {/* Bezier Free Edit Toggle */}
-          <div
-            className="toggle-card compact"
-            role="switch"
-            aria-checked={activeChannel.useBezierEdit}
-            tabIndex={0}
-            onClick={() =>
-              onChannelChange(activeKey, { useBezierEdit: !activeChannel.useBezierEdit })
-            }
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                onChannelChange(activeKey, {
-                  useBezierEdit: !activeChannel.useBezierEdit,
-                });
-              }
-            }}
-          >
-            <div className={`switch-track ${activeChannel.useBezierEdit ? 'checked' : ''}`}>
-              <div className="switch-thumb" />
-            </div>
-            <div className="toggle-title">{UI_TEXT.config.bezierToggleTitle}</div>
-          </div>
         </>
       )}
+
+      {activeRgb && renderRgbPanel()}
+      </div>
 
       {/* Sample Count */}
       <div className="field-group">
@@ -490,14 +1064,14 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
           </label>
         </div>
         <div className="divisions-row">
-          <input
+          <NumericInput
             id="input-sample-count"
-            type="number"
-            min={1}
-            step={1}
-            className="dark-input"
             value={config.sampleCount}
-            onChange={(e) => handleSampleCountChange(e.target.value)}
+            mode="integer"
+            allowNegative={false}
+            min={1}
+            fallback={16}
+            onCommit={(sampleCount) => onChange({ sampleCount })}
           />
           <div className="preset-group" role="group">
             {SAMPLE_PRESETS.map((preset) => (
@@ -507,7 +1081,10 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
                 className={`preset-btn preset-btn-wide ${
                   config.sampleCount === preset ? 'active' : ''
                 }`}
-                onClick={() => onChange({ sampleCount: preset })}
+                onClick={() => {
+                  playTap();
+                  onChange({ sampleCount: preset });
+                }}
               >
                 {preset}
               </button>
@@ -516,7 +1093,7 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
         </div>
       </div>
 
-      {/* Dual-Mode Line Wrapping: 按项 / 按字数 */}
+      {/* Dual-Mode Line Wrapping */}
       <div className="field-group">
         <div className="field-label-row">
           <label
@@ -533,7 +1110,10 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
               className={`mini-seg-btn seg-cyan ${
                 config.wrapMode === 'items' ? 'active' : ''
               }`}
-              onClick={() => onChange({ wrapMode: 'items' })}
+              onClick={() => {
+                if (config.wrapMode !== 'items') playTap();
+                onChange({ wrapMode: 'items' });
+              }}
             >
               {UI_TEXT.config.wrapModeItems}
             </button>
@@ -542,7 +1122,10 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
               className={`mini-seg-btn seg-cyan ${
                 config.wrapMode === 'chars' ? 'active' : ''
               }`}
-              onClick={() => onChange({ wrapMode: 'chars' })}
+              onClick={() => {
+                if (config.wrapMode !== 'chars') playTap();
+                onChange({ wrapMode: 'chars' });
+              }}
             >
               {UI_TEXT.config.wrapModeChars}
             </button>
@@ -553,15 +1136,15 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
           <div className="wrap-row">
             <div className="wrap-inline-input">
               <span className="wrap-affix">{UI_TEXT.config.wrapPrefix}</span>
-              <input
+              <NumericInput
                 id="input-wrap-every"
-                type="number"
-                min={0}
-                step={1}
                 className="dark-input wrap-num-input"
-                value={config.wrapEvery === 0 ? '' : config.wrapEvery}
+                value={config.wrapEvery}
+                mode="integer"
+                allowNegative={false}
+                emptyAsZero
                 placeholder="—"
-                onChange={(e) => handleWrapEveryChange(e.target.value)}
+                onCommit={(wrapEvery) => onChange({ wrapEvery })}
               />
               <span className="wrap-affix">{UI_TEXT.config.wrapItemsSuffix}</span>
             </div>
@@ -573,9 +1156,10 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
                   className={`preset-btn preset-btn-sm ${
                     config.wrapEvery === preset ? 'active' : ''
                   }`}
-                  onClick={() =>
-                    onChange({ wrapEvery: config.wrapEvery === preset ? 0 : preset })
-                  }
+                  onClick={() => {
+                    playTap();
+                    onChange({ wrapEvery: config.wrapEvery === preset ? 0 : preset });
+                  }}
                 >
                   {preset}
                 </button>
@@ -586,15 +1170,15 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
           <div className="wrap-row">
             <div className="wrap-inline-input">
               <span className="wrap-affix">{UI_TEXT.config.wrapPrefix}</span>
-              <input
+              <NumericInput
                 id="input-wrap-chars"
-                type="number"
-                min={0}
-                step={1}
                 className="dark-input wrap-num-input wrap-chars-input"
-                value={config.wrapChars === 0 ? '' : config.wrapChars}
+                value={config.wrapChars}
+                mode="integer"
+                allowNegative={false}
+                emptyAsZero
                 placeholder="—"
-                onChange={(e) => handleWrapCharsChange(e.target.value)}
+                onCommit={(wrapChars) => onChange({ wrapChars })}
               />
               <span className="wrap-affix">{UI_TEXT.config.wrapCharsSuffix}</span>
             </div>
@@ -602,7 +1186,10 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
               <input
                 type="checkbox"
                 checked={config.wrapPreserveItems}
-                onChange={(e) => onChange({ wrapPreserveItems: e.target.checked })}
+                onChange={(e) => {
+                  playToggle(e.target.checked);
+                  onChange({ wrapPreserveItems: e.target.checked });
+                }}
               />
               <span className="preserve-check-box" aria-hidden="true">
                 {config.wrapPreserveItems && <Check size={11} strokeWidth={3} />}

@@ -1,39 +1,57 @@
-import React, { useEffect, useRef } from 'react';
-import { Trash2 } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { AlertCircle, AlertTriangle, CheckCircle2, Trash2 } from 'lucide-react';
 import {
-  TOKEN_DEFINITIONS,
-  TOKEN_DEF_MAP,
   TemplatePart,
-  TokenKey,
+  VariableMeta,
   normalizeTemplate,
 } from '../core/generator';
+import {
+  AlphaAnalysisReport,
+  AlphaCompletionItem,
+  AlphaSyntaxHint,
+  analyzeAlphaAtCaret,
+} from '../core/alphaSyntax';
 import { UI_TEXT } from '../config/uiText';
+import { playSoftDelete, playTap, playTokenInsert } from '../utils/sound';
 
 interface TemplateEditorProps {
   value: TemplatePart[];
+  variables: VariableMeta[];
+  alphaMode: boolean;
+  alphaReport: AlphaAnalysisReport | null;
   onChange: (next: TemplatePart[]) => void;
 }
 
-function serializeKey(parts: TemplatePart[]): string {
-  return JSON.stringify(normalizeTemplate(parts));
+function serializeKey(parts: TemplatePart[], metaMap: Map<string, VariableMeta>): string {
+  return JSON.stringify(
+    normalizeTemplate(parts).map((p) =>
+      p.kind === 'text'
+        ? ['t', p.value]
+        : ['v', p.varId, metaMap.get(p.varId)?.name ?? p.varId]
+    )
+  );
 }
 
-function createTokenSpanElement(key: TokenKey): HTMLSpanElement {
-  const def = TOKEN_DEF_MAP[key];
+function createTokenSpanElement(meta: VariableMeta, animate = false): HTMLSpanElement {
   const span = document.createElement('span');
   span.setAttribute('contenteditable', 'false');
-  span.setAttribute('data-token', key);
-  span.className = `tpl-token ${def.colorClass}`;
-  span.textContent = def.label;
+  span.setAttribute('data-var-id', meta.id);
+  span.className = animate
+    ? `tpl-token ${meta.colorClass} token-pop`
+    : `tpl-token ${meta.colorClass}`;
+  span.textContent = meta.name;
   return span;
 }
 
-function parseDomToTemplate(root: HTMLElement): TemplatePart[] {
+function parseDomToTemplate(
+  root: HTMLElement,
+  validIds: Set<string>
+): TemplatePart[] {
   const parts: TemplatePart[] = [];
 
   const walk = (node: Node) => {
     if (node.nodeType === Node.TEXT_NODE) {
-      // Preserve consecutive spaces (convert NBSP -> ASCII space), strip zero-width & newlines
       const raw = (node.textContent ?? '')
         .replace(/\u200B/g, '')
         .replace(/\u00A0/g, ' ')
@@ -47,16 +65,13 @@ function parseDomToTemplate(root: HTMLElement): TemplatePart[] {
     if (node.nodeType !== Node.ELEMENT_NODE) return;
     const el = node as HTMLElement;
 
-    const tokenAttr = el.getAttribute('data-token') as TokenKey | null;
-    if (tokenAttr && tokenAttr in TOKEN_DEF_MAP) {
-      parts.push({ kind: 'token', key: tokenAttr });
+    const varId = el.getAttribute('data-var-id');
+    if (varId && validIds.has(varId)) {
+      parts.push({ kind: 'token', varId });
       return;
     }
 
-    // Template editor does not accept line breaks (<br>)
-    if (el.tagName === 'BR') {
-      return;
-    }
+    if (el.tagName === 'BR') return;
 
     el.childNodes.forEach((child) => walk(child));
   };
@@ -65,15 +80,135 @@ function parseDomToTemplate(root: HTMLElement): TemplatePart[] {
   return normalizeTemplate(parts);
 }
 
-export const TemplateEditor: React.FC<TemplateEditorProps> = ({ value, onChange }) => {
+function getTextBeforeCaret(root: HTMLElement): string | null {
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0) return null;
+  const range = sel.getRangeAt(0);
+  if (!root.contains(range.endContainer)) return null;
+
+  const pre = document.createRange();
+  pre.selectNodeContents(root);
+  pre.setEnd(range.endContainer, range.endOffset);
+
+  const frag = pre.cloneContents();
+  let out = '';
+  const walk = (node: Node) => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      out += (node.textContent ?? '').replace(/\u00A0/g, ' ');
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    const el = node as HTMLElement;
+    if (el.getAttribute('data-var-id')) {
+      out += '1';
+      return;
+    }
+    el.childNodes.forEach((c) => walk(c));
+  };
+  frag.childNodes.forEach((c) => walk(c));
+  return out;
+}
+
+function getTextAfterCaretInTag(root: HTMLElement): string {
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0) return '';
+  const range = sel.getRangeAt(0);
+  if (!root.contains(range.endContainer)) return '';
+
+  const post = document.createRange();
+  post.selectNodeContents(root);
+  post.setStart(range.endContainer, range.endOffset);
+
+  const frag = post.cloneContents();
+  let out = '';
+  const walk = (node: Node) => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      out += (node.textContent ?? '').replace(/\u00A0/g, ' ');
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    const el = node as HTMLElement;
+    if (el.getAttribute('data-var-id')) {
+      out += '1';
+      return;
+    }
+    el.childNodes.forEach((c) => walk(c));
+  };
+  frag.childNodes.forEach((c) => walk(c));
+
+  // Stop at the start of the next `<` tag or a slot-separating newline
+  const nextOpen = out.indexOf('<');
+  return nextOpen === -1 ? out : out.slice(0, nextOpen);
+}
+
+function getCaretViewportRect(root: HTMLElement): { x: number; y: number } | null {
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0) return null;
+  const range = sel.getRangeAt(0);
+  if (!root.contains(range.endContainer)) return null;
+
+  const collapsed = range.cloneRange();
+  collapsed.collapse(false);
+
+  const rects = collapsed.getClientRects();
+  if (rects.length > 0) {
+    const r = rects[rects.length - 1];
+    if (r.left !== 0 || r.top !== 0) {
+      return { x: r.right, y: r.bottom };
+    }
+  }
+
+  const fallback = collapsed.getBoundingClientRect();
+  if (fallback.left !== 0 || fallback.top !== 0) {
+    return { x: fallback.right, y: fallback.bottom };
+  }
+
+  // Fallback to editor top-left inner padding
+  const box = root.getBoundingClientRect();
+  return { x: box.left + 16, y: box.top + 28 };
+}
+
+export const TemplateEditor: React.FC<TemplateEditorProps> = ({
+  value,
+  variables,
+  alphaMode,
+  alphaReport,
+  onChange,
+}) => {
   const editorRef = useRef<HTMLDivElement>(null);
   const savedRangeRef = useRef<Range | null>(null);
   const lastSyncedKeyRef = useRef<string>('');
 
+  const metaMap = useMemo(
+    () => new Map(variables.map((v) => [v.id, v])),
+    [variables]
+  );
+  const validIds = useMemo(() => new Set(variables.map((v) => v.id)), [variables]);
+
+  const [isFocused, setIsFocused] = useState(false);
+  const [completions, setCompletions] = useState<AlphaCompletionItem[]>([]);
+  const [selectedIdx, setSelectedIdx] = useState(0);
+  const [activeHint, setActiveHint] = useState<AlphaSyntaxHint | null>(null);
+  const [caretPos, setCaretPos] = useState<{ x: number; y: number } | null>(null);
+
+  const closeAssist = () => {
+    setCompletions([]);
+    setActiveHint(null);
+    setSelectedIdx(0);
+    setCaretPos(null);
+  };
+
+  useEffect(() => {
+    if (!alphaMode) {
+      closeAssist();
+    }
+  }, [alphaMode]);
+
+  // Sync DOM only when external template or variable display names change
   useEffect(() => {
     const el = editorRef.current;
     if (!el) return;
-    const incomingKey = serializeKey(value);
+    const incomingKey = serializeKey(value, metaMap);
     if (incomingKey === lastSyncedKeyRef.current) return;
 
     el.innerHTML = '';
@@ -81,21 +216,48 @@ export const TemplateEditor: React.FC<TemplateEditorProps> = ({ value, onChange 
       if (part.kind === 'text') {
         el.appendChild(document.createTextNode(part.value));
       } else {
-        el.appendChild(createTokenSpanElement(part.key));
+        const meta = metaMap.get(part.varId);
+        if (meta) {
+          el.appendChild(createTokenSpanElement(meta));
+        }
       }
     }
     lastSyncedKeyRef.current = incomingKey;
-  }, [value]);
+  }, [value, metaMap]);
 
-  const emitChange = () => {
-    const el = editorRef.current;
-    if (!el) return;
-    const parsed = parseDomToTemplate(el);
-    lastSyncedKeyRef.current = serializeKey(parsed);
-    onChange(parsed);
+  const refreshAlphaAssist = (focusedOverride?: boolean) => {
+    const focused = focusedOverride ?? isFocused;
+    if (!alphaMode || !focused || !editorRef.current) {
+      closeAssist();
+      return;
+    }
+    const before = getTextBeforeCaret(editorRef.current);
+    if (before === null) {
+      closeAssist();
+      return;
+    }
+    const analysis = analyzeAlphaAtCaret(before);
+    if (!analysis.hint && analysis.completions.length === 0) {
+      closeAssist();
+      return;
+    }
+    const pos = getCaretViewportRect(editorRef.current);
+    setCaretPos(pos);
+    setCompletions(analysis.completions);
+    setActiveHint(analysis.hint);
+    setSelectedIdx(0);
   };
 
-  const saveSelection = () => {
+  const emitChange = (focusedOverride?: boolean) => {
+    const el = editorRef.current;
+    if (!el) return;
+    const parsed = parseDomToTemplate(el, validIds);
+    lastSyncedKeyRef.current = serializeKey(parsed, metaMap);
+    onChange(parsed);
+    refreshAlphaAssist(focusedOverride);
+  };
+
+  const saveSelection = (focusedOverride?: boolean) => {
     const el = editorRef.current;
     const sel = window.getSelection();
     if (!el || !sel || sel.rangeCount === 0) return;
@@ -103,12 +265,14 @@ export const TemplateEditor: React.FC<TemplateEditorProps> = ({ value, onChange 
     if (el.contains(range.commonAncestorContainer)) {
       savedRangeRef.current = range.cloneRange();
     }
+    refreshAlphaAssist(focusedOverride);
   };
 
-  const insertToken = (key: TokenKey) => {
+  const insertToken = (meta: VariableMeta) => {
     const el = editorRef.current;
     if (!el) return;
     el.focus();
+    setIsFocused(true);
 
     const sel = window.getSelection();
     if (!sel) return;
@@ -132,8 +296,9 @@ export const TemplateEditor: React.FC<TemplateEditorProps> = ({ value, onChange 
     }
 
     range.deleteContents();
-    const span = createTokenSpanElement(key);
+    const span = createTokenSpanElement(meta, true);
     range.insertNode(span);
+    playTokenInsert();
 
     const afterRange = document.createRange();
     afterRange.setStartAfter(span);
@@ -142,7 +307,96 @@ export const TemplateEditor: React.FC<TemplateEditorProps> = ({ value, onChange 
     sel.addRange(afterRange);
     savedRangeRef.current = afterRange.cloneRange();
 
-    emitChange();
+    emitChange(true);
+  };
+
+  const applyCompletion = (item: AlphaCompletionItem) => {
+    const el = editorRef.current;
+    if (!el) return;
+    el.focus();
+    setIsFocused(true);
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0) return;
+
+    const range = sel.getRangeAt(0);
+    if (!el.contains(range.endContainer)) return;
+
+    const tagTail = getTextAfterCaretInTag(el);
+    const hasClosingAngle = tagTail.includes('>');
+
+    // Compute exact text to insert and caret offset within inserted text,
+    // avoiding duplicate `*`, `=`, `)` or `>` when already present after caret.
+    let insertStr = item.insertText;
+    let caretDeltaFromStart = insertStr.length;
+    let consumeAfterCount = 0;
+
+    if (item.kind === 'command') {
+      const baseCmd = item.insertText.replace(/\*$/, '');
+      const hasImmediateStar = tagTail.startsWith('*');
+      if (hasImmediateStar) {
+        consumeAfterCount = 1; // absorb existing `*` cleanly
+        insertStr = hasClosingAngle ? `${baseCmd}*` : `${baseCmd}*>`;
+        caretDeltaFromStart = baseCmd.length + 1;
+      } else {
+        insertStr = hasClosingAngle ? `${baseCmd}*` : `${baseCmd}*>`;
+        caretDeltaFromStart = baseCmd.length + 1;
+      }
+    } else if (item.kind === 'target') {
+      const baseTarget = item.insertText.replace(/=$/, '');
+      const hasImmediateEq = tagTail.startsWith('=');
+      if (hasImmediateEq) {
+        consumeAfterCount = 1;
+        insertStr = hasClosingAngle ? `${baseTarget}=` : `${baseTarget}=>`;
+        caretDeltaFromStart = baseTarget.length + 1;
+      } else {
+        insertStr = hasClosingAngle ? `${baseTarget}=` : `${baseTarget}=>`;
+        caretDeltaFromStart = baseTarget.length + 1;
+      }
+    } else if (item.kind === 'keyword') {
+      if (item.insertText.startsWith('(')) {
+        const hasRParen = tagTail.includes(')');
+        if (!hasRParen && !hasClosingAngle) {
+          insertStr = `${item.insertText})>`;
+          caretDeltaFromStart = item.insertText.length;
+        } else if (!hasRParen) {
+          insertStr = `${item.insertText})`;
+          caretDeltaFromStart = item.insertText.length;
+        }
+      } else if (!hasClosingAngle) {
+        insertStr = `${item.insertText}>`;
+        caretDeltaFromStart = item.insertText.length;
+      }
+    }
+
+    if (range.endContainer.nodeType === Node.TEXT_NODE) {
+      const textNode = range.endContainer as Text;
+      const endOffset = range.endOffset;
+      const startOffset = Math.max(0, endOffset - item.replaceLen);
+      const cur = textNode.data;
+      const actualConsume = Math.min(consumeAfterCount, cur.length - endOffset);
+      textNode.data =
+        cur.slice(0, startOffset) + insertStr + cur.slice(endOffset + actualConsume);
+      const nextCaret = startOffset + caretDeltaFromStart;
+      const newRange = document.createRange();
+      newRange.setStart(textNode, nextCaret);
+      newRange.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(newRange);
+      savedRangeRef.current = newRange.cloneRange();
+    } else {
+      range.deleteContents();
+      const textNode = document.createTextNode(insertStr);
+      range.insertNode(textNode);
+      const newRange = document.createRange();
+      newRange.setStart(textNode, caretDeltaFromStart);
+      newRange.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(newRange);
+      savedRangeRef.current = newRange.cloneRange();
+    }
+
+    playTokenInsert();
+    emitChange(true);
   };
 
   const handleClear = () => {
@@ -151,13 +405,14 @@ export const TemplateEditor: React.FC<TemplateEditorProps> = ({ value, onChange 
       el.innerHTML = '';
       el.focus();
     }
-    lastSyncedKeyRef.current = serializeKey([]);
+    playSoftDelete();
+    closeAssist();
+    lastSyncedKeyRef.current = serializeKey([], metaMap);
     onChange([]);
   };
 
   const handlePaste = (e: React.ClipboardEvent<HTMLDivElement>) => {
     e.preventDefault();
-    // Preserve spaces, strip line breaks
     const plain = e.clipboardData
       .getData('text/plain')
       .replace(/\u00A0/g, ' ')
@@ -173,34 +428,90 @@ export const TemplateEditor: React.FC<TemplateEditorProps> = ({ value, onChange 
     range.collapse(true);
     sel.removeAllRanges();
     sel.addRange(range);
-    emitChange();
+    emitChange(true);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    // Allow Ctrl+Enter to bubble up to global generate shortcut
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
       return;
     }
-    // Block plain Enter in template editor so newlines are never inserted
+
+    // Restrict Tab strictly to Alpha completion inside template editor;
+    // when nothing can be completed, stay focused and do nothing (never jump to other UI).
+    if (e.key === 'Tab') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (alphaMode && completions.length > 0) {
+        const chosen = completions[selectedIdx] ?? completions[0];
+        if (chosen) applyCompletion(chosen);
+      }
+      return;
+    }
+
+    if (alphaMode && completions.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        playTap();
+        setSelectedIdx((i) => (i + 1) % completions.length);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        playTap();
+        setSelectedIdx((i) => (i - 1 + completions.length) % completions.length);
+        return;
+      }
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        const chosen = completions[selectedIdx] ?? completions[0];
+        if (chosen) applyCompletion(chosen);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeAssist();
+        return;
+      }
+    }
+
     if (e.key === 'Enter') {
       e.preventDefault();
       return;
     }
   };
 
+  // Clamp fixed caret-anchored popover within viewport (rendered via Portal to document.body)
+  const popoverStyle = useMemo<React.CSSProperties | undefined>(() => {
+    if (!caretPos) return undefined;
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 860;
+    const popW = Math.min(316, vw - 24);
+    const left = Math.max(12, Math.min(vw - popW - 12, caretPos.x + 6));
+    const top = Math.max(12, Math.min(vh - 220, caretPos.y + 6));
+    return { left, top, width: popW };
+  }, [caretPos]);
+
+  const showPopover =
+    alphaMode && isFocused && caretPos && (activeHint !== null || completions.length > 0);
+
+  const primaryError = alphaReport?.issues.find((i) => i.severity === 'error');
+  const nestedFuncWarn = alphaReport?.issues.find((i) => i.code === 'nested_func');
+  const overlapWarn = alphaReport?.issues.find((i) => i.code === 'overlap');
+  const boundsWarn = alphaReport?.issues.find((i) => i.code === 'bounds');
+
   return (
     <div className="template-editor-wrap">
       <div className="token-toolbar">
         <div className="token-btn-group">
-          {TOKEN_DEFINITIONS.map((def) => (
+          {variables.map((meta) => (
             <button
-              key={def.key}
+              key={meta.id}
               type="button"
-              className={`token-insert-btn ${def.colorClass}`}
+              className={`token-insert-btn ${meta.colorClass}`}
               onMouseDown={(e) => e.preventDefault()}
-              onClick={() => insertToken(def.key)}
+              onClick={() => insertToken(meta)}
             >
-              <span className="token-insert-key">{UI_TEXT.tokens[def.key].insertText}</span>
+              <span className="token-insert-key">插入{meta.name}</span>
             </button>
           ))}
         </div>
@@ -214,23 +525,183 @@ export const TemplateEditor: React.FC<TemplateEditorProps> = ({ value, onChange 
         </button>
       </div>
 
-      <div
-        ref={editorRef}
-        className="token-editor-surface"
-        contentEditable
-        suppressContentEditableWarning
-        spellCheck={false}
-        role="textbox"
-        aria-multiline="false"
-        aria-label={UI_TEXT.config.templateLabel}
-        data-placeholder={UI_TEXT.config.templatePlaceholder}
-        onInput={emitChange}
-        onKeyUp={saveSelection}
-        onMouseUp={saveSelection}
-        onBlur={saveSelection}
-        onPaste={handlePaste}
-        onKeyDown={handleKeyDown}
-      />
+      <div className="template-surface-anchor">
+        <div
+          ref={editorRef}
+          className={`token-editor-surface ${alphaMode ? 'alpha-active' : ''}`}
+          contentEditable
+          suppressContentEditableWarning
+          spellCheck={false}
+          role="textbox"
+          aria-multiline="false"
+          aria-label={UI_TEXT.config.templateLabel}
+          data-placeholder={UI_TEXT.config.templatePlaceholder}
+          onInput={() => emitChange(true)}
+          onKeyUp={() => saveSelection(true)}
+          onMouseUp={() => saveSelection(true)}
+          onFocus={() => {
+            setIsFocused(true);
+            refreshAlphaAssist(true);
+          }}
+          onBlur={() => {
+            setIsFocused(false);
+            closeAssist();
+          }}
+          onPaste={handlePaste}
+          onKeyDown={handleKeyDown}
+        />
+      </div>
+
+      {/* Caret-anchored floating Alpha hint + autocomplete (portaled to document.body so never offset or clipped) */}
+      {showPopover &&
+        popoverStyle &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div className="alpha-caret-popover" style={popoverStyle}>
+            {activeHint && (
+              <div className="alpha-hint-card" role="status">
+                <div className="alpha-hint-sig">
+                  <span className="alpha-sig-cmd">&lt;{activeHint.command.name}*</span>
+                  {activeHint.command.syntaxKind !== 'note' ? (
+                    <>
+                      <span className="alpha-sig-paren">(</span>
+                      {activeHint.command.displayParams.map((p, idx) => (
+                        <React.Fragment key={p}>
+                          <span
+                            className={
+                              activeHint.inTuple && idx === activeHint.activeParamIndex
+                                ? 'alpha-param-active'
+                                : 'alpha-param'
+                            }
+                          >
+                            {p}
+                          </span>
+                          {idx < activeHint.command.displayParams.length - 1 && (
+                            <span className="alpha-sig-sep">, </span>
+                          )}
+                        </React.Fragment>
+                      ))}
+                      <span className="alpha-sig-paren">)&gt;</span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="alpha-param-active">
+                        {activeHint.command.displayParams[0]}
+                      </span>
+                      <span className="alpha-sig-paren">&gt;</span>
+                    </>
+                  )}
+                </div>
+                <div className="alpha-hint-desc">{activeHint.command.summary}</div>
+                {activeHint.command.examples.length > 0 && (
+                  <div className="alpha-hint-examples">
+                    {activeHint.command.examples.slice(0, 3).map((ex) => (
+                      <code key={ex} className="alpha-ex-code">
+                        {ex}
+                      </code>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {completions.length > 0 && (
+              <div
+                className="alpha-autocomplete-menu"
+                role="listbox"
+                aria-label="Alpha 语法补全"
+              >
+                {completions.map((item, idx) => (
+                  <button
+                    key={`${item.kind}-${item.label}`}
+                    type="button"
+                    role="option"
+                    aria-selected={idx === selectedIdx}
+                    className={`alpha-ac-item ${idx === selectedIdx ? 'selected' : ''}`}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      applyCompletion(item);
+                    }}
+                    onMouseEnter={() => setSelectedIdx(idx)}
+                  >
+                    <span
+                      className={`alpha-ac-kind kind-${item.kind} ${
+                        item.category === '音符'
+                          ? 'cat-note'
+                          : item.category === '显示'
+                          ? 'cat-display'
+                          : item.category === '滤镜'
+                          ? 'cat-filter'
+                          : item.category === '媒体'
+                          ? 'cat-media'
+                          : ''
+                      }`}
+                    >
+                      {item.kind === 'command'
+                        ? item.category ?? 'CMD'
+                        : item.kind === 'target'
+                        ? '对象'
+                        : '关键字'}
+                    </span>
+                    <span className="alpha-ac-label">{item.label}</span>
+                    <span className="alpha-ac-detail">{item.detail}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>,
+          document.body
+        )}
+
+      {/* Alpha Template Syntax & Overlap Diagnostics (normal multi-line wrapping, no fold button) */}
+      {alphaMode && alphaReport && (
+        <div className="alpha-diag-stack">
+          {primaryError ? (
+            <div className="alpha-diag-pill err wrap-normal">
+              <span className="alpha-diag-icon" aria-hidden="true">
+                <AlertCircle size={12} />
+              </span>
+              <span className="alpha-diag-wrap-text">{primaryError.message}</span>
+            </div>
+          ) : alphaReport.foundCommands.length > 0 ? (
+            <div className="alpha-diag-pill ok wrap-normal">
+              <span className="alpha-diag-icon" aria-hidden="true">
+                <CheckCircle2 size={12} />
+              </span>
+              <span className="alpha-diag-wrap-text">
+                Alpha 语法通过 · {alphaReport.foundCommands.join(', ')}
+              </span>
+            </div>
+          ) : null}
+
+          {!primaryError && nestedFuncWarn && (
+            <div className="alpha-diag-pill warn wrap-normal">
+              <span className="alpha-diag-icon" aria-hidden="true">
+                <AlertTriangle size={12} />
+              </span>
+              <span className="alpha-diag-wrap-text">{nestedFuncWarn.message}</span>
+            </div>
+          )}
+
+          {overlapWarn && (
+            <div className="alpha-diag-pill warn wrap-normal">
+              <span className="alpha-diag-icon" aria-hidden="true">
+                <AlertTriangle size={12} />
+              </span>
+              <span className="alpha-diag-wrap-text">{overlapWarn.message}</span>
+            </div>
+          )}
+
+          {!primaryError && boundsWarn && (
+            <div className="alpha-diag-pill warn wrap-normal">
+              <span className="alpha-diag-icon" aria-hidden="true">
+                <AlertTriangle size={12} />
+              </span>
+              <span className="alpha-diag-wrap-text">{boundsWarn.message}</span>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 };
