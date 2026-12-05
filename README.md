@@ -1,5 +1,7 @@
 # 正则文本生成器 · Regular Text Generator
 
+_本项目由 Gemini 4 Neon 模型生成，可用于 maimai 自制社区制谱器 MajdataAlpha ( 项目地址 https://github.com/Jian04/MajdataViewAlpha ) 协助制谱。_
+
 基于缓动曲线与数学函数表达式的通用模板文本生成工具，采用暗黑霓虹风格界面，同时支持 **在线网页版 / 单文件离线网页** 与 **Windows 独立桌面程序（EXE）** 运行。
 
 ## 核心特性
