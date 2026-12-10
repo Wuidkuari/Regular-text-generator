@@ -8,20 +8,47 @@ import {
   CurveChannelConfig,
   GeneratorConfig,
   RgbAxisConfig,
+  RgbSubChannel,
   RgbVariableConfig,
   TemplatePart,
   XVariableConfig,
-  YVariableConfig,
   createDefaultConfig,
   createRgbAxisConfig,
   createRgbGradientConfig,
   createRgbVariable,
+  createXVariable,
   normalizeTemplate,
 } from './generator';
 import { RGB_GRADIENT_ALGO_MAP, RgbGradientAlgorithm, normalizeHex6 } from './colorGradient';
+import {
+  AppWorkspaceMode,
+  QUICK_NOTE_TARGETS,
+  QuickNoteTarget,
+  QuickPositionConfig,
+  QuickSubFeature,
+  createDefaultQuickPositionConfig,
+} from './quickGen';
+import {
+  AqConvertConfig,
+  createDefaultAqConvertConfig,
+} from './aqConverter';
+
+export interface AppExportState {
+  config: GeneratorConfig;
+  workspaceMode: AppWorkspaceMode;
+  quickSubFeature: QuickSubFeature;
+  quickConfig: QuickPositionConfig;
+  aqConfig: AqConvertConfig;
+  playbackBpm: number;
+  playbackDiv: number;
+  baseRingSpeed: number;
+  trackPlaybackRate: number;
+  trackLoop: boolean;
+}
 
 const PREFIX_V2 = 'RTG2:';
 const PREFIX_V1 = 'RTG1:';
+const RGB_SUB_LIST: RgbSubChannel[] = ['merged', 'R', 'G', 'B'];
 
 type CompactAnchor = [number, number, number, number, number, number, number];
 type CompactChannel =
@@ -29,9 +56,15 @@ type CompactChannel =
   | [number, number, number, number]
   | [number, number, number, number, 1, CompactAnchor[]];
 
-type CompactYVar =
-  | [0, CompactChannel]
-  | [1, string, CompactChannel];
+/**
+ * Unified V3 x-variable tuple (stored in `xs` alongside backward-compatible legacy `xs`/`ys` decoding):
+ * - Curve mode:   ['c', name, userNamed(0|1), CompactChannel]
+ * - Formula mode: ['f', name, userNamed(0|1), formula, CompactChannel]
+ */
+type CompactXVar =
+  | ['c', string, 0 | 1, CompactChannel]
+  | ['f', string, 0 | 1, string]
+  | ['f', string, 0 | 1, string, CompactChannel];
 
 type CompactRgbAxis =
   | [0, CompactChannel]
@@ -43,23 +76,77 @@ type CompactRgbGradient =
 
 type CompactRgbVar =
   | [CompactRgbAxis, CompactRgbAxis, CompactRgbAxis]
-  | [CompactRgbAxis, CompactRgbAxis, CompactRgbAxis, 0 | 1, CompactRgbGradient];
+  | [CompactRgbAxis, CompactRgbAxis, CompactRgbAxis, 0 | 1, CompactRgbGradient]
+  | [CompactRgbAxis, CompactRgbAxis, CompactRgbAxis, 0 | 1, CompactRgbGradient, 1 | 2 | 3];
+
+interface CompactQuickDelta {
+  b?: number;
+  d?: number;
+  u?: string;
+  sp?: number;
+  ds?: number;
+  iy?: 1;
+  tg?: number;
+  m?: 1;
+  ch?: CompactChannel;
+  f?: string;
+  ae?: 1;
+  p?: number;
+  wm?: 1;
+  w?: number;
+  wc?: number;
+  wp?: 0;
+  s?: number;
+}
+
+interface CompactAqDelta {
+  src?: string;
+  b?: number;
+  d?: number;
+  md?: number;
+  sp?: number;
+  sm?: 1;
+  p?: number;
+  tg?: number;
+  rs?: 1;
+  wpn?: 1;
+  wc?: number;
+  wp?: 0;
+}
 
 interface CompactPayloadV2 {
-  /** template: string literal or [catIndex (0=x,1=y,2=rgb), idx] */
-  t: Array<string | [0 | 1 | 2, number]>;
+  /** Format version 3 = full-app diff-encoded state; omitted = legacy V2 template-only */
+  v?: 3;
+  /** template: string literal or [catIndex (0=x, 1=legacy-y, 2=rgb), idx] */
+  t?: Array<string | [0 | 1 | 2, number]>;
   al?: 1;
-  cl?: 0; // alphaClampBounds === false
+  /** Workspace mode: 1 = quick ("写谱妙妙工具") */
+  m?: 1;
+  /** Quick sub-feature: 1 = aq_sv ("一键转换成aq变速") */
+  qs?: 1;
+  cl?: 0;
   n?: number;
   p?: number;
   wm?: 1;
   w?: number;
   wc?: number;
   wp?: 0;
+  /** Random seed for deterministic RAND(...) reproducibility */
+  s?: number;
   av?: [0 | 1 | 2, number];
-  xs: CompactChannel[];
-  ys: CompactYVar[];
+  xs?: Array<CompactXVar | CompactChannel>;
+  ys?: unknown[];
   rgbs?: CompactRgbVar[];
+  /** Quick Generate ("音符位置调控") non-default diff */
+  q?: CompactQuickDelta;
+  /** AQ SV Converter ("一键转换成aq变速") non-default diff */
+  aq?: CompactAqDelta;
+  /** Scattered page parameters (omitted when default) */
+  pb?: number;
+  pd?: number;
+  rs?: number;
+  pr?: number;
+  lp?: 0;
 }
 
 function round4(n: number): number {
@@ -191,81 +278,325 @@ function fromBase64Url(b64: string): string {
   return new TextDecoder().decode(bytes);
 }
 
-export function exportConfigCode(config: GeneratorConfig): string {
-  const varIndexLookup = new Map<string, [0 | 1 | 2, number]>();
-  config.xVars.forEach((v, i) => varIndexLookup.set(v.id, [0, i]));
-  config.yVars.forEach((v, i) => varIndexLookup.set(v.id, [1, i]));
-  config.rgbVars.forEach((v, i) => varIndexLookup.set(v.id, [2, i]));
+function sameJson(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
 
-  const tpl: Array<string | [0 | 1 | 2, number]> = normalizeTemplate(config.template).map(
-    (p) => {
-      if (p.kind === 'text') return p.value;
-      return varIndexLookup.get(p.varId) ?? [0, 0];
-    }
+function usesRandInFormula(formula: string): boolean {
+  return /\bRAND\s*\(/.test(formula);
+}
+
+function usesRandInTemplateConfig(cfg: GeneratorConfig): boolean {
+  if (cfg.xVars.some((v) => v.mode === 'formula' && usesRandInFormula(v.formula))) {
+    return true;
+  }
+  return cfg.rgbVars.some(
+    (rv) =>
+      (rv.rgbMode === 'gradient' &&
+        rv.gradient.mode === 'formula' &&
+        usesRandInFormula(rv.gradient.formula)) ||
+      (rv.rgbMode === 'channels' &&
+        ((rv.R.mode === 'formula' && usesRandInFormula(rv.R.formula)) ||
+          (rv.G.mode === 'formula' && usesRandInFormula(rv.G.formula)) ||
+          (rv.B.mode === 'formula' && usesRandInFormula(rv.B.formula))))
   );
+}
 
-  const payload: CompactPayloadV2 = {
-    t: tpl,
-    xs: config.xVars.map((v) => encodeChannel(v.channel)),
-    ys: config.yVars.map((v) =>
-      v.mode === 'formula'
-        ? [1, v.formula, encodeChannel(v.channel)]
-        : [0, encodeChannel(v.channel)]
-    ),
-  };
+function encodeTargetsMask(targets: QuickNoteTarget[]): number {
+  let mask = 0;
+  QUICK_NOTE_TARGETS.forEach((t, idx) => {
+    if (targets.includes(t.id)) mask |= 1 << idx;
+  });
+  return mask;
+}
 
-  if (config.alphaMode) {
-    payload.al = 1;
-    payload.rgbs = config.rgbVars.map((rv) => [
+function decodeTargetsMask(mask: number): QuickNoteTarget[] {
+  const out: QuickNoteTarget[] = [];
+  QUICK_NOTE_TARGETS.forEach((t, idx) => {
+    if ((mask & (1 << idx)) !== 0) out.push(t.id);
+  });
+  return out;
+}
+
+function encodeRgbVar(rv: RgbVariableConfig): CompactRgbVar {
+  const grad: CompactRgbGradient =
+    rv.gradient.mode === 'formula'
+      ? [
+          rv.gradient.startHex,
+          rv.gradient.endHex,
+          rv.gradient.algorithm,
+          encodeChannel(rv.gradient.channel),
+          1,
+          rv.gradient.formula,
+        ]
+      : [
+          rv.gradient.startHex,
+          rv.gradient.endHex,
+          rv.gradient.algorithm,
+          encodeChannel(rv.gradient.channel),
+        ];
+  const subIdx = RGB_SUB_LIST.indexOf(rv.activeSub);
+  if (subIdx > 0) {
+    return [
       encodeRgbAxis(rv.R),
       encodeRgbAxis(rv.G),
       encodeRgbAxis(rv.B),
       rv.rgbMode === 'gradient' ? 1 : 0,
-      rv.gradient.mode === 'formula'
-        ? [
-            rv.gradient.startHex,
-            rv.gradient.endHex,
-            rv.gradient.algorithm,
-            encodeChannel(rv.gradient.channel),
-            1,
-            rv.gradient.formula,
-          ]
-        : [
-            rv.gradient.startHex,
-            rv.gradient.endHex,
-            rv.gradient.algorithm,
-            encodeChannel(rv.gradient.channel),
-          ],
-    ]);
+      grad,
+      subIdx as 1 | 2 | 3,
+    ];
   }
+  return [
+    encodeRgbAxis(rv.R),
+    encodeRgbAxis(rv.G),
+    encodeRgbAxis(rv.B),
+    rv.rgbMode === 'gradient' ? 1 : 0,
+    grad,
+  ];
+}
+
+function encodeQuickDelta(q: QuickPositionConfig): CompactQuickDelta | undefined {
+  const def = createDefaultQuickPositionConfig();
+  const d: CompactQuickDelta = {};
+  if (Math.abs(q.bpm - def.bpm) > 1e-6) d.b = round4(q.bpm);
+  if (Math.round(q.div) !== def.div) d.d = Math.round(q.div);
+  const normDur = q.durationExpr.trim().replace(/：/g, ':');
+  if (normDur !== def.durationExpr) d.u = normDur;
+  if (Math.abs(q.spawnRadius - def.spawnRadius) > 1e-6) d.sp = round4(q.spawnRadius);
+  if (Math.abs(q.destroyRadius - def.destroyRadius) > 1e-6) d.ds = round4(q.destroyRadius);
+  if (q.invertYAxis) d.iy = 1;
+  const tgMask = encodeTargetsMask(q.targets);
+  if (tgMask > 0) d.tg = tgMask;
+  if (q.mode === 'formula') d.m = 1;
+  const encCh = encodeChannel(q.channel);
+  const defCh = encodeChannel(def.channel);
+  if (!sameJson(encCh, defCh)) d.ch = encCh;
+  if (q.formula !== def.formula) d.f = q.formula;
+  if (q.alignFormulaEndToDestroy) d.ae = 1;
+  if (q.precision !== def.precision) d.p = q.precision;
+  if (q.wrapMode === 'chars') d.wm = 1;
+  if (q.wrapItemsPerLine !== def.wrapItemsPerLine) d.w = q.wrapItemsPerLine;
+  if (q.wrapMaxCharsPerLine !== def.wrapMaxCharsPerLine) d.wc = q.wrapMaxCharsPerLine;
+  if (!q.wrapPreserveItems) d.wp = 0;
+  if (q.mode === 'formula' && usesRandInFormula(q.formula) && q.randomSeed > 0) {
+    d.s = Math.floor(q.randomSeed);
+  }
+  return Object.keys(d).length > 0 ? d : undefined;
+}
+
+function decodeQuickDelta(raw: unknown): QuickPositionConfig {
+  const base = createDefaultQuickPositionConfig();
+  if (!raw || typeof raw !== 'object') return base;
+  const d = raw as CompactQuickDelta;
+  const bpm = typeof d.b === 'number' && Number.isFinite(d.b) && d.b > 0 ? d.b : base.bpm;
+  const div = typeof d.d === 'number' && Number.isFinite(d.d) && d.d >= 1 ? Math.round(d.d) : base.div;
+  const durationExpr = typeof d.u === 'string' ? d.u : base.durationExpr;
+  const spawnRadius =
+    typeof d.sp === 'number' && Number.isFinite(d.sp)
+      ? Math.max(-4.8, Math.min(4.8, d.sp))
+      : base.spawnRadius;
+  const destroyRadius =
+    typeof d.ds === 'number' && Number.isFinite(d.ds)
+      ? Math.max(-4.8, Math.min(4.8, d.ds))
+      : base.destroyRadius;
+  const decodedCh = d.ch ? decodeChannel(d.ch, base.channel) : base.channel;
+  return {
+    bpm,
+    div,
+    durationExpr,
+    spawnRadius,
+    destroyRadius,
+    invertYAxis: d.iy === 1,
+    targets: typeof d.tg === 'number' ? decodeTargetsMask(d.tg) : [],
+    mode: d.m === 1 ? 'formula' : 'curve',
+    channel: { ...decodedCh, rightValue: destroyRadius },
+    formula: typeof d.f === 'string' ? d.f : base.formula,
+    alignFormulaEndToDestroy: d.ae === 1,
+    precision:
+      typeof d.p === 'number' && Number.isFinite(d.p)
+        ? Math.max(0, Math.min(6, Math.round(d.p)))
+        : base.precision,
+    wrapMode: d.wm === 1 ? 'chars' : 'items',
+    wrapItemsPerLine:
+      typeof d.w === 'number' && Number.isFinite(d.w)
+        ? Math.max(0, Math.round(d.w))
+        : base.wrapItemsPerLine,
+    wrapMaxCharsPerLine:
+      typeof d.wc === 'number' && Number.isFinite(d.wc)
+        ? Math.max(0, Math.round(d.wc))
+        : base.wrapMaxCharsPerLine,
+    wrapPreserveItems: d.wp !== 0,
+    randomSeed:
+      typeof d.s === 'number' && Number.isFinite(d.s) && d.s > 0
+        ? Math.floor(d.s)
+        : base.randomSeed,
+  };
+}
+
+function encodeAqDelta(aq: AqConvertConfig): CompactAqDelta | undefined {
+  const def = createDefaultAqConvertConfig();
+  const d: CompactAqDelta = {};
+  if (aq.sourceChart !== def.sourceChart) d.src = aq.sourceChart;
+  if (Math.abs(aq.fallbackBpm - def.fallbackBpm) > 1e-6) d.b = round4(aq.fallbackBpm);
+  if (Math.round(aq.fallbackDiv) !== def.fallbackDiv) d.d = Math.round(aq.fallbackDiv);
+  if (Math.round(aq.maxDiv) !== def.maxDiv) d.md = Math.round(aq.maxDiv);
+  if (Math.abs(aq.noteSpacing - def.noteSpacing) > 1e-6) d.sp = round4(aq.noteSpacing);
+  if (aq.spacingMode === 'proportional') d.sm = 1;
+  if (Math.round(aq.precision) !== def.precision) d.p = Math.round(aq.precision);
+  const tgMask = encodeTargetsMask(aq.targets);
+  if (tgMask > 0) d.tg = tgMask;
+  if (aq.restoreSvAtEnd) d.rs = 1;
+  if (aq.wrapPerNote) d.wpn = 1;
+  if (aq.wrapMaxCharsPerLine > 0) d.wc = Math.round(aq.wrapMaxCharsPerLine);
+  if (!aq.wrapPreserveItems) d.wp = 0;
+  return Object.keys(d).length > 0 ? d : undefined;
+}
+
+function decodeAqDelta(raw: unknown): AqConvertConfig {
+  const base = createDefaultAqConvertConfig();
+  if (!raw || typeof raw !== 'object') return base;
+  const d = raw as CompactAqDelta;
+  return {
+    sourceChart: typeof d.src === 'string' ? d.src : base.sourceChart,
+    fallbackBpm:
+      typeof d.b === 'number' && Number.isFinite(d.b) && d.b >= 1 ? d.b : base.fallbackBpm,
+    fallbackDiv:
+      typeof d.d === 'number' && Number.isFinite(d.d) && d.d >= 1
+        ? Math.round(d.d)
+        : base.fallbackDiv,
+    maxDiv:
+      typeof d.md === 'number' && Number.isFinite(d.md) && d.md >= 8
+        ? Math.max(8, Math.min(8192, Math.round(d.md)))
+        : base.maxDiv,
+    noteSpacing:
+      typeof d.sp === 'number' && Number.isFinite(d.sp) && d.sp > 0
+        ? Math.max(0.05, Math.min(8, d.sp))
+        : base.noteSpacing,
+    spacingMode: d.sm === 1 ? 'proportional' : 'uniform',
+    precision:
+      typeof d.p === 'number' && Number.isFinite(d.p)
+        ? Math.max(0, Math.min(6, Math.round(d.p)))
+        : base.precision,
+    targets: typeof d.tg === 'number' ? decodeTargetsMask(d.tg) : [],
+    restoreSvAtEnd: d.rs === 1,
+    wrapPerNote: d.wpn === 1,
+    wrapMaxCharsPerLine:
+      typeof d.wc === 'number' && Number.isFinite(d.wc)
+        ? Math.max(0, Math.round(d.wc))
+        : base.wrapMaxCharsPerLine,
+    wrapPreserveItems: d.wp !== 0,
+  };
+}
+
+export function exportAppStateCode(state: AppExportState): string {
+  const { config } = state;
+  const defCfg = createDefaultConfig();
+  const defXChannel = encodeChannel(defCfg.xVars[0].channel);
+  const varIndexLookup = new Map<string, [0 | 2, number]>();
+  config.xVars.forEach((v, i) => varIndexLookup.set(v.id, [0, i]));
+  config.rgbVars.forEach((v, i) => varIndexLookup.set(v.id, [2, i]));
+
+  const normTpl = normalizeTemplate(config.template);
+  const tpl: Array<string | [0 | 2, number]> = normTpl.map((p) => {
+    if (p.kind === 'text') return p.value;
+    return varIndexLookup.get(p.varId) ?? [0, 0];
+  });
+  const defTpl: Array<string | [0 | 2, number]> = normalizeTemplate(defCfg.template).map((p) =>
+    p.kind === 'text' ? p.value : [0, 0]
+  );
+
+  const payload: CompactPayloadV2 = { v: 3 };
+  if (!sameJson(tpl, defTpl)) payload.t = tpl;
+
+  const xs: CompactXVar[] = config.xVars.map((v) => {
+    const ch = encodeChannel(v.channel);
+    if (v.mode === 'formula') {
+      return sameJson(ch, defXChannel)
+        ? ['f', v.name, v.userNamed ? 1 : 0, v.formula]
+        : ['f', v.name, v.userNamed ? 1 : 0, v.formula, ch];
+    }
+    return ['c', v.name, v.userNamed ? 1 : 0, ch];
+  });
+  const defXs: CompactXVar[] = [['c', 'x', 0, defXChannel]];
+  if (!sameJson(xs, defXs)) payload.xs = xs;
+
+  const encodedRgbs = config.rgbVars.map(encodeRgbVar);
+  const defRgbs = [encodeRgbVar(createRgbVariable('rgb_1'))];
+  if (!sameJson(encodedRgbs, defRgbs)) payload.rgbs = encodedRgbs;
+
+  if (config.alphaMode) payload.al = 1;
+  if (config.alphaMode && state.workspaceMode === 'quick') payload.m = 1;
+  if (state.quickSubFeature === 'aq_sv') payload.qs = 1;
   if (!config.alphaClampBounds) payload.cl = 0;
-  if (config.sampleCount !== 16) payload.n = config.sampleCount;
-  if (config.precision !== 2) payload.p = config.precision;
+  if (config.sampleCount !== defCfg.sampleCount) payload.n = config.sampleCount;
+  if (config.precision !== defCfg.precision) payload.p = config.precision;
   if (config.wrapMode === 'chars') payload.wm = 1;
   if (config.wrapEvery > 0) payload.w = config.wrapEvery;
   if (config.wrapChars > 0) payload.wc = config.wrapChars;
   if (!config.wrapPreserveItems) payload.wp = 0;
+  if (usesRandInTemplateConfig(config) && Number.isFinite(config.randomSeed) && config.randomSeed > 0) {
+    payload.s = Math.floor(config.randomSeed);
+  }
 
   const activeTuple = varIndexLookup.get(config.activeVarId);
   if (activeTuple && (activeTuple[0] !== 0 || activeTuple[1] !== 0)) {
     payload.av = activeTuple;
   }
 
+  const qDelta = encodeQuickDelta(state.quickConfig);
+  if (qDelta) payload.q = qDelta;
+  const aqDelta = encodeAqDelta(state.aqConfig);
+  if (aqDelta) payload.aq = aqDelta;
+
+  if (Math.abs(state.playbackBpm - 120) > 1e-6) payload.pb = round4(state.playbackBpm);
+  if (Math.round(state.playbackDiv) !== 16) payload.pd = Math.round(state.playbackDiv);
+  if (Math.abs(state.baseRingSpeed - 7.5) > 1e-6) payload.rs = round4(state.baseRingSpeed);
+  if (Math.abs(state.trackPlaybackRate - 1) > 1e-6) payload.pr = round4(state.trackPlaybackRate);
+  if (!state.trackLoop) payload.lp = 0;
+
   return toBase64Url(JSON.stringify(payload));
 }
 
-export function importConfigCode(
+export function exportConfigCode(config: GeneratorConfig): string {
+  return exportAppStateCode({
+    config,
+    workspaceMode: 'template',
+    quickSubFeature: 'note_position',
+    quickConfig: createDefaultQuickPositionConfig(),
+    aqConfig: createDefaultAqConvertConfig(),
+    playbackBpm: 120,
+    playbackDiv: 16,
+    baseRingSpeed: 7.5,
+    trackPlaybackRate: 1,
+    trackLoop: true,
+  });
+}
+
+export function importAppStateCode(
   rawInput: string
-): { ok: true; config: GeneratorConfig } | { ok: false; error: string } {
+): { ok: true; state: AppExportState } | { ok: false; error: string } {
   const trimmed = rawInput.trim();
   if (!trimmed) {
     return { ok: false, error: '请输入参数代码' };
   }
 
+  const wrapDefaultState = (config: GeneratorConfig): AppExportState => ({
+    config,
+    workspaceMode: 'template',
+    quickSubFeature: 'note_position',
+    quickConfig: createDefaultQuickPositionConfig(),
+    aqConfig: createDefaultAqConvertConfig(),
+    playbackBpm: 120,
+    playbackDiv: 16,
+    baseRingSpeed: 7.5,
+    trackPlaybackRate: 1,
+    trackLoop: true,
+  });
+
   try {
     const base = createDefaultConfig();
 
-    // Backward-compatible support for RTG1 codes!
+    // Backward-compatible support for legacy RTG1 codes (migrates x + y into unified xVars)
     if (trimmed.startsWith(PREFIX_V1)) {
       const jsonText = fromBase64Url(trimmed.slice(PREFIX_V1.length));
       const d = JSON.parse(jsonText) as Record<string, unknown>;
@@ -276,9 +607,28 @@ export function importConfigCode(
       const template: TemplatePart[] = [];
       for (const item of d.t) {
         if (item === 0) template.push({ kind: 'token', varId: 'x_1' });
-        else if (item === 1) template.push({ kind: 'token', varId: 'y_1' });
+        else if (item === 1) template.push({ kind: 'token', varId: 'x_2' });
         else if (typeof item === 'string') template.push({ kind: 'text', value: item });
       }
+
+      const xVars: XVariableConfig[] = [
+        {
+          id: 'x_1',
+          name: 'x',
+          userNamed: false,
+          mode: 'curve',
+          formula: 't',
+          channel: decodeChannel(d.x, base.xVars[0].channel),
+        },
+        {
+          id: 'x_2',
+          name: 'y',
+          userNamed: true,
+          mode: d.m === 1 ? 'formula' : 'curve',
+          formula: typeof d.f === 'string' ? d.f : '1 - x',
+          channel: decodeChannel(d.y, base.xVars[0].channel),
+        },
+      ];
 
       const config: GeneratorConfig = {
         ...base,
@@ -302,59 +652,94 @@ export function importConfigCode(
             ? Math.max(0, Math.floor(d.wc))
             : 0,
         wrapPreserveItems: d.wp !== 0,
-        activeVarId: d.a === 1 ? 'y_1' : 'x_1',
-        xVars: [{ id: 'x_1', channel: decodeChannel(d.x, base.xVars[0].channel) }],
-        yVars: [
-          {
-            id: 'y_1',
-            mode: d.m === 1 ? 'formula' : 'curve',
-            formula: typeof d.f === 'string' ? d.f : '1 - x',
-            channel: decodeChannel(d.y, base.yVars[0].channel),
-          },
-        ],
+        activeVarId: d.a === 1 ? 'x_2' : 'x_1',
+        xVars,
       };
 
-      return { ok: true, config };
+      return { ok: true, state: wrapDefaultState(config) };
     }
 
-    // V2 multi-variable & RGB format
+    // Current V3 full-app diff format + legacy V2 / RTG2 (with separate ys array)
     const body = trimmed.startsWith(PREFIX_V2) ? trimmed.slice(PREFIX_V2.length) : trimmed;
     const jsonText = fromBase64Url(body);
     const data = JSON.parse(jsonText) as Partial<CompactPayloadV2>;
-    if (!data || typeof data !== 'object' || !Array.isArray(data.t)) {
+    const isV3 = Boolean(data && typeof data === 'object' && data.v === 3);
+    if (!data || typeof data !== 'object' || (!isV3 && !Array.isArray(data.t))) {
       return { ok: false, error: '参数代码格式无效' };
     }
 
-    const xVars: XVariableConfig[] =
-      Array.isArray(data.xs) && data.xs.length > 0
-        ? data.xs.map((ch, i) => ({
-            id: `x_${i + 1}`,
-            channel: decodeChannel(ch, base.xVars[0].channel),
-          }))
-        : base.xVars;
+    const rawXs = Array.isArray(data.xs) ? data.xs : [];
+    const xVars: XVariableConfig[] = [];
 
-    const yVars: YVariableConfig[] =
-      Array.isArray(data.ys) && data.ys.length > 0
-        ? data.ys.map((entry, i) => {
-            if (Array.isArray(entry) && entry[0] === 1) {
-              return {
-                id: `y_${i + 1}`,
-                mode: 'formula' as const,
-                formula: typeof entry[1] === 'string' ? entry[1] : '1 - x',
-                channel: decodeChannel(entry[2], base.yVars[0].channel),
-              };
-            }
-            return {
-              id: `y_${i + 1}`,
-              mode: 'curve' as const,
-              formula: '1 - x',
-              channel: decodeChannel(
-                Array.isArray(entry) ? entry[1] : entry,
-                base.yVars[0].channel
-              ),
-            };
-          })
-        : base.yVars;
+    rawXs.forEach((entry, i) => {
+      if (Array.isArray(entry) && (entry[0] === 'c' || entry[0] === 'f')) {
+        const name = typeof entry[1] === 'string' && entry[1].trim() ? entry[1] : `x${i + 1}`;
+        const userNamed = entry[2] === 1;
+        if (entry[0] === 'f') {
+          xVars.push({
+            id: `x_${xVars.length + 1}`,
+            name,
+            userNamed,
+            mode: 'formula',
+            formula: typeof entry[3] === 'string' ? entry[3] : 't',
+            channel: decodeChannel(entry[4], base.xVars[0].channel),
+          });
+        } else {
+          xVars.push({
+            id: `x_${xVars.length + 1}`,
+            name,
+            userNamed,
+            mode: 'curve',
+            formula: 't',
+            channel: decodeChannel(entry[3], base.xVars[0].channel),
+          });
+        }
+      } else {
+        // Legacy compact channel tuple
+        const fallbackName = rawXs.length === 1 ? 'x' : `x${i + 1}`;
+        xVars.push({
+          id: `x_${xVars.length + 1}`,
+          name: fallbackName,
+          userNamed: false,
+          mode: 'curve',
+          formula: 't',
+          channel: decodeChannel(entry, base.xVars[0].channel),
+        });
+      }
+    });
+
+    // Legacy `ys` migration: append as user-named variables `y` / `y1` / `y2`...
+    const legacyYOffset = xVars.length;
+    const rawYs = Array.isArray(data.ys) ? data.ys : [];
+    rawYs.forEach((entry, i) => {
+      const yName = rawYs.length === 1 ? 'y' : `y${i + 1}`;
+      if (Array.isArray(entry) && entry[0] === 1) {
+        xVars.push({
+          id: `x_${xVars.length + 1}`,
+          name: yName,
+          userNamed: true,
+          mode: 'formula',
+          formula: typeof entry[1] === 'string' ? entry[1] : '1 - x',
+          channel: decodeChannel(entry[2], base.xVars[0].channel),
+        });
+      } else {
+        xVars.push({
+          id: `x_${xVars.length + 1}`,
+          name: yName,
+          userNamed: true,
+          mode: 'curve',
+          formula: 't',
+          channel: decodeChannel(
+            Array.isArray(entry) ? entry[1] : entry,
+            base.xVars[0].channel
+          ),
+        });
+      }
+    });
+
+    if (xVars.length === 0) {
+      xVars.push(createXVariable('x_1', 'x', false, 't'));
+    }
 
     const rgbVars: RgbVariableConfig[] =
       Array.isArray(data.rgbs) && data.rgbs.length > 0
@@ -376,10 +761,13 @@ export function importConfigCode(
                   channel: decodeChannel(rawGrad[3], def.gradient.channel),
                 }
               : createRgbGradientConfig();
+            const subRaw = entry.length >= 6 ? Number(entry[5]) : 0;
+            const activeSub: RgbSubChannel =
+              subRaw >= 0 && subRaw < RGB_SUB_LIST.length ? RGB_SUB_LIST[subRaw] : 'merged';
             return {
               id: `rgb_${i + 1}`,
               rgbMode: entry[3] === 1 ? ('gradient' as const) : ('channels' as const),
-              activeSub: 'merged' as const,
+              activeSub,
               R: decodeRgbAxis(entry[0], createRgbAxisConfig(56, 244)),
               G: decodeRgbAxis(entry[1], createRgbAxisConfig(232, 114)),
               B: decodeRgbAxis(entry[2], createRgbAxisConfig(255, 182)),
@@ -390,17 +778,21 @@ export function importConfigCode(
 
     const resolveId = (cat: number, idx: number): string => {
       if (cat === 0) return xVars[idx]?.id ?? xVars[0].id;
-      if (cat === 1) return yVars[idx]?.id ?? yVars[0].id;
+      if (cat === 1) return xVars[legacyYOffset + idx]?.id ?? xVars[0].id;
       return rgbVars[idx]?.id ?? rgbVars[0].id;
     };
 
     const template: TemplatePart[] = [];
-    for (const item of data.t) {
-      if (typeof item === 'string') {
-        template.push({ kind: 'text', value: item });
-      } else if (Array.isArray(item) && item.length >= 2) {
-        template.push({ kind: 'token', varId: resolveId(item[0], item[1]) });
+    if (Array.isArray(data.t)) {
+      for (const item of data.t) {
+        if (typeof item === 'string') {
+          template.push({ kind: 'text', value: item });
+        } else if (Array.isArray(item) && item.length >= 2) {
+          template.push({ kind: 'token', varId: resolveId(item[0], item[1]) });
+        }
       }
+    } else {
+      template.push(...base.template);
     }
 
     const alphaMode = data.al === 1;
@@ -435,14 +827,62 @@ export function importConfigCode(
           ? Math.max(0, Math.floor(data.wc))
           : 0,
       wrapPreserveItems: data.wp !== 0,
+      randomSeed:
+        typeof data.s === 'number' && Number.isFinite(data.s) && data.s > 0
+          ? Math.floor(data.s)
+          : base.randomSeed,
       activeVarId,
       xVars,
-      yVars,
       rgbVars,
     };
 
-    return { ok: true, config };
+    const workspaceMode: AppWorkspaceMode =
+      isV3 && alphaMode && data.m === 1 ? 'quick' : 'template';
+    const quickSubFeature: QuickSubFeature =
+      isV3 && data.qs === 1 ? 'aq_sv' : 'note_position';
+    const quickConfig = isV3 ? decodeQuickDelta(data.q) : createDefaultQuickPositionConfig();
+    const aqConfig = isV3 ? decodeAqDelta(data.aq) : createDefaultAqConvertConfig();
+    const playbackBpm =
+      isV3 && typeof data.pb === 'number' && Number.isFinite(data.pb) && data.pb >= 1
+        ? data.pb
+        : 120;
+    const playbackDiv =
+      isV3 && typeof data.pd === 'number' && Number.isFinite(data.pd) && data.pd >= 1
+        ? Math.round(data.pd)
+        : 16;
+    const baseRingSpeed =
+      isV3 && typeof data.rs === 'number' && Number.isFinite(data.rs)
+        ? Math.max(0.5, Math.min(20, data.rs))
+        : 7.5;
+    const trackPlaybackRate =
+      isV3 && typeof data.pr === 'number' && Number.isFinite(data.pr) && data.pr > 0
+        ? Math.max(0.25, Math.min(2, data.pr))
+        : 1;
+    const trackLoop = isV3 ? data.lp !== 0 : true;
+
+    return {
+      ok: true,
+      state: {
+        config,
+        workspaceMode,
+        quickSubFeature,
+        quickConfig,
+        aqConfig,
+        playbackBpm,
+        playbackDiv,
+        baseRingSpeed,
+        trackPlaybackRate,
+        trackLoop,
+      },
+    };
   } catch {
     return { ok: false, error: '无法解析参数代码，请检查内容是否完整' };
   }
+}
+
+export function importConfigCode(
+  rawInput: string
+): { ok: true; config: GeneratorConfig } | { ok: false; error: string } {
+  const res = importAppStateCode(rawInput);
+  return res.ok ? { ok: true, config: res.state.config } : res;
 }

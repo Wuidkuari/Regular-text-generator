@@ -1,14 +1,33 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertCircle,
   AlertTriangle,
   CheckCircle2,
   Clock,
+  Maximize2,
+  Minimize2,
+  RefreshCw,
   Trash2,
   X,
 } from 'lucide-react';
-import { GeneratorConfig } from '../core/generator';
+import {
+  GeneratorConfig,
+  getAllVariableMetas,
+  normalizeTemplate,
+} from '../core/generator';
+import { computeAlphaCharColors } from '../core/alphaSyntax';
+import { EASING_MAP, EASINGS } from '../easings/easings';
+import { RGB_GRADIENT_ALGO_MAP } from '../core/colorGradient';
+import {
+  AppWorkspaceMode,
+  QuickPositionConfig,
+  QuickSubFeature,
+  resolveQuickDuration,
+} from '../core/quickGen';
+import { AqConvertConfig } from '../core/aqConverter';
 import { UI_TEXT } from '../config/uiText';
+import { playTap } from '../utils/sound';
 
 export type HistoryEntryStatus = 'ok' | 'warn' | 'error';
 
@@ -21,115 +40,504 @@ export interface HistoryEntry {
   statusTitle?: string;
   outputText: string;
   config: GeneratorConfig;
+  workspaceMode?: AppWorkspaceMode;
+  quickSubFeature?: QuickSubFeature;
+  quickConfig?: QuickPositionConfig;
+  aqConfig?: AqConvertConfig;
+  baseRingSpeed?: number;
+  seedRefreshCount?: number;
+}
+
+export interface HistoryRefreshSignal {
+  id: string;
+  tick: number;
 }
 
 interface HistoryCardProps {
   entries: HistoryEntry[];
   activeId: string | null;
+  refreshSignal?: HistoryRefreshSignal | null;
   onRestore: (entry: HistoryEntry) => void;
   onDelete: (id: string) => void;
   onClear: () => void;
 }
 
+function describeQuickChips(q: QuickPositionConfig): Array<{ label: string; cls: string }> {
+  const chips: Array<{ label: string; cls: string }> = [];
+  const dur = resolveQuickDuration(q.durationExpr, q.bpm, q.div);
+  chips.push({
+    label: `BPM ${q.bpm} · {${q.div}} · ${dur.ok ? dur.actualBeatLabel : q.durationExpr}`,
+    cls: 'hist-var-x',
+  });
+  chips.push({
+    label: `SPAWN ${q.spawnRadius} → DEST ${q.destroyRadius}`,
+    cls: 'hist-var-x',
+  });
+  chips.push({
+    label: q.targets.length === 0 ? '对象: 全局' : `对象: ${q.targets.join('+')}`,
+    cls: 'hist-var-rgb',
+  });
+  if (q.mode === 'formula') {
+    chips.push({ label: `r = ${q.formula.trim() || '—'}`, cls: 'hist-var-x' });
+  } else {
+    const e = EASING_MAP[q.channel.easingId] ?? EASINGS[0];
+    const shape = q.channel.useBezierEdit
+      ? `贝塞尔(${q.channel.bezierAnchors.length}点)`
+      : `${e.indexLabel}.${e.name}`;
+    chips.push({ label: `曲线: ${shape}`, cls: 'hist-var-x' });
+  }
+  return chips;
+}
+
+function formatWrapLabel(cfg: GeneratorConfig): string {
+  if (cfg.wrapMode === 'items') {
+    return cfg.wrapEvery > 0 ? `每 ${cfg.wrapEvery} 项换行` : '不换行';
+  }
+  if (cfg.wrapChars <= 0) return '不换行';
+  return `每 ${cfg.wrapChars} 字换行${cfg.wrapPreserveItems ? '·保项' : ''}`;
+}
+
+function describeVariables(cfg: GeneratorConfig): Array<{ label: string; cls: string }> {
+  const chips: Array<{ label: string; cls: string }> = [];
+  cfg.xVars.forEach((xv) => {
+    if (xv.mode === 'formula') {
+      chips.push({
+        label: `${xv.name} = ${xv.formula.trim() || '—'}`,
+        cls: 'hist-var-x',
+      });
+    } else {
+      const e = EASING_MAP[xv.channel.easingId] ?? EASINGS[0];
+      const shape = xv.channel.useBezierEdit
+        ? `贝塞尔(${xv.channel.bezierAnchors.length}点)`
+        : `${e.indexLabel}.${e.name}`;
+      chips.push({
+        label: `${xv.name}: ${shape} [${xv.channel.leftValue}→${xv.channel.rightValue}]`,
+        cls: 'hist-var-x',
+      });
+    }
+  });
+  if (cfg.alphaMode) {
+    cfg.rgbVars.forEach((rv, idx) => {
+      const name = cfg.rgbVars.length === 1 ? 'RGB' : `RGB${idx + 1}`;
+      if (rv.rgbMode === 'gradient') {
+        const algo = RGB_GRADIENT_ALGO_MAP[rv.gradient.algorithm]?.shortLabel ?? rv.gradient.algorithm;
+        const modeTxt =
+          rv.gradient.mode === 'formula'
+            ? `Progress=${rv.gradient.formula.trim()}`
+            : algo;
+        chips.push({
+          label: `${name}: #${rv.gradient.startHex}→#${rv.gradient.endHex} (${modeTxt})`,
+          cls: 'hist-var-rgb',
+        });
+      } else {
+        const parts = (['R', 'G', 'B'] as const).map((ax) =>
+          rv[ax].mode === 'formula' ? `${ax}=${rv[ax].formula.trim()}` : `${ax}:曲线`
+        );
+        chips.push({
+          label: `${name}: ${parts.join(' · ')}`,
+          cls: 'hist-var-rgb',
+        });
+      }
+    });
+  }
+  return chips;
+}
+
+const renderTemplatePreview = (cfg: GeneratorConfig): React.ReactNode => {
+  const metas = new Map(getAllVariableMetas(cfg).map((m) => [m.id, m]));
+  const parts = normalizeTemplate(cfg.template);
+  if (parts.length === 0) return <span className="dim">（空模板）</span>;
+  if (!cfg.alphaMode) {
+    return parts.map((p, idx) => {
+      if (p.kind === 'text') {
+        return <React.Fragment key={idx}>{p.value}</React.Fragment>;
+      }
+      const meta = metas.get(p.varId);
+      if (!meta) return null;
+      return (
+        <span key={idx} className={`hist-tpl-tok ${meta.colorClass}`}>
+          {meta.name}
+        </span>
+      );
+    });
+  }
+
+  let flat = '';
+  const offsets: number[] = [];
+  for (const p of parts) {
+    offsets.push(flat.length);
+    flat += p.kind === 'text' ? p.value : '\uE002';
+  }
+  const colors = computeAlphaCharColors(flat);
+  return parts.map((p, idx) => {
+    if (p.kind === 'token') {
+      const meta = metas.get(p.varId);
+      if (!meta) return null;
+      return (
+        <span key={idx} className={`hist-tpl-tok ${meta.colorClass}`}>
+          {meta.name}
+        </span>
+      );
+    }
+    const base = offsets[idx];
+    const txt = p.value;
+    const segs: React.ReactNode[] = [];
+    let s = 0;
+    while (s < txt.length) {
+      const k = colors[base + s];
+      let e = s + 1;
+      while (e < txt.length && colors[base + e] === k) e++;
+      const slice = txt.slice(s, e);
+      segs.push(
+        k === 'plain' ? (
+          <React.Fragment key={`${idx}-${s}`}>{slice}</React.Fragment>
+        ) : (
+          <span key={`${idx}-${s}`} className={`alpha-syn-${k}`}>
+            {slice}
+          </span>
+        )
+      );
+      s = e;
+    }
+    return <React.Fragment key={idx}>{segs}</React.Fragment>;
+  });
+};
+
 const HistoryCardInner: React.FC<HistoryCardProps> = ({
   entries,
   activeId,
+  refreshSignal,
   onRestore,
   onDelete,
   onClear,
 }) => {
-  return (
-    <section className="panel-card history-card" aria-label={UI_TEXT.history.title}>
-      <div className="panel-header">
-        <div>
-          <div className="panel-eyebrow">{UI_TEXT.history.eyebrow}</div>
-          <h2 className="panel-title">{UI_TEXT.history.title}</h2>
-        </div>
-        {entries.length > 0 && (
-          <button
-            type="button"
-            className="ghost-btn compact-btn"
-            onClick={onClear}
-          >
-            <Trash2 size={12} />
-            <span>{UI_TEXT.history.clearBtn}</span>
-          </button>
-        )}
-      </div>
+  const [isExpanded, setIsExpanded] = useState(false);
+  const [pulsingId, setPulsingId] = useState<string | null>(null);
+  const [pulseKey, setPulseKey] = useState(0);
 
-      {entries.length === 0 ? (
-        <div className="history-empty">{UI_TEXT.history.emptyText}</div>
+  useEffect(() => {
+    if (!refreshSignal) return;
+    setPulsingId(refreshSignal.id);
+    setPulseKey(refreshSignal.tick);
+    const timer = setTimeout(() => {
+      setPulsingId((cur) => (cur === refreshSignal.id ? null : cur));
+    }, 1500);
+    return () => clearTimeout(timer);
+  }, [refreshSignal]);
+
+  useEffect(() => {
+    if (!isExpanded) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsExpanded(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isExpanded]);
+
+  const renderStatusIcon = (item: HistoryEntry) => (
+    <span
+      className={`history-status-icon status-${item.status}`}
+      title={
+        item.statusTitle ??
+        (item.status === 'error'
+          ? '存在报错'
+          : item.status === 'warn'
+          ? '存在警告'
+          : '无报错')
+      }
+      aria-label={
+        item.status === 'error'
+          ? '存在报错'
+          : item.status === 'warn'
+          ? '存在警告'
+          : '正常'
+      }
+    >
+      {item.status === 'error' ? (
+        <AlertCircle size={13} />
+      ) : item.status === 'warn' ? (
+        <AlertTriangle size={13} />
       ) : (
-        <div className="history-list">
-          {entries.map((item) => {
-            const isActive = item.id === activeId;
-            return (
-              <div
-                key={item.id}
-                className={`history-item ${isActive ? 'active' : ''}`}
-                role="button"
-                tabIndex={0}
-                onClick={() => onRestore(item)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault();
-                    onRestore(item);
-                  }
+        <CheckCircle2 size={13} />
+      )}
+    </span>
+  );
+
+  return (
+    <>
+      <section className="panel-card history-card" aria-label={UI_TEXT.history.title}>
+        <div className="panel-header">
+          <div>
+            <div className="panel-eyebrow">{UI_TEXT.history.eyebrow}</div>
+            <h2 className="panel-title">{UI_TEXT.history.title}</h2>
+          </div>
+          {entries.length > 0 && (
+            <div className="history-header-actions">
+              <button
+                type="button"
+                className="ghost-btn compact-btn"
+                title="展开历史生成详情"
+                onClick={() => {
+                  playTap();
+                  setIsExpanded(true);
                 }}
               >
-                <div className="history-item-top">
-                  <span className="history-time">
-                    <Clock size={11} />
-                    <span>{item.timestamp}</span>
-                  </span>
-                  <span className="history-meta" title={item.summary}>
-                    {item.summary}
-                  </span>
-                  <span
-                    className={`history-status-icon status-${item.status}`}
-                    title={
-                      item.statusTitle ??
-                      (item.status === 'error'
-                        ? '存在报错'
-                        : item.status === 'warn'
-                        ? '存在警告'
-                        : '无报错')
+                <Maximize2 size={12} />
+                <span>展开</span>
+              </button>
+              <button
+                type="button"
+                className="ghost-btn compact-btn"
+                onClick={onClear}
+              >
+                <Trash2 size={12} />
+                <span>{UI_TEXT.history.clearBtn}</span>
+              </button>
+            </div>
+          )}
+        </div>
+
+        {entries.length === 0 ? (
+          <div className="history-empty">{UI_TEXT.history.emptyText}</div>
+        ) : (
+          <div className="history-list">
+            {entries.map((item) => {
+              const isActive = item.id === activeId;
+              const isPulsing = item.id === pulsingId;
+              return (
+                <div
+                  key={isPulsing ? `${item.id}-${pulseKey}` : item.id}
+                  className={`history-item ${isActive ? 'active' : ''} ${
+                    isPulsing ? 'seed-refreshed' : ''
+                  }`}
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => onRestore(item)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      onRestore(item);
                     }
-                    aria-label={
-                      item.status === 'error'
-                        ? '存在报错'
-                        : item.status === 'warn'
-                        ? '存在警告'
-                        : '正常'
-                    }
-                  >
-                    {item.status === 'error' ? (
-                      <AlertCircle size={13} />
-                    ) : item.status === 'warn' ? (
-                      <AlertTriangle size={13} />
-                    ) : (
-                      <CheckCircle2 size={13} />
+                  }}
+                >
+                  <div className="history-item-top">
+                    <span className="history-time">
+                      <Clock size={11} />
+                      <span>{item.timestamp}</span>
+                    </span>
+                    <span className="history-meta" title={item.summary}>
+                      {item.summary}
+                    </span>
+                    {isPulsing && (
+                      <span
+                        className="history-seed-flash-icon"
+                        role="status"
+                        title="已刷新随机种子"
+                        aria-label="已刷新随机种子"
+                      >
+                        <RefreshCw size={11} />
+                      </span>
                     )}
-                  </span>
+                    {renderStatusIcon(item)}
+                    <button
+                      type="button"
+                      className="history-del-btn"
+                      aria-label="删除"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onDelete(item.id);
+                      }}
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
+                  <div className="history-preview">{item.outputText}</div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* Centered Multi-Column Expanded History Modal (portaled to document.body) */}
+      {isExpanded &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="fullscreen-overlay"
+            role="dialog"
+            aria-modal="true"
+            aria-label="历史生成详情"
+            onClick={() => setIsExpanded(false)}
+          >
+          <div
+            className="fullscreen-shell history-modal-shell"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="fullscreen-header">
+              <div className="fullscreen-title-group">
+                <h2 className="panel-title">{UI_TEXT.history.title}</h2>
+                <span className="pill pill-neutral">{entries.length} 条记录</span>
+              </div>
+              <div className="output-actions">
+                {entries.length > 0 && (
                   <button
                     type="button"
-                    className="history-del-btn"
-                    aria-label="删除"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onDelete(item.id);
+                    className="ghost-btn"
+                    onClick={() => {
+                      onClear();
+                      setIsExpanded(false);
                     }}
                   >
-                    <X size={12} />
+                    <Trash2 size={13} />
+                    <span>{UI_TEXT.history.clearBtn}</span>
                   </button>
-                </div>
-                <div className="history-preview">{item.outputText}</div>
+                )}
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  onClick={() => {
+                    playTap();
+                    setIsExpanded(false);
+                  }}
+                >
+                  <Minimize2 size={13} />
+                  <span>收起</span>
+                </button>
               </div>
-            );
-          })}
-        </div>
+            </div>
+
+            {entries.length === 0 ? (
+              <div className="history-empty">{UI_TEXT.history.emptyText}</div>
+            ) : (
+              <div className="history-expanded-grid">
+                {entries.map((item) => {
+                  const isActive = item.id === activeId;
+                  const isPulsing = item.id === pulsingId;
+                  const isQuick = item.workspaceMode === 'quick';
+                  const isAq = isQuick && item.quickSubFeature === 'aq_sv' && Boolean(item.aqConfig);
+                  const varChips = isAq && item.aqConfig
+                    ? [
+                        { label: `最大分音 {${item.aqConfig.maxDiv}}`, cls: 'chip-x' },
+                        { label: `间距 ${item.aqConfig.noteSpacing} (${item.aqConfig.spacingMode === 'proportional' ? '比例' : '等距'})`, cls: 'chip-y' },
+                        { label: item.aqConfig.targets.length === 0 ? '对象: 全局' : `对象: ${item.aqConfig.targets.join('+')}`, cls: 'chip-rgb' },
+                      ]
+                    : isQuick && item.quickConfig
+                    ? describeQuickChips(item.quickConfig)
+                    : describeVariables(item.config);
+                  const seedNum = isQuick && item.quickConfig
+                    ? item.quickConfig.randomSeed
+                    : item.config.randomSeed;
+                  return (
+                    <article
+                      key={item.id}
+                      className={`history-detail-card ${isActive ? 'active' : ''} ${
+                        isPulsing ? 'seed-refreshed' : ''
+                      }`}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => {
+                        onRestore(item);
+                        setIsExpanded(false);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          onRestore(item);
+                          setIsExpanded(false);
+                        }
+                      }}
+                    >
+                      <div className="history-detail-head">
+                        <div className="history-detail-time-row">
+                          <span className="history-time">
+                            <Clock size={11} />
+                            <span>{item.timestamp}</span>
+                          </span>
+                          <span
+                            className={`history-mode-badge ${
+                              isQuick ? 'quick' : item.config.alphaMode ? 'alpha' : 'normal'
+                            }`}
+                          >
+                            {isQuick ? '妙妙工具' : item.config.alphaMode ? 'Alpha' : '普通'}
+                          </span>
+                          <span className="history-seed-pill" title="随机种子">
+                            #{seedNum}
+                          </span>
+                        </div>
+                        <div className="history-detail-actions">
+                          {renderStatusIcon(item)}
+                          <button
+                            type="button"
+                            className="history-del-btn"
+                            aria-label="删除"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onDelete(item.id);
+                            }}
+                          >
+                            <X size={12} />
+                          </button>
+                        </div>
+                      </div>
+
+                      {isQuick && item.quickSubFeature === 'aq_sv' && item.aqConfig ? (
+                        <div className="history-detail-stats">
+                          <span>AQ 变速</span>
+                          <span>流速 {item.baseRingSpeed ?? 7.5}</span>
+                          <span>≤{'{'}{item.aqConfig.maxDiv}{'}'}</span>
+                          <span>间距 {item.aqConfig.noteSpacing}</span>
+                          <span>{item.charCount} 字</span>
+                        </div>
+                      ) : isQuick && item.quickConfig ? (
+                        <div className="history-detail-stats">
+                          <span>音符位置调控</span>
+                          <span>流速 {item.baseRingSpeed ?? 7.5}</span>
+                          <span>小数 {item.quickConfig.precision} 位</span>
+                          <span>{item.charCount} 字</span>
+                        </div>
+                      ) : (
+                        <>
+                          <div className="history-detail-stats">
+                            <span>采样 {item.config.sampleCount}</span>
+                            <span>小数 {item.config.precision} 位</span>
+                            <span>{formatWrapLabel(item.config)}</span>
+                            <span>{item.charCount} 字</span>
+                          </div>
+
+                          <div className="history-detail-tpl" title="文本模板">
+                            {renderTemplatePreview(item.config)}
+                          </div>
+                        </>
+                      )}
+
+                      <div className="history-detail-vars">
+                        {varChips.map((vc, i) => (
+                          <span key={i} className={`history-var-chip ${vc.cls}`} title={vc.label}>
+                            {vc.label}
+                          </span>
+                        ))}
+                      </div>
+
+                      <div className="history-detail-output">{item.outputText}</div>
+
+                      {item.status !== 'ok' && item.statusTitle && (
+                        <div className={`history-detail-status status-${item.status}`}>
+                          {item.statusTitle}
+                        </div>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>,
+        document.body
       )}
-    </section>
+    </>
   );
 };
 

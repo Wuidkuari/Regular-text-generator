@@ -11,13 +11,17 @@ import {
   AlphaCompletionItem,
   AlphaSyntaxHint,
   analyzeAlphaAtCaret,
+  computeAlphaCharColors,
 } from '../core/alphaSyntax';
 import { UI_TEXT } from '../config/uiText';
 import { playSoftDelete, playTap, playTokenInsert } from '../utils/sound';
 
 interface TemplateEditorProps {
   value: TemplatePart[];
+  /** Active variables shown as toolbar insert buttons */
   variables: VariableMeta[];
+  /** All variables including normal-mode atomic RRGGBB tokens for DOM rendering/preservation */
+  allVariables?: VariableMeta[];
   alphaMode: boolean;
   alphaReport: AlphaAnalysisReport | null;
   onChange: (next: TemplatePart[]) => void;
@@ -25,11 +29,11 @@ interface TemplateEditorProps {
 
 function serializeKey(parts: TemplatePart[], metaMap: Map<string, VariableMeta>): string {
   return JSON.stringify(
-    normalizeTemplate(parts).map((p) =>
-      p.kind === 'text'
-        ? ['t', p.value]
-        : ['v', p.varId, metaMap.get(p.varId)?.name ?? p.varId]
-    )
+    normalizeTemplate(parts).map((p) => {
+      if (p.kind === 'text') return ['t', p.value];
+      const meta = metaMap.get(p.varId);
+      return ['v', p.varId, meta?.name ?? p.varId, meta?.colorClass ?? ''];
+    })
   );
 }
 
@@ -171,19 +175,25 @@ function getCaretViewportRect(root: HTMLElement): { x: number; y: number } | nul
 export const TemplateEditor: React.FC<TemplateEditorProps> = ({
   value,
   variables,
+  allVariables,
   alphaMode,
   alphaReport,
   onChange,
 }) => {
   const editorRef = useRef<HTMLDivElement>(null);
+  const backdropRef = useRef<HTMLDivElement>(null);
   const savedRangeRef = useRef<Range | null>(null);
   const lastSyncedKeyRef = useRef<string>('');
 
+  const effectiveAllVars = allVariables ?? variables;
   const metaMap = useMemo(
-    () => new Map(variables.map((v) => [v.id, v])),
-    [variables]
+    () => new Map(effectiveAllVars.map((v) => [v.id, v])),
+    [effectiveAllVars]
   );
-  const validIds = useMemo(() => new Set(variables.map((v) => v.id)), [variables]);
+  const validIds = useMemo(
+    () => new Set(effectiveAllVars.map((v) => v.id)),
+    [effectiveAllVars]
+  );
 
   const [isFocused, setIsFocused] = useState(false);
   const [completions, setCompletions] = useState<AlphaCompletionItem[]>([]);
@@ -248,6 +258,74 @@ export const TemplateEditor: React.FC<TemplateEditorProps> = ({
     setSelectedIdx(0);
   };
 
+  const syncBackdropScroll = () => {
+    if (editorRef.current && backdropRef.current) {
+      backdropRef.current.scrollTop = editorRef.current.scrollTop;
+      backdropRef.current.scrollLeft = editorRef.current.scrollLeft;
+    }
+  };
+
+  // MajdataViewAlpha SimaiColorizer mirror backdrop when alphaMode is ON
+  const alphaBackdropNodes = useMemo<React.ReactNode>(() => {
+    if (!alphaMode) return null;
+    const normalized = normalizeTemplate(value);
+    if (normalized.length === 0) return null;
+
+    // Build flat text replacing each variable token with a single sentinel char so `<SV*tap=x>` is colored as a whole known command!
+    let flat = '';
+    const partOffsets: Array<{ start: number; end: number }> = [];
+    for (const part of normalized) {
+      const start = flat.length;
+      if (part.kind === 'text') {
+        flat += part.value;
+      } else {
+        flat += '\uE002';
+      }
+      partOffsets.push({ start, end: flat.length });
+    }
+
+    const colors = computeAlphaCharColors(flat);
+    const nodes: React.ReactNode[] = [];
+
+    normalized.forEach((part, pIdx) => {
+      if (part.kind === 'token') {
+        const meta = metaMap.get(part.varId);
+        if (meta) {
+          nodes.push(
+            <span key={`tok-${pIdx}`} className={`tpl-token ${meta.colorClass}`}>
+              {meta.name}
+            </span>
+          );
+        }
+        return;
+      }
+
+      const { start } = partOffsets[pIdx];
+      const txt = part.value;
+      let runStart = 0;
+      while (runStart < txt.length) {
+        const kind = colors[start + runStart];
+        let runEnd = runStart + 1;
+        while (runEnd < txt.length && colors[start + runEnd] === kind) {
+          runEnd++;
+        }
+        const slice = txt.slice(runStart, runEnd);
+        if (kind === 'plain') {
+          nodes.push(<React.Fragment key={`t-${pIdx}-${runStart}`}>{slice}</React.Fragment>);
+        } else {
+          nodes.push(
+            <span key={`t-${pIdx}-${runStart}`} className={`alpha-syn-${kind}`}>
+              {slice}
+            </span>
+          );
+        }
+        runStart = runEnd;
+      }
+    });
+
+    return nodes;
+  }, [alphaMode, value, metaMap]);
+
   const emitChange = (focusedOverride?: boolean) => {
     const el = editorRef.current;
     if (!el) return;
@@ -255,6 +333,7 @@ export const TemplateEditor: React.FC<TemplateEditorProps> = ({
     lastSyncedKeyRef.current = serializeKey(parsed, metaMap);
     onChange(parsed);
     refreshAlphaAssist(focusedOverride);
+    syncBackdropScroll();
   };
 
   const saveSelection = (focusedOverride?: boolean) => {
@@ -495,6 +574,7 @@ export const TemplateEditor: React.FC<TemplateEditorProps> = ({
     alphaMode && isFocused && caretPos && (activeHint !== null || completions.length > 0);
 
   const primaryError = alphaReport?.issues.find((i) => i.severity === 'error');
+  const markerPosWarn = alphaReport?.issues.find((i) => i.code === 'marker_position');
   const nestedFuncWarn = alphaReport?.issues.find((i) => i.code === 'nested_func');
   const overlapWarn = alphaReport?.issues.find((i) => i.code === 'overlap');
   const boundsWarn = alphaReport?.issues.find((i) => i.code === 'bounds');
@@ -526,9 +606,18 @@ export const TemplateEditor: React.FC<TemplateEditorProps> = ({
       </div>
 
       <div className="template-surface-anchor">
+        {alphaMode && (
+          <div
+            ref={backdropRef}
+            className="token-editor-surface token-editor-backdrop alpha-active"
+            aria-hidden="true"
+          >
+            {alphaBackdropNodes}
+          </div>
+        )}
         <div
           ref={editorRef}
-          className={`token-editor-surface ${alphaMode ? 'alpha-active' : ''}`}
+          className={`token-editor-surface ${alphaMode ? 'alpha-active alpha-colored' : ''}`}
           contentEditable
           suppressContentEditableWarning
           spellCheck={false}
@@ -537,6 +626,7 @@ export const TemplateEditor: React.FC<TemplateEditorProps> = ({
           aria-label={UI_TEXT.config.templateLabel}
           data-placeholder={UI_TEXT.config.templatePlaceholder}
           onInput={() => emitChange(true)}
+          onScroll={syncBackdropScroll}
           onKeyUp={() => saveSelection(true)}
           onMouseUp={() => saveSelection(true)}
           onFocus={() => {
@@ -673,6 +763,15 @@ export const TemplateEditor: React.FC<TemplateEditorProps> = ({
               </span>
             </div>
           ) : null}
+
+          {!primaryError && markerPosWarn && (
+            <div className="alpha-diag-pill warn wrap-normal">
+              <span className="alpha-diag-icon" aria-hidden="true">
+                <AlertTriangle size={12} />
+              </span>
+              <span className="alpha-diag-wrap-text">{markerPosWarn.message}</span>
+            </div>
+          )}
 
           {!primaryError && nestedFuncWarn && (
             <div className="alpha-diag-pill warn wrap-normal">

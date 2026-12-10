@@ -1,8 +1,10 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Check,
   ChevronDown,
   Download,
+  Pencil,
   Plus,
   Sliders,
   Sparkles,
@@ -21,15 +23,18 @@ import {
 import {
   CurveChannelConfig,
   GeneratorConfig,
+  MAX_VAR_NAME_LEN,
   RgbAxis,
   RgbAxisConfig,
   RgbEditMode,
   RgbGradientConfig,
   RgbSubChannel,
   VarCategory,
-  YVariableConfig,
+  XVariableConfig,
+  getAllVariableMetas,
   getAllowedXVarNames,
   getVariableMetas,
+  validateXVariableName,
 } from '../core/generator';
 import {
   RGB_GRADIENT_ALGORITHMS,
@@ -37,7 +42,7 @@ import {
   normalizeHex6,
 } from '../core/colorGradient';
 import { AlphaAnalysisReport } from '../core/alphaSyntax';
-import { exportConfigCode, importConfigCode } from '../core/configCodec';
+import { AppExportState, importAppStateCode } from '../core/configCodec';
 import { UI_TEXT } from '../config/uiText';
 import { copyTextToClipboard } from '../utils/platform';
 import {
@@ -52,19 +57,35 @@ import {
 import { TemplateEditor } from './TemplateEditor';
 import { FormulaEditor } from './FormulaEditor';
 import { NumericInput } from './NumericInput';
+import { QuickConfigSection } from './QuickConfigSection';
+import { AppWorkspaceMode, QuickPositionConfig, QuickSubFeature } from '../core/quickGen';
+import { AqConvertConfig } from '../core/aqConverter';
 
 interface ConfigPanelProps {
+  workspaceMode: AppWorkspaceMode;
+  quickSubFeature: QuickSubFeature;
   config: GeneratorConfig;
+  quickConfig: QuickPositionConfig;
+  aqConfig: AqConvertConfig;
+  baseRingSpeed: number;
   formulaErrors: Record<string, string>;
   alphaTemplateReport: AlphaAnalysisReport | null;
   pulseGenerate: boolean;
+  onWorkspaceModeChange: (next: AppWorkspaceMode) => void;
+  onQuickSubFeatureChange: (next: QuickSubFeature) => void;
+  onQuickChange: (patch: Partial<QuickPositionConfig>) => void;
+  onQuickChannelChange: (patch: Partial<CurveChannelConfig>) => void;
+  onAqChange: (patch: Partial<AqConvertConfig>) => void;
   onChange: (patch: Partial<GeneratorConfig>) => void;
   onToggleAlphaMode: (next: boolean) => void;
   onAddVariable: (category: VarCategory) => void;
   onRemoveVariable: (varId: string) => void;
+  onRenameXVariable: (
+    varId: string,
+    nextName: string
+  ) => { ok: true } | { ok: false; error: string };
+  onXVarChange: (varId: string, patch: Partial<XVariableConfig>) => void;
   onXChannelChange: (varId: string, patch: Partial<CurveChannelConfig>) => void;
-  onYVarChange: (varId: string, patch: Partial<YVariableConfig>) => void;
-  onYChannelChange: (varId: string, patch: Partial<CurveChannelConfig>) => void;
   onRgbSubChange: (varId: string, sub: RgbSubChannel) => void;
   onRgbModeChange: (varId: string, mode: RgbEditMode) => void;
   onRgbGradientChange: (varId: string, patch: Partial<RgbGradientConfig>) => void;
@@ -76,7 +97,8 @@ interface ConfigPanelProps {
     axis: RgbAxis,
     patch: Partial<CurveChannelConfig>
   ) => void;
-  onImportConfig: (next: GeneratorConfig) => void;
+  onExportAppStateCode: () => string;
+  onImportAppState: (next: AppExportState) => void;
   onGenerate: () => void;
 }
 
@@ -194,17 +216,27 @@ const HexColorField: React.FC<{
 };
 
 const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
+  workspaceMode,
+  quickSubFeature,
   config,
+  quickConfig,
+  aqConfig,
+  baseRingSpeed,
   formulaErrors,
   alphaTemplateReport,
   pulseGenerate,
+  onWorkspaceModeChange,
+  onQuickSubFeatureChange,
+  onQuickChange,
+  onQuickChannelChange,
+  onAqChange,
   onChange,
   onToggleAlphaMode,
   onAddVariable,
   onRemoveVariable,
+  onRenameXVariable,
+  onXVarChange,
   onXChannelChange,
-  onYVarChange,
-  onYChannelChange,
   onRgbSubChange,
   onRgbModeChange,
   onRgbGradientChange,
@@ -212,7 +244,8 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
   onConvertRgbGradientToChannels,
   onRgbAxisChange,
   onRgbAxisChannelChange,
-  onImportConfig,
+  onExportAppStateCode,
+  onImportAppState,
   onGenerate,
 }) => {
   const [exportToast, setExportToast] = useState(false);
@@ -220,7 +253,43 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
   const [importText, setImportText] = useState('');
   const [importError, setImportError] = useState<string | null>(null);
   const [soundOn, setSoundOn] = useState<boolean>(() => isSoundEnabled());
+  const [tabContextMenu, setTabContextMenu] = useState<{
+    varId: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [renameModal, setRenameModal] = useState<{
+    varId: string;
+    draft: string;
+    error: string | null;
+  } | null>(null);
+  const renameInputRef = useRef<HTMLInputElement>(null);
 
+  useEffect(() => {
+    if (!tabContextMenu) return;
+    const close = () => setTabContextMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close();
+    };
+    window.addEventListener('mousedown', close);
+    window.addEventListener('scroll', close, true);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', close);
+      window.removeEventListener('scroll', close, true);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [tabContextMenu]);
+
+  useEffect(() => {
+    if (!renameModal) return;
+    requestAnimationFrame(() => {
+      renameInputRef.current?.focus();
+      renameInputRef.current?.select();
+    });
+  }, [renameModal?.varId]);
+
+  const allVariables = useMemo(() => getAllVariableMetas(config), [config]);
   const variables = useMemo(() => getVariableMetas(config), [config]);
   const activeMeta =
     variables.find((v) => v.id === config.activeVarId) ?? variables[0];
@@ -229,18 +298,33 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
     activeMeta.category === 'x'
       ? config.xVars.find((v) => v.id === activeMeta.id) ?? config.xVars[0]
       : null;
-  const activeY =
-    activeMeta.category === 'y'
-      ? config.yVars.find((v) => v.id === activeMeta.id) ?? config.yVars[0]
-      : null;
   const activeRgb =
     activeMeta.category === 'rgb'
       ? config.rgbVars.find((v) => v.id === activeMeta.id) ?? config.rgbVars[0]
       : null;
 
   const allowedXVars = useMemo(() => {
-    return getAllowedXVarNames(config).filter((n) => n !== 't');
-  }, [config]);
+    if (!activeX) return ['t'];
+    return getAllowedXVarNames(config, activeX.id);
+  }, [config, activeX]);
+
+  const openRenameModal = (varId: string) => {
+    const target = config.xVars.find((v) => v.id === varId);
+    if (!target) return;
+    setTabContextMenu(null);
+    setRenameModal({ varId, draft: target.name, error: null });
+  };
+
+  const handleConfirmRename = () => {
+    if (!renameModal) return;
+    const res = onRenameXVariable(renameModal.varId, renameModal.draft);
+    if (!res.ok) {
+      setRenameModal({ ...renameModal, error: res.error });
+      return;
+    }
+    playSuccess();
+    setRenameModal(null);
+  };
 
   const handleToggleSound = () => {
     const next = !soundOn;
@@ -250,7 +334,7 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
   };
 
   const handleExport = async () => {
-    const code = exportConfigCode(config);
+    const code = onExportAppStateCode();
     const ok = await copyTextToClipboard(code);
     if (ok) {
       playSuccess();
@@ -260,13 +344,13 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
   };
 
   const handleConfirmImport = () => {
-    const res = importConfigCode(importText);
+    const res = importAppStateCode(importText);
     if (!res.ok) {
       setImportError(res.error);
       return;
     }
     playSuccess();
-    onImportConfig(res.config);
+    onImportAppState(res.state);
     setImportOpen(false);
     setImportText('');
     setImportError(null);
@@ -841,18 +925,45 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
         </div>
       )}
 
-      {/* Field 1: Generic Repeat Template + Sweeping Rainbow Alpha Syntax Mode Toggle */}
-      <div className="field-group">
-        <div className="field-label-row">
-          <span className="field-label">{UI_TEXT.config.templateLabel}</span>
+      {/* Workspace Module Switcher + Alpha Toggle (only shows top switcher row when Alpha mode is ON) */}
+      {config.alphaMode && (
+        <div className="workspace-top-row">
+          <div className="workspace-mode-tabs" role="tablist" aria-label="生成模块切换">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={workspaceMode === 'template'}
+              className={`workspace-mode-tab ${workspaceMode === 'template' ? 'active' : ''}`}
+              onClick={() => {
+                if (workspaceMode !== 'template') playTap();
+                onWorkspaceModeChange('template');
+              }}
+            >
+              模板生成
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={workspaceMode === 'quick'}
+              title="写谱妙妙工具（Alpha 专属）"
+              className={`workspace-mode-tab quick-tab ${workspaceMode === 'quick' ? 'active' : ''}`}
+              onClick={() => {
+                if (workspaceMode !== 'quick') playTap();
+                onWorkspaceModeChange('quick');
+              }}
+            >
+              <Sparkles size={11} />
+              <span>写谱妙妙工具</span>
+            </button>
+          </div>
+
           <button
             type="button"
-            className={`alpha-rainbow-btn ${config.alphaMode ? 'active' : ''}`}
-            aria-pressed={config.alphaMode}
+            className="alpha-rainbow-btn active"
+            aria-pressed={true}
             onClick={() => {
-              const next = !config.alphaMode;
-              playRainbowToggle(next);
-              onToggleAlphaMode(next);
+              playRainbowToggle(false);
+              onToggleAlphaMode(false);
             }}
           >
             <span className="alpha-rainbow-content">
@@ -861,9 +972,49 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
             </span>
           </button>
         </div>
+      )}
+
+      {workspaceMode === 'quick' && config.alphaMode ? (
+        <QuickConfigSection
+          quickSubFeature={quickSubFeature}
+          quickConfig={quickConfig}
+          aqConfig={aqConfig}
+          baseRingSpeed={baseRingSpeed}
+          formulaErrors={formulaErrors}
+          pulseGenerate={pulseGenerate}
+          onQuickSubFeatureChange={onQuickSubFeatureChange}
+          onQuickChange={onQuickChange}
+          onQuickChannelChange={onQuickChannelChange}
+          onAqChange={onAqChange}
+          onGenerate={onGenerate}
+        />
+      ) : (
+      <>
+      {/* Field 1: Generic Repeat Template (when Alpha is OFF, align Alpha toggle right inline with 文本模板) */}
+      <div className="field-group">
+        <div className="field-label-row">
+          <span className="field-label">{UI_TEXT.config.templateLabel}</span>
+          {!config.alphaMode && (
+            <button
+              type="button"
+              className="alpha-rainbow-btn"
+              aria-pressed={false}
+              onClick={() => {
+                playRainbowToggle(true);
+                onToggleAlphaMode(true);
+              }}
+            >
+              <span className="alpha-rainbow-content">
+                <Sparkles size={11} />
+                <span>{UI_TEXT.config.alphaModeBtn}</span>
+              </span>
+            </button>
+          )}
+        </div>
         <TemplateEditor
           value={config.template}
           variables={variables}
+          allVariables={allVariables}
           alphaMode={config.alphaMode}
           alphaReport={alphaTemplateReport}
           onChange={(template) => onChange({ template })}
@@ -889,18 +1040,6 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
               <Plus size={10} />
               <span>x</span>
             </button>
-            <button
-              type="button"
-              className="var-add-btn add-y"
-              title="添加新的 y 变量"
-              onClick={() => {
-                playTap();
-                onAddVariable('y');
-              }}
-            >
-              <Plus size={10} />
-              <span>y</span>
-            </button>
             {config.alphaMode && (
               <button
                 type="button"
@@ -925,14 +1064,8 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
           {variables.map((meta) => {
             const isActive = meta.id === activeMeta.id;
             const catCount =
-              meta.category === 'x'
-                ? config.xVars.length
-                : meta.category === 'y'
-                ? config.yVars.length
-                : config.rgbVars.length;
+              meta.category === 'x' ? config.xVars.length : config.rgbVars.length;
             const canRemove = catCount > 1;
-            const displayLabel =
-              variables.length <= 2 ? `变量 ${meta.name}` : meta.name;
 
             return (
               <div
@@ -940,10 +1073,23 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
                 role="tab"
                 tabIndex={0}
                 aria-selected={isActive}
+                title={meta.category === 'x' ? `${meta.name}（右键重命名）` : meta.name}
                 className={`channel-tab tab-${meta.category} ${isActive ? 'active' : ''}`}
                 onClick={() => {
                   if (!isActive) playTap();
                   onChange({ activeVarId: meta.id });
+                }}
+                onContextMenu={(e) => {
+                  if (meta.category !== 'x') return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (!isActive) playTap();
+                  onChange({ activeVarId: meta.id });
+                  setTabContextMenu({
+                    varId: meta.id,
+                    x: e.clientX,
+                    y: e.clientY,
+                  });
                 }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
@@ -953,8 +1099,12 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
                   }
                 }}
               >
-                <span className={meta.category === 'rgb' ? 'rgb-text-grad' : undefined}>
-                  {displayLabel}
+                <span
+                  className={`channel-tab-label ${
+                    meta.category === 'rgb' ? 'rgb-text-grad' : ''
+                  }`}
+                >
+                  {meta.name}
                 </span>
                 {canRemove && (
                   <button
@@ -977,55 +1127,54 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
       </div>
 
       {/* Active Variable Editor Area */}
-      {activeX &&
-        renderChannelControls(
-          activeX.channel,
-          (patch) => onXChannelChange(activeX.id, patch),
-          true
-        )}
-
-      {activeY && (
+      {activeX && (
         <>
           <div className="field-label-row">
-            <span className="field-label">{activeMeta.name} 模式</span>
+            <span className="field-label">{activeX.name} 模式</span>
             <div className="mini-segment" role="group">
               <button
                 type="button"
-                className={`mini-seg-btn ${activeY.mode === 'curve' ? 'active' : ''}`}
+                className={`mini-seg-btn seg-cyan ${
+                  activeX.mode === 'curve' ? 'active' : ''
+                }`}
                 onClick={() => {
-                  if (activeY.mode !== 'curve') playTap();
-                  onYVarChange(activeY.id, { mode: 'curve' });
+                  if (activeX.mode !== 'curve') playTap();
+                  onXVarChange(activeX.id, { mode: 'curve' });
                 }}
               >
                 {UI_TEXT.config.yModeCurve}
               </button>
               <button
                 type="button"
-                className={`mini-seg-btn ${activeY.mode === 'formula' ? 'active' : ''}`}
+                className={`mini-seg-btn seg-cyan ${
+                  activeX.mode === 'formula' ? 'active' : ''
+                }`}
                 onClick={() => {
-                  if (activeY.mode !== 'formula') playTap();
-                  onYVarChange(activeY.id, { mode: 'formula' });
+                  if (activeX.mode !== 'formula') playTap();
+                  onXVarChange(activeX.id, { mode: 'formula' });
                 }}
               >
-                {UI_TEXT.config.yModeFormula}
+                函数
               </button>
             </div>
           </div>
 
-          {activeY.mode === 'formula' ? (
+          {activeX.mode === 'formula' ? (
             <div className="field-group">
               <div className="field-label-row">
-                <label className="field-label" htmlFor={`input-formula-${activeMeta.name}`}>
+                <label className="field-label" htmlFor={`input-formula-${activeX.name}`}>
                   {UI_TEXT.config.formulaLabel}
                 </label>
               </div>
               <FormulaEditor
-                prefixName={activeMeta.name}
-                prefixColorClass="formula-prefix-y"
+                prefixName={activeX.name}
+                prefixColorClass="formula-prefix-x"
                 availableVars={allowedXVars}
-                value={activeY.formula}
-                error={formulaErrors[activeY.id]}
-                onChange={(formula) => onYVarChange(activeY.id, { formula })}
+                caseSensitiveVars
+                value={activeX.formula}
+                error={formulaErrors[activeX.id]}
+                placeholder="t、sin(t * pi)、RAND()"
+                onChange={(formula) => onXVarChange(activeX.id, { formula })}
               />
               <div className="field-group" style={{ marginTop: 4 }}>
                 <label className="field-label" htmlFor="input-precision">
@@ -1045,8 +1194,8 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
             </div>
           ) : (
             renderChannelControls(
-              activeY.channel,
-              (patch) => onYChannelChange(activeY.id, patch),
+              activeX.channel,
+              (patch) => onXChannelChange(activeX.id, patch),
               true
             )
           )}
@@ -1054,6 +1203,132 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
       )}
 
       {activeRgb && renderRgbPanel()}
+
+      {/* Right-Click Context Menu for x Variable Tabs */}
+      {tabContextMenu &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="var-context-menu"
+            role="menu"
+            style={{
+              left: Math.min(
+                tabContextMenu.x,
+                (typeof window !== 'undefined' ? window.innerWidth : 1280) - 140
+              ),
+              top: Math.min(
+                tabContextMenu.y,
+                (typeof window !== 'undefined' ? window.innerHeight : 860) - 56
+              ),
+            }}
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              role="menuitem"
+              className="var-context-menu-item"
+              onClick={() => {
+                playTap();
+                openRenameModal(tabContextMenu.varId);
+              }}
+            >
+              <Pencil size={12} />
+              <span>重命名</span>
+            </button>
+          </div>,
+          document.body
+        )}
+
+      {/* Rename x Variable Modal */}
+      {renameModal &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="modal-overlay"
+            role="dialog"
+            aria-modal="true"
+            aria-label="重命名变量"
+            onClick={() => setRenameModal(null)}
+          >
+            <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+              <div className="modal-header">
+                <h3 className="modal-title rename-modal-title">
+                  <Pencil size={14} />
+                  <span>重命名变量</span>
+                </h3>
+                <button
+                  type="button"
+                  className="modal-close"
+                  onClick={() => {
+                    playTap();
+                    setRenameModal(null);
+                  }}
+                  aria-label="关闭"
+                >
+                  <X size={15} />
+                </button>
+              </div>
+              <div className="field-group">
+                <input
+                  ref={renameInputRef}
+                  id="input-rename-var"
+                  type="text"
+                  className={`dark-input ${renameModal.error ? 'input-error' : ''}`}
+                  value={renameModal.draft}
+                  maxLength={MAX_VAR_NAME_LEN}
+                  spellCheck={false}
+                  autoComplete="off"
+                  placeholder="输入符合 Python 命名规则的变量名（最多 20 字符）"
+                  onChange={(e) => {
+                    const nextDraft = e.target.value;
+                    const check = validateXVariableName(
+                      nextDraft,
+                      renameModal.varId,
+                      config.xVars
+                    );
+                    setRenameModal({
+                      ...renameModal,
+                      draft: nextDraft,
+                      error: nextDraft.trim() ? (check.ok ? null : check.error) : null,
+                    });
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleConfirmRename();
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault();
+                      setRenameModal(null);
+                    }
+                  }}
+                />
+                {renameModal.error && (
+                  <div className="error-hint">{renameModal.error}</div>
+                )}
+              </div>
+              <div className="modal-actions">
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  onClick={() => {
+                    playTap();
+                    setRenameModal(null);
+                  }}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="mini-primary-btn"
+                  onClick={handleConfirmRename}
+                >
+                  确定
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
       </div>
 
       {/* Sample Count */}
@@ -1214,6 +1489,8 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
           <span className="kbd-badge">{UI_TEXT.config.generateShortcut}</span>
         </button>
       </div>
+      </>
+      )}
     </section>
   );
 };

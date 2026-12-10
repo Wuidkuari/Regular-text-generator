@@ -85,7 +85,7 @@ const RAW_EASINGS: RawEasingSpec[] = [
     familyLabel: '线性',
     direction: 'NONE',
     customSubtitle: '线性 · 匀速变化',
-    bezier: [0, 0, 1, 1],
+    bezier: [0.25, 0.25, 0.75, 0.75],
     fn: (x) => x,
   },
   {
@@ -1089,20 +1089,24 @@ export function createAnchorsFromEasing(
   // Standard 2-anchor CSS cubic-bezier presets (all InOut presets have x1+x2=1, y1+y2=1)
   if (easing.bezier) {
     const [x1, y1, x2, y2] = easing.bezier;
+    const outDx = Math.hypot(x1, y1) < 0.02 ? 0.25 : x1;
+    const outDy = Math.hypot(x1, y1) < 0.02 ? 0.25 : y1;
+    const inDx = Math.hypot(x2 - 1, y2 - 1) < 0.02 ? -0.25 : x2 - 1;
+    const inDy = Math.hypot(x2 - 1, y2 - 1) < 0.02 ? -0.25 : y2 - 1;
     return [
       {
         id: 'anchor_start',
         x: 0,
         y: 0,
         inHandle: { dx: 0, dy: 0 },
-        outHandle: { dx: x1, dy: y1 },
+        outHandle: { dx: outDx, dy: outDy },
         handleMode: 'aligned',
       },
       {
         id: 'anchor_end',
         x: 1,
         y: 1,
-        inHandle: { dx: x2 - 1, dy: y2 - 1 },
+        inHandle: { dx: inDx, dy: inDy },
         outHandle: { dx: 0, dy: 0 },
         handleMode: 'aligned',
       },

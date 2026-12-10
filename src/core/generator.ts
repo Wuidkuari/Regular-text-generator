@@ -10,20 +10,31 @@ import {
 import {
   AlphaAnalysisReport,
   GenericTemplatePart,
+  TemplateCharSpan,
   analyzeAlphaOutput,
   analyzeAlphaTemplate,
+  analyzeAlphaTemplateMarkers,
 } from './alphaSyntax';
 import {
   RgbGradientAlgorithm,
   interpolateRgbGradient,
   normalizeHex6,
 } from './colorGradient';
-import { CompiledExpression, compileMathExpression } from './mathExpr';
+import {
+  CompiledExpression,
+  MATH_CONSTANTS,
+  MATH_FUNCTIONS,
+  RANDOM_FUNCTION_NAME,
+  compileMathExpression,
+  generateRandomSeed,
+  isValidPythonIdentifier,
+  rewriteFormulaIdentifiers,
+} from './mathExpr';
 
-export type VarCategory = 'x' | 'y' | 'rgb';
+export type VarCategory = 'x' | 'rgb';
 export type YMode = 'curve' | 'formula';
-export type RgbEditMode = 'channels' | 'gradient';
 export type WrapMode = 'items' | 'chars';
+export type RgbEditMode = 'channels' | 'gradient';
 export type RgbAxis = 'R' | 'G' | 'B';
 export type RgbSubChannel = 'merged' | RgbAxis;
 
@@ -50,11 +61,10 @@ export interface CurveChannelConfig {
 
 export interface XVariableConfig {
   id: string;
-  channel: CurveChannelConfig;
-}
-
-export interface YVariableConfig {
-  id: string;
+  /** Variable identifier name (auto-named x/x1/x2... or custom Python identifier) */
+  name: string;
+  /** True if user manually renamed this variable (never auto-flipped between x and x1) */
+  userNamed: boolean;
   mode: YMode;
   formula: string;
   channel: CurveChannelConfig;
@@ -100,10 +110,11 @@ export interface GeneratorConfig {
   wrapEvery: number;
   wrapChars: number;
   wrapPreserveItems: boolean;
-  /** Currently selected variable id (e.g. 'x_1', 'y_1', 'rgb_1') */
+  /** Global random seed shared by all RAND(...) calls in a generation */
+  randomSeed: number;
+  /** Currently selected variable id (e.g. 'x_1', 'rgb_1') */
   activeVarId: string;
   xVars: XVariableConfig[];
-  yVars: YVariableConfig[];
   rgbVars: RgbVariableConfig[];
 }
 
@@ -160,6 +171,10 @@ export interface GenerationResult {
   hasOutOfBounds: boolean;
   alphaTemplateReport: AlphaAnalysisReport | null;
   alphaOutputReport: AlphaAnalysisReport | null;
+  /** Detected leading single positive integer `(BPM)` in Alpha mode (auto-fills playback BPM) */
+  hoistedBpm: number | null;
+  /** Detected leading single positive integer `{N}` in Alpha mode (auto-fills playback subdivision) */
+  hoistedDiv: number | null;
 }
 
 export function createChannelConfig(
@@ -220,6 +235,22 @@ export function createRgbVariable(id: string): RgbVariableConfig {
   };
 }
 
+export function createXVariable(
+  id: string,
+  name: string,
+  userNamed = false,
+  defaultFormula = 't'
+): XVariableConfig {
+  return {
+    id,
+    name,
+    userNamed,
+    mode: 'curve',
+    formula: defaultFormula,
+    channel: createChannelConfig('linear', 0, 1, 2, false),
+  };
+}
+
 export function createDefaultConfig(): GeneratorConfig {
   return {
     template: [
@@ -235,16 +266,9 @@ export function createDefaultConfig(): GeneratorConfig {
     wrapEvery: 0,
     wrapChars: 0,
     wrapPreserveItems: true,
+    randomSeed: generateRandomSeed(),
     activeVarId: 'x_1',
-    xVars: [{ id: 'x_1', channel: createChannelConfig('linear', 0, 1, 2, false) }],
-    yVars: [
-      {
-        id: 'y_1',
-        mode: 'curve',
-        formula: '1 - x',
-        channel: createChannelConfig('linear', 0, 1, 2, false),
-      },
-    ],
+    xVars: [createXVariable('x_1', 'x', false, 't')],
     rgbVars: [createRgbVariable('rgb_1')],
   };
 }
@@ -268,9 +292,10 @@ export function cloneConfig(cfg: GeneratorConfig): GeneratorConfig {
   return {
     ...cfg,
     template: cfg.template.map((p) => ({ ...p })),
-    xVars: cfg.xVars.map((v) => ({ id: v.id, channel: cloneChannel(v.channel) })),
-    yVars: cfg.yVars.map((v) => ({
+    xVars: cfg.xVars.map((v) => ({
       id: v.id,
+      name: v.name,
+      userNamed: v.userNamed,
       mode: v.mode,
       formula: v.formula,
       channel: cloneChannel(v.channel),
@@ -291,53 +316,190 @@ export function cloneConfig(cfg: GeneratorConfig): GeneratorConfig {
 }
 
 /**
- * Compute all active variables with conditional naming:
- * - Single x -> "x"; multiple x -> "x1", "x2", ...
- * - Single y -> "y"; multiple y -> "y1", "y2", ...
- * - Single RGB -> "RGB"; multiple RGB -> "RGB1", "RGB2", ... (only visible when alphaMode === true)
+ * Compare two GeneratorConfigs for semantic generation equality, ignoring `randomSeed`
+ * and pure UI selection fields (`activeVarId`, `rgbVars[*].activeSub`).
  */
-export function getVariableMetas(config: GeneratorConfig): VariableMeta[] {
+export function areGenerationConfigsEqualIgnoringSeed(
+  a: GeneratorConfig,
+  b: GeneratorConfig
+): boolean {
+  const canonicalize = (cfg: GeneratorConfig) => ({
+    template: normalizeTemplate(cfg.template),
+    alphaMode: cfg.alphaMode,
+    alphaClampBounds: cfg.alphaClampBounds,
+    sampleCount: cfg.sampleCount,
+    precision: cfg.precision,
+    wrapMode: cfg.wrapMode,
+    wrapEvery: cfg.wrapEvery,
+    wrapChars: cfg.wrapChars,
+    wrapPreserveItems: cfg.wrapPreserveItems,
+    xVars: cfg.xVars,
+    rgbVars: cfg.rgbVars.map(({ activeSub: _sub, ...rest }) => rest),
+  });
+  return JSON.stringify(canonicalize(a)) === JSON.stringify(canonicalize(b));
+}
+
+const HIGHER_AUTO_X_RE = /^x([2-9]|[1-9]\d+)$/;
+
+/**
+ * Pick the earliest unused name from `(x / x1), x2, x3, ...`:
+ * - First slot is `x` when no `x2, x3, ...` exists, otherwise `x1`.
+ */
+export function allocateNextAutoXName(xVars: XVariableConfig[]): string {
+  const taken = new Set(xVars.map((v) => v.name));
+  const hasHigher = xVars.some((v) => HIGHER_AUTO_X_RE.test(v.name));
+  const firstSlot = hasHigher ? 'x1' : 'x';
+  if (!taken.has(firstSlot)) {
+    return firstSlot;
+  }
+  for (let n = 2; n < 10000; n++) {
+    const candidate = `x${n}`;
+    if (!taken.has(candidate)) {
+      return candidate;
+    }
+  }
+  return `x${xVars.length + 1}`;
+}
+
+/**
+ * Reconcile auto-named slot-1 variable (`userNamed === false`):
+ * - When `x2, x3, ...` exists, auto-named `x` becomes `x1`.
+ * - When no `x2, x3, ...` exists, auto-named `x1` reverts to `x`.
+ * - User-renamed variables (`userNamed === true`) are NEVER altered.
+ * Rewrites all formula references cleanly when an auto-rename occurs.
+ */
+export function reconcileAutoXNames(xVars: XVariableConfig[]): XVariableConfig[] {
+  const hasHigher = xVars.some((v) => HIGHER_AUTO_X_RE.test(v.name));
+  const taken = new Set(xVars.map((v) => v.name));
+  const renameMap: Record<string, string> = {};
+
+  const renamedVars = xVars.map((v) => {
+    if (v.userNamed) return v;
+    if (hasHigher && v.name === 'x' && !taken.has('x1')) {
+      renameMap['x'] = 'x1';
+      taken.delete('x');
+      taken.add('x1');
+      return { ...v, name: 'x1' };
+    }
+    if (!hasHigher && v.name === 'x1' && !taken.has('x')) {
+      renameMap['x1'] = 'x';
+      taken.delete('x1');
+      taken.add('x');
+      return { ...v, name: 'x' };
+    }
+    return v;
+  });
+
+  if (Object.keys(renameMap).length === 0) {
+    return renamedVars;
+  }
+
+  return renamedVars.map((v) => ({
+    ...v,
+    formula: rewriteFormulaIdentifiers(v.formula, renameMap, true),
+  }));
+}
+
+export const MAX_VAR_NAME_LEN = 20;
+
+/**
+ * Validate a candidate custom name for an `x` variable:
+ * - Non-empty, max 20 chars
+ * - Valid Python 3 identifier (not a Python keyword)
+ * - Not colliding with RGB/RGB1.../RRGGBB..., built-in `t`/constants/functions, or another x variable
+ */
+export function validateXVariableName(
+  rawName: string,
+  currentVarId: string,
+  xVars: XVariableConfig[]
+): { ok: true; name: string } | { ok: false; error: string } {
+  const name = rawName.trim();
+  if (!name) {
+    return { ok: false, error: '变量名不能为空' };
+  }
+  if (name.length > MAX_VAR_NAME_LEN) {
+    return { ok: false, error: `变量名不能超过 ${MAX_VAR_NAME_LEN} 个字符` };
+  }
+  if (!isValidPythonIdentifier(name)) {
+    return {
+      ok: false,
+      error: '不符合 Python 变量命名规则（须以字母或下划线开头，且不能为关键字）',
+    };
+  }
+  if (/^RGB\d*$/i.test(name) || /^RRGGBB\d*$/i.test(name)) {
+    return { ok: false, error: `名称 “${name}” 已被占用` };
+  }
+  const lower = name.toLowerCase();
+  if (name === 't' || MATH_CONSTANTS.includes(lower)) {
+    return { ok: false, error: `名称 “${name}” 已被内置符号占用` };
+  }
+  if (name === RANDOM_FUNCTION_NAME || MATH_FUNCTIONS.includes(lower)) {
+    return { ok: false, error: `名称 “${name}” 已被内置函数占用` };
+  }
+  if (xVars.some((v) => v.id !== currentVarId && v.name === name)) {
+    return { ok: false, error: `名称 “${name}” 已被占用` };
+  }
+  return { ok: true, name };
+}
+
+/**
+ * Compute all variables for template token rendering & DOM persistence:
+ * - Includes RGB variables even when `alphaMode === false`, rendered as atomic white `RRGGBB` / `RRGGBB1`...
+ * - Restores seamlessly to rainbow `RGB` / `RGB1`... when `alphaMode` is turned back ON.
+ */
+export function getAllVariableMetas(config: GeneratorConfig): VariableMeta[] {
   const metas: VariableMeta[] = [];
 
-  config.xVars.forEach((v, idx) => {
+  config.xVars.forEach((v) => {
     metas.push({
       id: v.id,
       category: 'x',
-      name: config.xVars.length === 1 ? 'x' : `x${idx + 1}`,
+      name: v.name,
       colorClass: 'token-x',
     });
   });
 
-  config.yVars.forEach((v, idx) => {
-    metas.push({
-      id: v.id,
-      category: 'y',
-      name: config.yVars.length === 1 ? 'y' : `y${idx + 1}`,
-      colorClass: 'token-y',
-    });
-  });
-
-  if (config.alphaMode) {
-    config.rgbVars.forEach((v, idx) => {
+  config.rgbVars.forEach((v, idx) => {
+    if (config.alphaMode) {
       metas.push({
         id: v.id,
         category: 'rgb',
         name: config.rgbVars.length === 1 ? 'RGB' : `RGB${idx + 1}`,
         colorClass: 'token-rgb',
       });
-    });
-  }
+    } else {
+      metas.push({
+        id: v.id,
+        category: 'rgb',
+        name: config.rgbVars.length === 1 ? 'RRGGBB' : `RRGGBB${idx + 1}`,
+        colorClass: 'token-rgb-plain',
+      });
+    }
+  });
 
   return metas;
 }
 
-export function getVariableMetaMap(config: GeneratorConfig): Map<string, VariableMeta> {
-  return new Map(getVariableMetas(config).map((m) => [m.id, m]));
+/**
+ * Compute active editable variables (RGB tabs & insert buttons are visible only when `alphaMode === true`).
+ */
+export function getVariableMetas(config: GeneratorConfig): VariableMeta[] {
+  return getAllVariableMetas(config).filter(
+    (m) => config.alphaMode || m.category !== 'rgb'
+  );
 }
 
-export function getAllowedXVarNames(config: GeneratorConfig): string[] {
-  if (config.xVars.length === 1) return ['x', 't'];
-  const names = config.xVars.map((_, idx) => `x${idx + 1}`);
+export function getVariableMetaMap(config: GeneratorConfig): Map<string, VariableMeta> {
+  return new Map(getAllVariableMetas(config).map((m) => [m.id, m]));
+}
+
+export function getAllowedXVarNames(
+  config: GeneratorConfig,
+  excludeVarId?: string
+): string[] {
+  const names = config.xVars
+    .filter((v) => v.id !== excludeVarId)
+    .map((v) => v.name);
   return [...names, 't'];
 }
 
@@ -420,6 +582,118 @@ export function evaluateChannelAt(
   );
   const mapped = channel.leftValue + (channel.rightValue - channel.leftValue) * raw;
   return { raw, mapped };
+}
+
+export interface CompiledXPlan {
+  order: string[];
+  compiled: Map<string, CompiledExpression>;
+  deps: Map<string, string[]>;
+  errors: Record<string, string>;
+}
+
+/**
+ * Compile all x-variable formulas and validate cross-x references via topological DFS cycle detection.
+ * Any x variable may use curve or formula mode and reference other x variables (no cycles allowed).
+ */
+export function compileXVariablesPlan(xVars: XVariableConfig[]): CompiledXPlan {
+  const idByName = new Map<string, string>(xVars.map((v) => [v.name, v.id]));
+  const nameById = new Map<string, string>(xVars.map((v) => [v.id, v.name]));
+  const varById = new Map<string, XVariableConfig>(xVars.map((v) => [v.id, v]));
+  const allAllowedNames = [...xVars.map((v) => v.name), 't'];
+
+  const compiled = new Map<string, CompiledExpression>();
+  const errors: Record<string, string> = {};
+  const deps = new Map<string, string[]>();
+
+  for (const xv of xVars) {
+    deps.set(xv.id, []);
+    if (xv.mode !== 'formula') continue;
+    const res = compileMathExpression(xv.formula, {
+      allowedVars: allAllowedNames,
+      hexMode: false,
+      caseSensitiveVars: true,
+    });
+    if (!res.ok) {
+      errors[xv.id] = res.error;
+    } else {
+      compiled.set(xv.id, res);
+      const refIds: string[] = [];
+      for (const refName of res.referencedVars) {
+        const targetId = idByName.get(refName);
+        if (targetId) refIds.push(targetId);
+      }
+      deps.set(xv.id, refIds);
+    }
+  }
+
+  // 3-color DFS topological sort + cycle detection (catches self-loops and multi-node cycles)
+  const state = new Map<string, 0 | 1 | 2>();
+  xVars.forEach((v) => state.set(v.id, 0));
+  const order: string[] = [];
+
+  const visit = (id: string, trail: string[]) => {
+    const st = state.get(id) ?? 0;
+    if (st === 2) return;
+    if (st === 1) {
+      const cycleStart = trail.indexOf(id);
+      const cycleIds = cycleStart >= 0 ? trail.slice(cycleStart) : trail;
+      const cycleStr = [...cycleIds, id].map((cid) => nameById.get(cid) ?? cid).join(' → ');
+      for (const nodeId of trail) {
+        if (varById.get(nodeId)?.mode === 'formula') {
+          errors[nodeId] = `检测到循环引用：${cycleStr}`;
+        }
+      }
+      if (varById.get(id)?.mode === 'formula') {
+        errors[id] = `检测到循环引用：${cycleStr}`;
+      }
+      return;
+    }
+    state.set(id, 1);
+    for (const depId of deps.get(id) ?? []) {
+      visit(depId, [...trail, id]);
+    }
+    state.set(id, 2);
+    order.push(id);
+  };
+
+  for (const xv of xVars) {
+    if ((state.get(xv.id) ?? 0) === 0) {
+      visit(xv.id, []);
+    }
+  }
+
+  return { order, compiled, deps, errors };
+}
+
+export function evaluateXVariablesAt(
+  xVars: XVariableConfig[],
+  plan: CompiledXPlan,
+  t: number,
+  seed = 0
+): { rawMap: Record<string, number>; valMap: Record<string, number> } {
+  const varById = new Map<string, XVariableConfig>(xVars.map((v) => [v.id, v]));
+  const rawMap: Record<string, number> = {};
+  const valMap: Record<string, number> = {};
+  const nameLookup: Record<string, number> = { t };
+
+  for (const id of plan.order) {
+    const xv = varById.get(id);
+    if (!xv) continue;
+    if (xv.mode === 'curve') {
+      const ev = evaluateChannelAt(xv.channel, t);
+      rawMap[id] = ev.raw;
+      valMap[id] = ev.mapped;
+      nameLookup[xv.name] = ev.mapped;
+    } else {
+      const expr = plan.compiled.get(id);
+      const val = expr && !plan.errors[id] ? expr.evaluate(nameLookup, seed) : 0;
+      rawMap[id] = val;
+      valMap[id] = val;
+      nameLookup[xv.name] = val;
+    }
+  }
+
+  return { rawMap, valMap };
 }
 
 export interface CompiledRgbPlan {
@@ -509,13 +783,14 @@ export function compileRgbVariablePlan(rgbVar: RgbVariableConfig): CompiledRgbPl
 export function evaluateRgbAt(
   rgbVar: RgbVariableConfig,
   plan: CompiledRgbPlan,
-  t: number
+  t: number,
+  seed = 0
 ): RgbEvaluatedSample {
   if (rgbVar.rgbMode === 'gradient') {
     const progress =
       rgbVar.gradient.mode === 'formula'
         ? plan.gradientCompiled && !plan.gradientError
-          ? plan.gradientCompiled.evaluate({ t })
+          ? plan.gradientCompiled.evaluate({ t }, seed)
           : 0
         : evaluateChannelAt(rgbVar.gradient.channel, t).mapped;
     const [r, g, b] = interpolateRgbGradient(
@@ -550,7 +825,7 @@ export function evaluateRgbAt(
     } else {
       const expr = plan.compiled[ax];
       if (expr && !plan.errors[ax]) {
-        vals[ax] = expr.evaluate({ R: vals.R, G: vals.G, B: vals.B, t });
+        vals[ax] = expr.evaluate({ R: vals.R, G: vals.G, B: vals.B, t }, seed);
       } else {
         vals[ax] = 0;
       }
@@ -586,14 +861,15 @@ export function evaluateRgbAt(
  * (0..255 mapped range, strictly bounded with zero overshoot) so the user can fine-tune each channel.
  */
 export function convertRgbGradientToChannelBeziers(
-  rgbVar: RgbVariableConfig
+  rgbVar: RgbVariableConfig,
+  seed = 0
 ): RgbVariableConfig {
   const gradPlan = compileRgbVariablePlan(rgbVar);
   const sampleChannelNorm = (channelIdx: 0 | 1 | 2) => (t: number) => {
     const progress =
       rgbVar.gradient.mode === 'formula'
         ? gradPlan.gradientCompiled && !gradPlan.gradientError
-          ? gradPlan.gradientCompiled.evaluate({ t })
+          ? gradPlan.gradientCompiled.evaluate({ t }, seed)
           : 0
         : evaluateChannelAt(rgbVar.gradient.channel, t).mapped;
     const rgb = interpolateRgbGradient(
@@ -894,18 +1170,40 @@ function assembleWrappedPieces(
   return { outputText: out, oobSpans, renderedChunks };
 }
 
+function stripSpansFromText(text: string, spans: TemplateCharSpan[]): string {
+  if (spans.length === 0) return text;
+  const sorted = [...spans].sort((a, b) => a.start - b.start);
+  let out = '';
+  let cursor = 0;
+  for (const sp of sorted) {
+    if (sp.start > cursor) {
+      out += text.slice(cursor, sp.start);
+    }
+    cursor = Math.max(cursor, sp.end);
+  }
+  if (cursor < text.length) {
+    out += text.slice(cursor);
+  }
+  return out;
+}
+
 export function generateText(config: GeneratorConfig): GenerationResult {
   const sampleCount = Math.floor(Number(config.sampleCount));
   const precision = Math.max(0, Math.min(10, Math.floor(Number(config.precision) || 0)));
   const wrapEvery = Math.max(0, Math.floor(Number(config.wrapEvery) || 0));
   const wrapChars = Math.max(0, Math.floor(Number(config.wrapChars) || 0));
+  const seed = config.randomSeed ?? 1;
 
   const formulaErrors: Record<string, string> = {};
   const metaMap = getVariableMetaMap(config);
   const normalized = normalizeTemplate(config.template);
 
-  // Alpha template analysis (runs whenever alphaMode is ON)
+  // Alpha template analysis + `{N}` / `(BPM)` marker hoist detection (Alpha mode ONLY)
   let alphaTemplateReport: AlphaAnalysisReport | null = null;
+  let hoistedBpm: number | null = null;
+  let hoistedDiv: number | null = null;
+  const stripSpansByPart = new Map<number, TemplateCharSpan[]>();
+
   if (config.alphaMode) {
     const genericParts: GenericTemplatePart[] = normalized.map((p) => {
       if (p.kind === 'text') return { kind: 'text', value: p.value };
@@ -917,6 +1215,15 @@ export function generateText(config: GeneratorConfig): GenerationResult {
       };
     });
     alphaTemplateReport = analyzeAlphaTemplate(genericParts);
+    const markerPlan = analyzeAlphaTemplateMarkers(genericParts);
+    hoistedBpm = markerPlan.hoistedBpm;
+    hoistedDiv = markerPlan.hoistedDiv;
+    for (const sp of [markerPlan.bpmStrip, markerPlan.divStrip]) {
+      if (!sp) continue;
+      const list = stripSpansByPart.get(sp.partIndex) ?? [];
+      list.push(sp);
+      stripSpansByPart.set(sp.partIndex, list);
+    }
   }
 
   if (!Number.isFinite(sampleCount) || sampleCount < 1) {
@@ -936,26 +1243,14 @@ export function generateText(config: GeneratorConfig): GenerationResult {
       hasOutOfBounds: false,
       alphaTemplateReport,
       alphaOutputReport: null,
+      hoistedBpm,
+      hoistedDiv,
     };
   }
 
-  // Compile all y formulas
-  const allowedXNames = getAllowedXVarNames(config);
-  const compiledY = new Map<string, CompiledExpression>();
-  for (const yv of config.yVars) {
-    if (yv.mode === 'formula') {
-      const res = compileMathExpression(yv.formula, {
-        allowedVars: allowedXNames,
-        hexMode: false,
-        caseSensitiveVars: false,
-      });
-      if (!res.ok) {
-        formulaErrors[yv.id] = res.error;
-      } else {
-        compiledY.set(yv.id, res);
-      }
-    }
-  }
+  // Compile all x variables (DAG topological order + cycle check)
+  const xPlan = compileXVariablesPlan(config.xVars);
+  Object.assign(formulaErrors, xPlan.errors);
 
   // Compile all RGB plans
   const rgbPlans = new Map<string, ReturnType<typeof compileRgbVariablePlan>>();
@@ -978,53 +1273,39 @@ export function generateText(config: GeneratorConfig): GenerationResult {
   const samples: SamplePoint[] = [];
   for (let i = 0; i < sampleCount; i++) {
     const t = sampleCount <= 1 ? 0 : i / (sampleCount - 1);
-    const rawMap: Record<string, number> = {};
-    const valMap: Record<string, number> = {};
+    const { rawMap, valMap } = evaluateXVariablesAt(config.xVars, xPlan, t, seed);
     const rgbMap: Record<string, RgbEvaluatedSample> = {};
-    const xLookupForFormula: Record<string, number> = { t };
-
-    config.xVars.forEach((xv, idx) => {
-      const ev = evaluateChannelAt(xv.channel, t);
-      rawMap[xv.id] = ev.raw;
-      valMap[xv.id] = ev.mapped;
-      if (config.xVars.length === 1) {
-        xLookupForFormula['x'] = ev.mapped;
-      } else {
-        xLookupForFormula[`x${idx + 1}`] = ev.mapped;
-      }
-    });
-
-    for (const yv of config.yVars) {
-      if (yv.mode === 'formula') {
-        const expr = compiledY.get(yv.id);
-        const yVal = expr ? expr.evaluate(xLookupForFormula) : 0;
-        rawMap[yv.id] = yVal;
-        valMap[yv.id] = yVal;
-      } else {
-        const ev = evaluateChannelAt(yv.channel, t);
-        rawMap[yv.id] = ev.raw;
-        valMap[yv.id] = ev.mapped;
-      }
-    }
 
     if (config.alphaMode) {
       for (const rv of config.rgbVars) {
         const plan = rgbPlans.get(rv.id)!;
-        rgbMap[rv.id] = evaluateRgbAt(rv, plan, t);
+        rgbMap[rv.id] = evaluateRgbAt(rv, plan, t, seed);
       }
     }
 
     samples.push({ index: i, t, rawMap, valMap, rgbMap });
   }
 
-  // Check if any used token has a formula error
+  // Collect directly used template tokens + transitive x-variable dependencies.
+  // Variables NOT used by the template (directly or transitively) never fail generation!
   const usedVarIds = new Set(
     normalized
       .filter((p): p is { kind: 'token'; varId: string } => p.kind === 'token')
       .map((p) => p.varId)
   );
+  const effectiveUsedVarIds = new Set<string>(usedVarIds);
+  const bfsQueue = Array.from(usedVarIds);
+  while (bfsQueue.length > 0) {
+    const curId = bfsQueue.shift()!;
+    for (const depId of xPlan.deps.get(curId) ?? []) {
+      if (!effectiveUsedVarIds.has(depId)) {
+        effectiveUsedVarIds.add(depId);
+        bfsQueue.push(depId);
+      }
+    }
+  }
 
-  for (const vid of usedVarIds) {
+  for (const vid of effectiveUsedVarIds) {
     if (formulaErrors[vid]) {
       const meta = metaMap.get(vid);
       return {
@@ -1043,9 +1324,11 @@ export function generateText(config: GeneratorConfig): GenerationResult {
         hasOutOfBounds: false,
         alphaTemplateReport,
         alphaOutputReport: null,
+        hoistedBpm,
+        hoistedDiv,
       };
     }
-    if (formulaErrors[`${vid}:gradient`]) {
+    if (usedVarIds.has(vid) && formulaErrors[`${vid}:gradient`]) {
       const meta = metaMap.get(vid);
       return {
         ok: false,
@@ -1063,29 +1346,35 @@ export function generateText(config: GeneratorConfig): GenerationResult {
         hasOutOfBounds: false,
         alphaTemplateReport,
         alphaOutputReport: null,
+        hoistedBpm,
+        hoistedDiv,
       };
     }
-    for (const ax of ['R', 'G', 'B'] as RgbAxis[]) {
-      const key = `${vid}:${ax}`;
-      if (formulaErrors[key]) {
-        const meta = metaMap.get(vid);
-        return {
-          ok: false,
-          errorMessage: `${meta?.name ?? 'RGB'}.${ax} 错误：${formulaErrors[key]}`,
-          formulaErrors,
-          outputText: '',
-          renderedChunks: [],
-          samples,
-          sampleCount,
-          precision,
-          charCount: 0,
-          validations: [{ label: formulaErrors[key], passed: false }],
-          allValid: false,
-          oobSpans: [],
-          hasOutOfBounds: false,
-          alphaTemplateReport,
-          alphaOutputReport: null,
-        };
+    if (usedVarIds.has(vid)) {
+      for (const ax of ['R', 'G', 'B'] as RgbAxis[]) {
+        const key = `${vid}:${ax}`;
+        if (formulaErrors[key]) {
+          const meta = metaMap.get(vid);
+          return {
+            ok: false,
+            errorMessage: `${meta?.name ?? 'RGB'}.${ax} 错误：${formulaErrors[key]}`,
+            formulaErrors,
+            outputText: '',
+            renderedChunks: [],
+            samples,
+            sampleCount,
+            precision,
+            charCount: 0,
+            validations: [{ label: formulaErrors[key], passed: false }],
+            allValid: false,
+            oobSpans: [],
+            hasOutOfBounds: false,
+            alphaTemplateReport,
+            alphaOutputReport: null,
+            hoistedBpm,
+            hoistedDiv,
+          };
+        }
       }
     }
   }
@@ -1107,15 +1396,19 @@ export function generateText(config: GeneratorConfig): GenerationResult {
       hasOutOfBounds: false,
       alphaTemplateReport,
       alphaOutputReport: null,
+      hoistedBpm,
+      hoistedDiv,
     };
   }
 
   // Render chunks with Alpha out-of-bounds detection & optional clamping
+  // Stripped spans remove hoisted `(BPM)` and/or `{N}` from repeated chunks while keeping `partIdx` exact!
   const tokenConstraints = alphaTemplateReport?.tokenConstraints;
   const chunkPiecesList: ChunkPiece[][] = samples.map((sample) =>
     normalized.map((part, partIdx): ChunkPiece => {
       if (part.kind === 'text') {
-        return { text: part.value };
+        const spans = stripSpansByPart.get(partIdx);
+        return { text: spans ? stripSpansFromText(part.value, spans) : part.value };
       }
 
       const meta = metaMap.get(part.varId);
@@ -1124,6 +1417,10 @@ export function generateText(config: GeneratorConfig): GenerationResult {
       }
 
       if (meta.category === 'rgb') {
+        // In normal mode, atomic white RRGGBB tokens output literal "RRGGBB"
+        if (!config.alphaMode) {
+          return { text: 'RRGGBB' };
+        }
         const rgbSample = sample.rgbMap[part.varId];
         if (!rgbSample) return { text: '000000' };
         const clamped = config.alphaClampBounds;
@@ -1161,50 +1458,54 @@ export function generateText(config: GeneratorConfig): GenerationResult {
     })
   );
 
-  // Alpha mode ONLY: if template starts with `{...}` (e.g. `{8}<SV*x>,`), each repeated unit ends with a newline
-  const rawTemplateHead = normalized
-    .map((p) => (p.kind === 'text' ? p.value : '1'))
-    .join('');
-  const braceUnitNewline = config.alphaMode && /^\s*\{[^}]*\}/.test(rawTemplateHead);
+  // Alpha special `{N}` rule: prepend `{N}` ONLY at the start of the first body line
+  if (config.alphaMode && hoistedDiv !== null && chunkPiecesList.length > 0) {
+    chunkPiecesList[0] = [{ text: `{${hoistedDiv}}` }, ...chunkPiecesList[0]];
+  }
 
-  const { outputText, oobSpans, renderedChunks } = assembleWrappedPieces(
+  const assembled = assembleWrappedPieces(
     chunkPiecesList,
     config.wrapMode,
     wrapEvery,
     wrapChars,
     config.wrapPreserveItems,
-    braceUnitNewline
+    false
   );
+
+  // Alpha special `(BPM)` rule: emit `(BPM)` on its own dedicated first line
+  let outputText = assembled.outputText;
+  let oobSpans = assembled.oobSpans;
+  const renderedChunks = assembled.renderedChunks;
+  if (config.alphaMode && hoistedBpm !== null) {
+    const bpmHeader = outputText.length > 0 ? `(${hoistedBpm})\n` : `(${hoistedBpm})`;
+    outputText = bpmHeader + outputText;
+    oobSpans = oobSpans.map((sp) => ({
+      ...sp,
+      start: sp.start + bpmHeader.length,
+      end: sp.end + bpmHeader.length,
+    }));
+  }
 
   // Run overall Alpha output syntax & overlap check
   const alphaOutputReport = config.alphaMode ? analyzeAlphaOutput(outputText) : null;
 
   const validations: ValidationItem[] = [];
   for (const xv of config.xVars) {
-    const meta = metaMap.get(xv.id);
+    // Skip unused variables that have errors so unused broken vars never surface errors in output
+    if (!effectiveUsedVarIds.has(xv.id) && formulaErrors[xv.id]) {
+      continue;
+    }
     const e = EASING_MAP[xv.channel.easingId] ?? EASINGS[0];
     validations.push({
-      label: `${meta?.name ?? 'x'}: ${
-        xv.channel.useBezierEdit
-          ? `自由编辑(${xv.channel.bezierAnchors.length}点)`
-          : `${e.indexLabel}.${e.name}`
-      }`,
-      passed: true,
-    });
-  }
-  for (const yv of config.yVars) {
-    const meta = metaMap.get(yv.id);
-    const e = EASING_MAP[yv.channel.easingId] ?? EASINGS[0];
-    validations.push({
       label:
-        yv.mode === 'formula'
-          ? `${meta?.name ?? 'y'} = ${yv.formula.trim()}`
-          : `${meta?.name ?? 'y'}: ${
-              yv.channel.useBezierEdit
-                ? `自由编辑(${yv.channel.bezierAnchors.length}点)`
+        xv.mode === 'formula'
+          ? `${xv.name} = ${xv.formula.trim()}`
+          : `${xv.name}: ${
+              xv.channel.useBezierEdit
+                ? `自由编辑(${xv.channel.bezierAnchors.length}点)`
                 : `${e.indexLabel}.${e.name}`
             }`,
-      passed: !formulaErrors[yv.id],
+      passed: !formulaErrors[xv.id],
     });
   }
 
@@ -1223,5 +1524,7 @@ export function generateText(config: GeneratorConfig): GenerationResult {
     hasOutOfBounds: oobSpans.length > 0,
     alphaTemplateReport,
     alphaOutputReport,
+    hoistedBpm,
+    hoistedDiv,
   };
 }

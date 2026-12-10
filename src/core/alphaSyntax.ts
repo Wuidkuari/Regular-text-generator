@@ -91,7 +91,7 @@ export type AlphaIssueSeverity = 'error' | 'warning';
 
 export interface AlphaIssue {
   severity: AlphaIssueSeverity;
-  code: 'syntax' | 'overlap' | 'bounds' | 'nested_func';
+  code: 'syntax' | 'overlap' | 'bounds' | 'nested_func' | 'marker_position';
   message: string;
   /** 1-based line number in output (populated by analyzeAlphaOutput) */
   line?: number;
@@ -110,11 +110,29 @@ export interface AlphaTokenConstraint {
 export interface AlphaAnalysisReport {
   issues: AlphaIssue[];
   hasErrors: boolean;
+  hasWarnings: boolean;
   hasOverlapWarnings: boolean;
   /** True when the chart contains recognizable slot/command structure */
   hasRecognizableSlots: boolean;
   tokenConstraints: Map<number, AlphaTokenConstraint>;
   foundCommands: string[];
+}
+
+export interface TemplateCharSpan {
+  partIndex: number;
+  start: number;
+  end: number;
+}
+
+export interface AlphaTemplateMarkerPlan {
+  /** Positive integer BPM to hoist onto its own leading line `(BPM)\n`, or null */
+  hoistedBpm: number | null;
+  bpmStrip: TemplateCharSpan | null;
+  /** Positive integer subdivision to hoist onto the start of the first body line `{N}`, or null */
+  hoistedDiv: number | null;
+  divStrip: TemplateCharSpan | null;
+  /** Placement warnings for `{...}` or `(...)` not at the start of their comma-separated item */
+  positionWarnings: AlphaIssue[];
 }
 
 export interface GenericTemplatePart {
@@ -228,9 +246,10 @@ export const ALPHA_COMMANDS: AlphaCommandSpec[] = [
   {
     name: 'SPAWN',
     category: '音符',
-    summary: '环形音符出生半径（任意实数，默认 1.225，支持 NULL）',
+    summary: '环形音符出生半径（建议 -4.8 ~ 4.8，默认 1.225，支持 NULL）',
     syntaxKind: 'note',
     valueKind: 'number',
+    numericBounds: [-4.8, 4.8],
     targets: RING_TARGETS,
     allowScalarNull: true,
     allowTypedNull: true,
@@ -269,15 +288,16 @@ export const ALPHA_COMMANDS: AlphaCommandSpec[] = [
   {
     name: 'DESTROY',
     category: '音符',
-    summary: '环形音符视觉终点半径（任意实数，默认 4.8，支持 NULL）',
+    summary: '环形音符视觉终点半径（建议 -4.8 ~ 4.8，默认 4.8，支持 NULL）',
     syntaxKind: 'note',
     valueKind: 'number',
+    numericBounds: [-4.8, 4.8],
     targets: RING_TARGETS,
     allowScalarNull: true,
     allowTypedNull: true,
     allowTransition: false,
     displayParams: ['半径|NULL', '目标=半径'],
-    examples: ['<DESTROY*4.8>', '<DESTROY*tap=6,hold=NULL>'],
+    examples: ['<DESTROY*4.8>', '<DESTROY*tap=-4.8,hold=NULL>'],
   },
   {
     name: 'FAKE',
@@ -830,6 +850,53 @@ export const ALPHA_COMMAND_EXACT_MAP = new Map(ALPHA_COMMANDS.map((c) => [c.name
 const ALPHA_COMMAND_LOWER_MAP = new Map(
   ALPHA_COMMANDS.map((c) => [c.name.toLowerCase(), c])
 );
+
+/**
+ * Determine whether `<` or `>` at `idx` in `text` is a Simai arc-slide shape
+ * operator (e.g. `1<4[8:1]`, `6<4>6[16:47]`, `1<6[8:1]b*>4[8:1]b`, `3>8-4[3:1]`)
+ * rather than an Alpha effect command delimiter (`<CMD*...>`).
+ */
+export function isSimaiSlideAngle(text: string, idx: number): boolean {
+  const ch = text[idx];
+  if (ch !== '<' && ch !== '>') return false;
+  if (idx <= 0 || idx + 1 >= text.length) return false;
+  const prev = text[idx - 1];
+  const next = text[idx + 1];
+  return /[1-8]/.test(next) && /[1-8bxhf$!?@md*\]]/.test(prev);
+}
+
+/**
+ * Find the next `<` at or after `fromIdx` that is NOT a Simai arc-slide operator.
+ */
+function findNextAlphaOpen(text: string, fromIdx: number): number {
+  let idx = text.indexOf('<', fromIdx);
+  while (idx !== -1) {
+    if (!isSimaiSlideAngle(text, idx)) return idx;
+    idx = text.indexOf('<', idx + 1);
+  }
+  return -1;
+}
+
+/**
+ * If `text[openIdx]` is `<` and begins a complete, same-line known MajdataViewAlpha
+ * command tag `<CMD*...>`, returns the index of its closing `>`; otherwise returns `-1`.
+ * Matches `SimaiColorizer.cs` so Simai slides (`6<4>6`, `1b<1[...]*>1[...]`) are never
+ * mistaken for Alpha effect tags.
+ */
+export function findKnownAlphaTagEnd(text: string, openIdx: number): number {
+  if (text[openIdx] !== '<' || isSimaiSlideAngle(text, openIdx)) return -1;
+  const close = text.indexOf('>', openIdx + 1);
+  if (close === -1) return -1;
+  const nextNl = text.indexOf('\n', openIdx + 1);
+  if (nextNl !== -1 && nextNl < close) return -1;
+  const nextOpen = findNextAlphaOpen(text, openIdx + 1);
+  if (nextOpen !== -1 && nextOpen < close) return -1;
+  const inner = text.slice(openIdx + 1, close);
+  const starIdx = inner.indexOf('*');
+  if (starIdx <= 0) return -1;
+  const cmdName = inner.slice(0, starIdx).trim();
+  return ALPHA_COMMAND_EXACT_MAP.has(cmdName) ? close : -1;
+}
 
 // =========================================================================
 // Caret Context Analysis (Autocomplete & Live Signature Hint)
@@ -2328,13 +2395,15 @@ function validateAlphaTag(
 function validateOutsideChartSlot(
   slotOutside: string,
   issues: AlphaIssue[],
-  tokenConstraints: Map<number, AlphaTokenConstraint>
-): boolean {
+  tokenConstraints: Map<number, AlphaTokenConstraint>,
+  hadPriorSlotContent = false
+): { recognized: boolean; producedNonMarkerContent: boolean } {
   const text = slotOutside.trim();
-  if (!text) return false;
+  if (!text) return { recognized: false, producedNonMarkerContent: false };
 
   const initialErrCount = issues.length;
   let recognizedAny = false;
+  let seenNonMarker = hadPriorSlotContent;
   let i = 0;
   let remaining = '';
 
@@ -2344,10 +2413,12 @@ function validateOutsideChartSlot(
       const close = text.indexOf('}', i + 1);
       if (close === -1) {
         issues.push({ severity: 'error', code: 'syntax', message: '拍数标记 "{" 未闭合' });
-        return false;
+        return { recognized: false, producedNonMarkerContent: seenNonMarker };
       }
+      const rawMarker = text.slice(i, close + 1);
       const inner = text.slice(i + 1, close).trim();
       const tok = parseTokenPlaceholder(inner);
+      let markerValid = false;
       if (tok) {
         if (tok.category === 'rgb') {
           issues.push({
@@ -2364,6 +2435,7 @@ function validateOutsideChartSlot(
             positiveOnly: true,
           });
           recognizedAny = true;
+          markerValid = true;
         }
       } else if (inner.startsWith('#')) {
         const secStr = inner.slice(1).trim();
@@ -2375,6 +2447,7 @@ function validateOutsideChartSlot(
           });
         } else {
           recognizedAny = true;
+          markerValid = true;
         }
       } else if (!isNumericLiteral(inner) || Number(inner) <= 0) {
         issues.push({
@@ -2384,22 +2457,33 @@ function validateOutsideChartSlot(
         });
       } else {
         recognizedAny = true;
+        markerValid = true;
+      }
+      if (markerValid && seenNonMarker) {
+        const displayMarker = rawMarker.replace(/\uE000\d+:(?:x|y|rgb)\uE001/g, '变量');
+        issues.push({
+          severity: 'warning',
+          code: 'marker_position',
+          message: `分音记号 “${snippet(displayMarker)}” 未处于该项开头，制谱器可能会忽略其前面的音符`,
+        });
       }
       i = close + 1;
       continue;
     }
     if (ch === '}') {
       issues.push({ severity: 'error', code: 'syntax', message: '存在多余的 "}"' });
-      return false;
+      return { recognized: false, producedNonMarkerContent: seenNonMarker };
     }
     if (ch === '(') {
       const close = text.indexOf(')', i + 1);
       if (close === -1) {
         issues.push({ severity: 'error', code: 'syntax', message: 'BPM 标记 "(" 未闭合' });
-        return false;
+        return { recognized: false, producedNonMarkerContent: seenNonMarker };
       }
+      const rawMarker = text.slice(i, close + 1);
       const inner = text.slice(i + 1, close).trim();
       const tok = parseTokenPlaceholder(inner);
+      let markerValid = false;
       if (tok) {
         if (tok.category === 'rgb') {
           issues.push({
@@ -2416,6 +2500,7 @@ function validateOutsideChartSlot(
             positiveOnly: true,
           });
           recognizedAny = true;
+          markerValid = true;
         }
       } else if (!isNumericLiteral(inner) || Number(inner) <= 0) {
         issues.push({
@@ -2425,20 +2510,37 @@ function validateOutsideChartSlot(
         });
       } else {
         recognizedAny = true;
+        markerValid = true;
+      }
+      if (markerValid && seenNonMarker) {
+        const displayMarker = rawMarker.replace(/\uE000\d+:(?:x|y|rgb)\uE001/g, '变量');
+        issues.push({
+          severity: 'warning',
+          code: 'marker_position',
+          message: `BPM 记号 “${snippet(displayMarker)}” 未处于该项开头，制谱器可能会忽略其前面的音符`,
+        });
       }
       i = close + 1;
       continue;
     }
     if (ch === ')') {
       issues.push({ severity: 'error', code: 'syntax', message: '存在多余的 ")"' });
-      return false;
+      return { recognized: false, producedNonMarkerContent: seenNonMarker };
+    }
+    if (!/\s/.test(ch)) {
+      seenNonMarker = true;
     }
     remaining += ch;
     i++;
   }
 
   remaining = remaining.trim();
-  if (!remaining) return recognizedAny && issues.length === initialErrCount;
+  if (!remaining) {
+    return {
+      recognized: recognizedAny && issues.length === initialErrCount,
+      producedNonMarkerContent: seenNonMarker,
+    };
+  }
 
   if (containsAnyPlaceholder(remaining)) {
     const match = remaining.match(/\uE000\d+:(x|y|rgb)\uE001/);
@@ -2455,7 +2557,7 @@ function validateOutsideChartSlot(
         message: 'Alpha 模式下变量应放在效果指令参数位、拍数或 BPM 标记中',
       });
     }
-    return false;
+    return { recognized: false, producedNonMarkerContent: true };
   }
 
   const noteTokens: string[] = [];
@@ -2536,7 +2638,7 @@ function validateOutsideChartSlot(
     const isTouch = /^(?:[ABDE][1-8]|C[12]?)(?:[fh]|\[[^\]]+\])*$/.test(tok);
     const isMultiTap = /^[1-8]{2,8}$/.test(tok);
     const isButtonNote =
-      /^[1-8][bxhf$!?@m]*(?:\[[^\]]+\])?(?:(?:pp|qq|[-^v<>pqszVw])[1-8]+(?:\[[^\]]+\])?[bxhf$!?@m]*(?:\*(?:pp|qq|[-^v<>pqszVw])[1-8]+(?:\[[^\]]+\])?[bxhf$!?@m]*)*)*$/.test(
+      /^[1-8][bxhf$!?@md]*(?:\[[^\]]+\])?(?:(?:pp|qq|[-^v<>pqszVw])[1-8]+d?(?:\[[^\]]+\])?[bxhf$!?@md]*(?:\*(?:pp|qq|[-^v<>pqszVw])[1-8]+d?(?:\[[^\]]+\])?[bxhf$!?@md]*)*)*$/.test(
         tok
       );
 
@@ -2547,7 +2649,10 @@ function validateOutsideChartSlot(
     }
   }
 
-  return recognizedAny && issues.length === initialErrCount;
+  return {
+    recognized: recognizedAny && issues.length === initialErrCount,
+    producedNonMarkerContent: true,
+  };
 }
 
 // =========================================================================
@@ -2566,7 +2671,7 @@ export function countTopLevelTemplateCommas(parts: GenericTemplatePart[]): numbe
   let commas = 0;
   for (let i = 0; i < flat.length; i++) {
     const ch = flat[i];
-    if (ch === '<') angle++;
+    if (ch === '<' && (angle > 0 || !isSimaiSlideAngle(flat, i))) angle++;
     else if (ch === '>' && angle > 0) angle--;
     else if (ch === '(') paren++;
     else if (ch === ')' && paren > 0) paren--;
@@ -2622,7 +2727,7 @@ function splitTopLevelSlotsWithLocation(
       brace = 0;
       continue;
     }
-    if (ch === '<') angle++;
+    if (ch === '<' && (angle > 0 || !isSimaiSlideAngle(normalized, i))) angle++;
     else if (ch === '>' && angle > 0) angle--;
     else if (ch === '(') paren++;
     else if (ch === ')' && paren > 0) paren--;
@@ -2652,6 +2757,7 @@ function analyzeSerializedChart(
     return {
       issues: [],
       hasErrors: false,
+      hasWarnings: false,
       hasOverlapWarnings: false,
       hasRecognizableSlots: false,
       tokenConstraints,
@@ -2671,6 +2777,7 @@ function analyzeSerializedChart(
     const slotIssues: Array<AlphaIssue & { localLine: number }> = [];
     let slotValidCommands = 0;
     let outsideRecognized = false;
+    let slotHadNonMarkerContent = false;
     let curLine = entry.line;
     let outsideLineBuf = '';
     let i = 0;
@@ -2680,8 +2787,14 @@ function analyzeSerializedChart(
       outsideLineBuf = '';
       if (!trimmed) return;
       const lineIssues: AlphaIssue[] = [];
-      const ok = validateOutsideChartSlot(trimmed, lineIssues, tokenConstraints);
-      if (ok) outsideRecognized = true;
+      const res = validateOutsideChartSlot(
+        trimmed,
+        lineIssues,
+        tokenConstraints,
+        slotHadNonMarkerContent
+      );
+      if (res.recognized) outsideRecognized = true;
+      if (res.producedNonMarkerContent) slotHadNonMarkerContent = true;
       for (const iss of lineIssues) {
         slotIssues.push({ ...iss, localLine: lineNum });
       }
@@ -2696,9 +2809,9 @@ function analyzeSerializedChart(
         continue;
       }
 
-      if (ch === '<') {
+      if (ch === '<' && !isSimaiSlideAngle(slot, i)) {
         const close = slot.indexOf('>', i + 1);
-        const nextOpen = slot.indexOf('<', i + 1);
+        const nextOpen = findNextAlphaOpen(slot, i + 1);
         const nextNl = slot.indexOf('\n', i + 1);
 
         if (
@@ -2707,6 +2820,7 @@ function analyzeSerializedChart(
           (nextOpen === -1 || nextNl < nextOpen)
         ) {
           flushOutsideLine(curLine);
+          slotHadNonMarkerContent = true;
           slotIssues.push({
             severity: 'error',
             code: 'syntax',
@@ -2720,6 +2834,7 @@ function analyzeSerializedChart(
 
         if (close === -1 || (nextOpen !== -1 && nextOpen < close)) {
           flushOutsideLine(curLine);
+          slotHadNonMarkerContent = true;
           slotIssues.push({
             severity: 'error',
             code: 'syntax',
@@ -2732,6 +2847,9 @@ function analyzeSerializedChart(
           }
           break;
         }
+
+        flushOutsideLine(curLine);
+        slotHadNonMarkerContent = true;
 
         const tagInner = slot.slice(i + 1, close);
         const tagIssues: AlphaIssue[] = [];
@@ -2764,7 +2882,7 @@ function analyzeSerializedChart(
           seenScopes.add(sc);
         }
         i = close + 1;
-      } else if (ch === '>') {
+      } else if (ch === '>' && !isSimaiSlideAngle(slot, i)) {
         flushOutsideLine(curLine);
         slotIssues.push({
           severity: 'error',
@@ -2817,10 +2935,210 @@ function analyzeSerializedChart(
   return {
     issues: finalIssues,
     hasErrors: finalIssues.some((i) => i.severity === 'error'),
+    hasWarnings: finalIssues.some((i) => i.severity === 'warning'),
     hasOverlapWarnings: finalIssues.some((i) => i.code === 'overlap'),
     hasRecognizableSlots,
     tokenConstraints,
     foundCommands: Array.from(new Set(foundCommands)),
+  };
+}
+
+/**
+ * Inspect top-level `{...}` (subdivision) and `(...)` (BPM) markers in an Alpha template:
+ * - Each marker kind (`{}` and `()`) is evaluated independently.
+ * - Hoist rule triggers ONLY when:
+ *   1. Exactly ONE marker of that kind exists across the entire template;
+ *   2. That marker is at the leading prefix of Item 1 (start of template, before any non-marker content or comma);
+ *   3. Its inner content has NO variable tokens and is a complete positive integer (`/^[1-9]\d*$/`).
+ * - If a marker has variable tokens, or 2+ markers of the same kind exist, or it sits in Item 2+,
+ *   the hoist rule for that marker kind is skipped without affecting the other marker kind.
+ * - Also collects non-slot-start placement warnings (complementing `analyzeAlphaTemplate`).
+ */
+export function analyzeAlphaTemplateMarkers(
+  parts: GenericTemplatePart[]
+): AlphaTemplateMarkerPlan {
+  interface FoundMarker {
+    kind: 'brace' | 'paren';
+    slotIndex: number;
+    atSlotStart: boolean;
+    hasToken: boolean;
+    innerText: string;
+    singlePartSpan: TemplateCharSpan | null;
+  }
+
+  const braceMarkers: FoundMarker[] = [];
+  const parenMarkers: FoundMarker[] = [];
+
+  let angleDepth = 0;
+  let bracketDepth = 0;
+  let slotIndex = 0;
+  let seenSlotContent = false;
+
+  // Open marker state (handles markers spanning across variable tokens like `({x})` or `(x)`)
+  let openMarker: {
+    kind: 'brace' | 'paren';
+    slotIndex: number;
+    atSlotStart: boolean;
+    hasToken: boolean;
+    innerText: string;
+    startPartIndex: number;
+    startOffset: number;
+  } | null = null;
+
+  for (let pIdx = 0; pIdx < parts.length; pIdx++) {
+    const part = parts[pIdx];
+    if (part.kind === 'token') {
+      if (openMarker) {
+        openMarker.hasToken = true;
+      } else if (angleDepth === 0 && bracketDepth === 0) {
+        seenSlotContent = true;
+      }
+      continue;
+    }
+
+    const txt = part.value ?? '';
+    for (let i = 0; i < txt.length; i++) {
+      const ch = txt[i];
+
+      if (openMarker) {
+        const closeCh = openMarker.kind === 'brace' ? '}' : ')';
+        if (ch === closeCh) {
+          const singlePartSpan: TemplateCharSpan | null =
+            !openMarker.hasToken && openMarker.startPartIndex === pIdx
+              ? { partIndex: pIdx, start: openMarker.startOffset, end: i + 1 }
+              : null;
+          const record: FoundMarker = {
+            kind: openMarker.kind,
+            slotIndex: openMarker.slotIndex,
+            atSlotStart: openMarker.atSlotStart,
+            hasToken: openMarker.hasToken,
+            innerText: openMarker.innerText,
+            singlePartSpan,
+          };
+          if (record.kind === 'brace') braceMarkers.push(record);
+          else parenMarkers.push(record);
+          openMarker = null;
+        } else {
+          openMarker.innerText += ch;
+        }
+        continue;
+      }
+
+      if (ch === '<' && (angleDepth > 0 || !isSimaiSlideAngle(txt, i))) {
+        if (angleDepth === 0 && bracketDepth === 0) {
+          seenSlotContent = true;
+        }
+        angleDepth++;
+        continue;
+      }
+      if (ch === '>' && angleDepth > 0) {
+        angleDepth--;
+        continue;
+      }
+      if (angleDepth > 0) continue;
+
+      if (ch === '[') {
+        if (bracketDepth === 0) seenSlotContent = true;
+        bracketDepth++;
+        continue;
+      }
+      if (ch === ']' && bracketDepth > 0) {
+        bracketDepth--;
+        continue;
+      }
+      if (bracketDepth > 0) continue;
+
+      if (ch === ',') {
+        slotIndex++;
+        seenSlotContent = false;
+        continue;
+      }
+
+      if (ch === '{') {
+        openMarker = {
+          kind: 'brace',
+          slotIndex,
+          atSlotStart: !seenSlotContent,
+          hasToken: false,
+          innerText: '',
+          startPartIndex: pIdx,
+          startOffset: i,
+        };
+        continue;
+      }
+
+      if (ch === '(') {
+        openMarker = {
+          kind: 'paren',
+          slotIndex,
+          atSlotStart: !seenSlotContent,
+          hasToken: false,
+          innerText: '',
+          startPartIndex: pIdx,
+          startOffset: i,
+        };
+        continue;
+      }
+
+      if (!/\s/.test(ch)) {
+        seenSlotContent = true;
+      }
+    }
+  }
+
+  let hoistedBpm: number | null = null;
+  let bpmStrip: TemplateCharSpan | null = null;
+  if (parenMarkers.length === 1) {
+    const m = parenMarkers[0];
+    const trimmed = m.innerText.trim();
+    if (
+      m.slotIndex === 0 &&
+      m.atSlotStart &&
+      !m.hasToken &&
+      /^[1-9]\d*$/.test(trimmed) &&
+      m.singlePartSpan
+    ) {
+      hoistedBpm = Number(trimmed);
+      bpmStrip = m.singlePartSpan;
+    }
+  }
+
+  let hoistedDiv: number | null = null;
+  let divStrip: TemplateCharSpan | null = null;
+  if (braceMarkers.length === 1) {
+    const m = braceMarkers[0];
+    const trimmed = m.innerText.trim();
+    if (
+      m.slotIndex === 0 &&
+      m.atSlotStart &&
+      !m.hasToken &&
+      /^[1-9]\d*$/.test(trimmed) &&
+      m.singlePartSpan
+    ) {
+      hoistedDiv = Number(trimmed);
+      divStrip = m.singlePartSpan;
+    }
+  }
+
+  const positionWarnings: AlphaIssue[] = [];
+  for (const m of [...parenMarkers, ...braceMarkers]) {
+    if (!m.atSlotStart) {
+      const label = m.kind === 'brace' ? '分音记号' : 'BPM 记号';
+      const disp = m.kind === 'brace' ? `{${m.hasToken ? '变量' : m.innerText}}` : `(${m.hasToken ? '变量' : m.innerText})`;
+      positionWarnings.push({
+        severity: 'warning',
+        code: 'marker_position',
+        message: `${label} “${snippet(disp)}” 未处于该项开头，制谱器可能会忽略其前面的音符`,
+      });
+    }
+  }
+
+  return {
+    hoistedBpm,
+    bpmStrip,
+    hoistedDiv,
+    divStrip,
+    positionWarnings,
   };
 }
 
@@ -2836,4 +3154,171 @@ export function analyzeAlphaTemplate(parts: GenericTemplatePart[]): AlphaAnalysi
 
 export function analyzeAlphaOutput(outputText: string): AlphaAnalysisReport {
   return analyzeSerializedChart(outputText, true);
+}
+
+// =========================================================================
+// MajdataViewAlpha Editor Syntax Colorizer (exact match to SimaiColorizer.cs)
+// =========================================================================
+
+export type AlphaSyntaxColorKind =
+  | 'plain'
+  | 'bpm'
+  | 'beat'
+  | 'dur'
+  | 'comma'
+  | 'cmd'
+  | 'borrow'
+  | 'marker'
+  | 'comment';
+
+export interface AlphaColorRun {
+  start: number;
+  end: number;
+  kind: AlphaSyntaxColorKind;
+}
+
+/**
+ * Compute per-character MajdataViewAlpha syntax color kinds matching
+ * `MajdataEdit/Editor/SimaiColorizer.cs` (Dark theme palette & exact overlay precedence).
+ */
+export function computeAlphaCharColors(text: string): AlphaSyntaxColorKind[] {
+  const len = text.length;
+  const colors = new Array<AlphaSyntaxColorKind>(len).fill('plain');
+  if (len === 0) return colors;
+
+  // Pass 1: Per-line state machine: (...) BPM, {...} Beat, [...] Duration, ',' Dim
+  let state: 0 | 1 | 2 | 3 = 0;
+  for (let i = 0; i < len; i++) {
+    const ch = text[i];
+    if (ch === '\n' || ch === '\r') {
+      state = 0;
+      continue;
+    }
+    if (ch === '(') {
+      state = 1;
+      colors[i] = 'bpm';
+    } else if (ch === ')') {
+      colors[i] = state === 1 ? 'bpm' : state === 2 ? 'beat' : state === 3 ? 'dur' : 'plain';
+      state = 0;
+    } else if (ch === '{') {
+      state = 2;
+      colors[i] = 'beat';
+    } else if (ch === '}') {
+      colors[i] = state === 2 ? 'beat' : state === 1 ? 'bpm' : state === 3 ? 'dur' : 'plain';
+      state = 0;
+    } else if (ch === '[') {
+      state = 3;
+      colors[i] = 'dur';
+    } else if (ch === ']') {
+      colors[i] = state === 3 ? 'dur' : state === 1 ? 'bpm' : state === 2 ? 'beat' : 'plain';
+      state = 0;
+    } else if (state === 0 && ch === ',') {
+      colors[i] = 'comma';
+    } else if (state === 1) {
+      colors[i] = 'bpm';
+    } else if (state === 2) {
+      colors[i] = 'beat';
+    } else if (state === 3) {
+      colors[i] = 'dur';
+    }
+  }
+
+  // Pass 2: Document-wide spans matching SimaiColorizer.cs RefreshDocumentSpans()
+  const alphaSpans: Array<[number, number]> = [];
+  const borrowSpans: Array<[number, number]> = [];
+  const markerSpans: Array<[number, number]> = [];
+  const commentSpans: Array<[number, number]> = [];
+
+  for (let i = 0; i < len; ) {
+    // Block comment |* ... *|
+    if (i + 1 < len && text[i] === '|' && text[i + 1] === '*') {
+      const endIdx = text.indexOf('*|', i + 2);
+      const end = endIdx < 0 ? len : endIdx + 2;
+      commentSpans.push([i, end]);
+      i = end;
+      continue;
+    }
+    // Line comment || ...
+    if (i + 1 < len && text[i] === '|' && text[i + 1] === '|') {
+      const nl = text.indexOf('\n', i + 2);
+      const end = nl < 0 ? len : nl;
+      commentSpans.push([i, end]);
+      i = end;
+      continue;
+    }
+    // Known Alpha effect command <CMD*...> (must close on same line, exact uppercase known cmd)
+    if (text[i] === '<') {
+      const close = findKnownAlphaTagEnd(text, i);
+      if (close !== -1) {
+        alphaSpans.push([i, close + 1]);
+        i = close + 1;
+        continue;
+      }
+    }
+    // Skin / trajectory / radius inheritance ~[...] or ~...
+    if (text[i] === '~') {
+      if (i + 1 < len && text[i + 1] === '[') {
+        const close = text.indexOf(']', i + 2);
+        const nl = text.indexOf('\n', i + 2);
+        if (close !== -1 && (nl === -1 || close < nl)) {
+          borrowSpans.push([i, close + 1]);
+          i = close + 1;
+          continue;
+        }
+      } else {
+        const rest = text.slice(i);
+        const borrowM = rest.match(/^~(?:[ABDE][1-8]|C[12]?|[1-8])(?:\([+-]?\d+(?:\.\d+)?\))?/);
+        if (borrowM) {
+          borrowSpans.push([i, i + borrowM[0].length]);
+          i += borrowM[0].length;
+          continue;
+        }
+      }
+    }
+    // Overlay directive markers @* ... *@
+    if (i + 1 < len && text[i] === '@' && text[i + 1] === '*') {
+      markerSpans.push([i, i + 2]);
+      i += 2;
+      continue;
+    }
+    if (i + 1 < len && text[i] === '*' && text[i + 1] === '@') {
+      markerSpans.push([i, i + 2]);
+      i += 2;
+      continue;
+    }
+    i++;
+  }
+
+  const fillSpans = (spans: Array<[number, number]>, kind: AlphaSyntaxColorKind) => {
+    for (const [s, e] of spans) {
+      for (let k = s; k < e; k++) {
+        colors[k] = kind;
+      }
+    }
+  };
+
+  // Exact SimaiColorizer.cs overlay priority order
+  fillSpans(alphaSpans, 'cmd');
+  fillSpans(borrowSpans, 'borrow');
+  fillSpans(markerSpans, 'marker');
+  fillSpans(commentSpans, 'comment');
+
+  return colors;
+}
+
+/**
+ * Compress MajdataViewAlpha syntax colors into contiguous runs for fast React rendering.
+ */
+export function tokenizeAlphaChart(text: string): AlphaColorRun[] {
+  const colors = computeAlphaCharColors(text);
+  const runs: AlphaColorRun[] = [];
+  let start = 0;
+  while (start < colors.length) {
+    const kind = colors[start];
+    let end = start + 1;
+    while (end < colors.length && colors[end] === kind) end++;
+    runs.push({ start, end, kind });
+    start = end;
+  }
+  return runs;
 }

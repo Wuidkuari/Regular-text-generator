@@ -15,29 +15,63 @@ import {
   RgbGradientConfig,
   RgbSubChannel,
   VarCategory,
-  YVariableConfig,
+  XVariableConfig,
+  allocateNextAutoXName,
+  areGenerationConfigsEqualIgnoringSeed,
   cloneConfig,
   convertRgbGradientToChannelBeziers,
-  convertRgbTokensToLiteral,
-  createChannelConfig,
   createDefaultConfig,
   createRgbVariable,
+  createXVariable,
   generateText,
   normalizeTemplate,
+  reconcileAutoXNames,
+  validateXVariableName,
 } from './core/generator';
-import { countTopLevelTemplateCommas } from './core/alphaSyntax';
+import { analyzeAlphaOutput, countTopLevelTemplateCommas } from './core/alphaSyntax';
 import {
   extractFormulaIdentifiers,
+  generateRandomSeed,
   rewriteFormulaIdentifiers,
 } from './core/mathExpr';
 import { ConfigPanel } from './components/ConfigPanel';
 import { CurveCard } from './components/CurveCard';
 import { OutputCard } from './components/OutputCard';
+import { NoteTrackCard } from './components/NoteTrackCard';
+import { AqStreamLaneCard } from './components/AqStreamLaneCard';
 import {
   HistoryCard,
   HistoryEntry,
   HistoryEntryStatus,
+  HistoryRefreshSignal,
 } from './components/HistoryCard';
+import {
+  findSlotSelection,
+  parseChartForMonitor,
+} from './core/noteMonitorSim';
+import {
+  AppWorkspaceMode,
+  QUICK_POS_VAR_ID,
+  QuickPositionConfig,
+  QuickSubFeature,
+  areQuickPositionConfigsEqualIgnoringSeed,
+  cloneQuickPositionConfig,
+  computeQuickFormulaAlignOffset,
+  createDefaultQuickPositionConfig,
+  generateQuickPositionResult,
+  resolveQuickDuration,
+} from './core/quickGen';
+import {
+  AqConvertConfig,
+  areAqConvertConfigsEqual,
+  cloneAqConvertConfig,
+  convertChartToAqSv,
+  createDefaultAqConvertConfig,
+} from './core/aqConverter';
+import {
+  AppExportState,
+  exportAppStateCode,
+} from './core/configCodec';
 import { playGenerate, playRestore, playSoftDelete, playTap } from './utils/sound';
 
 function formatNowTime(): string {
@@ -66,7 +100,7 @@ function patchChannelWithReset(
 interface PendingDeleteX {
   varId: string;
   varName: string;
-  referencingYNames: string[];
+  referencingNames: string[];
 }
 
 export const App: React.FC = () => {
@@ -78,15 +112,219 @@ export const App: React.FC = () => {
   const [pulseGenerate, setPulseGenerate] = useState(false);
   const [outputFlash, setOutputFlash] = useState(0);
   const [history, setHistory] = useState<HistoryEntry[]>([]);
+  const historyRef = useRef(history);
+  historyRef.current = history;
   const [activeHistoryId, setActiveHistoryId] = useState<string | null>(null);
+  const [historyRefreshSignal, setHistoryRefreshSignal] =
+    useState<HistoryRefreshSignal | null>(null);
 
-  const result = useMemo(() => generateText(config), [config]);
+  const [workspaceMode, setWorkspaceMode] = useState<AppWorkspaceMode>('template');
+  const workspaceModeRef = useRef<AppWorkspaceMode>('template');
+  workspaceModeRef.current = workspaceMode;
+  const [quickSubFeature, setQuickSubFeature] = useState<QuickSubFeature>('note_position');
+  const quickSubFeatureRef = useRef<QuickSubFeature>('note_position');
+  quickSubFeatureRef.current = quickSubFeature;
+  const [quickConfig, setQuickConfig] = useState<QuickPositionConfig>(() =>
+    createDefaultQuickPositionConfig()
+  );
+  const quickConfigRef = useRef<QuickPositionConfig>(quickConfig);
+  quickConfigRef.current = quickConfig;
+  const [aqConfig, setAqConfig] = useState<AqConvertConfig>(() =>
+    createDefaultAqConvertConfig()
+  );
+  const aqConfigRef = useRef<AqConvertConfig>(aqConfig);
+  aqConfigRef.current = aqConfig;
+  const [baseRingSpeed, setBaseRingSpeed] = useState<number>(7.5);
+  const baseRingSpeedRef = useRef<number>(7.5);
+  baseRingSpeedRef.current = baseRingSpeed;
+  const [trackPlaybackRate, setTrackPlaybackRate] = useState<number>(1);
+  const trackPlaybackRateRef = useRef<number>(1);
+  trackPlaybackRateRef.current = trackPlaybackRate;
+  const [trackLoop, setTrackLoop] = useState<boolean>(true);
+  const trackLoopRef = useRef<boolean>(true);
+  trackLoopRef.current = trackLoop;
+
+  const templateResult = useMemo(() => generateText(config), [config]);
+  const quickResult = useMemo(
+    () => generateQuickPositionResult(quickConfig, baseRingSpeed),
+    [quickConfig, baseRingSpeed]
+  );
+  const aqResult = useMemo(
+    () => convertChartToAqSv(aqConfig, baseRingSpeed),
+    [aqConfig, baseRingSpeed]
+  );
+  const quickDurRes = useMemo(
+    () => resolveQuickDuration(quickConfig.durationExpr, quickConfig.bpm, quickConfig.div),
+    [quickConfig.durationExpr, quickConfig.bpm, quickConfig.div]
+  );
+  const isQuickActive = workspaceMode === 'quick' && config.alphaMode;
+  const isQuickPosActive = isQuickActive && quickSubFeature === 'note_position';
+  const isAqActive = isQuickActive && quickSubFeature === 'aq_sv';
+  const result = isAqActive ? aqResult : isQuickPosActive ? quickResult : templateResult;
+  const activeAlphaUi = config.alphaMode;
 
   const [editableOutput, setEditableOutput] = useState<string>(() => result.outputText);
+  const [autoRefreshOutput, setAutoRefreshOutput] = useState<boolean>(true);
+  const autoRefreshOutputRef = useRef<boolean>(true);
+  autoRefreshOutputRef.current = autoRefreshOutput;
+  const [playbackBpm, setPlaybackBpm] = useState<number>(120);
+  const playbackBpmRef = useRef<number>(120);
+  playbackBpmRef.current = playbackBpm;
+  const [playbackDiv, setPlaybackDiv] = useState<number>(16);
+  const playbackDivRef = useRef<number>(16);
+  playbackDivRef.current = playbackDiv;
+  const skipNextHoistBpmRef = useRef<boolean>(false);
+  const skipNextHoistDivRef = useRef<boolean>(false);
+  const [selectedSlotIndex, setSelectedSlotIndex] = useState<number | null>(null);
+  const [activeSlotNoteIndex, setActiveSlotNoteIndex] = useState<number>(0);
+  const [activePlaybackSlotRange, setActivePlaybackSlotRange] = useState<{
+    start: number;
+    end: number;
+  } | null>(null);
+
+  const prevHoistedBpmRef = useRef<number | null>(null);
+  const prevHoistedDivRef = useRef<number | null>(null);
 
   useEffect(() => {
-    setEditableOutput(result.outputText);
+    if (skipNextHoistBpmRef.current) {
+      skipNextHoistBpmRef.current = false;
+      prevHoistedBpmRef.current = templateResult.hoistedBpm;
+      return;
+    }
+    if (
+      workspaceMode === 'template' &&
+      templateResult.hoistedBpm !== null &&
+      templateResult.hoistedBpm !== prevHoistedBpmRef.current
+    ) {
+      setPlaybackBpm(templateResult.hoistedBpm);
+    }
+    prevHoistedBpmRef.current = templateResult.hoistedBpm;
+  }, [workspaceMode, templateResult.hoistedBpm]);
+
+  useEffect(() => {
+    if (skipNextHoistDivRef.current) {
+      skipNextHoistDivRef.current = false;
+      prevHoistedDivRef.current = templateResult.hoistedDiv;
+      return;
+    }
+    if (
+      workspaceMode === 'template' &&
+      templateResult.hoistedDiv !== null &&
+      templateResult.hoistedDiv !== prevHoistedDivRef.current
+    ) {
+      setPlaybackDiv(templateResult.hoistedDiv);
+    }
+    prevHoistedDivRef.current = templateResult.hoistedDiv;
+  }, [workspaceMode, templateResult.hoistedDiv]);
+
+  useEffect(() => {
+    if (autoRefreshOutputRef.current) {
+      setEditableOutput(result.outputText);
+    }
   }, [result.outputText]);
+
+  const handleManualOutputChange = useCallback((next: string) => {
+    autoRefreshOutputRef.current = false;
+    setAutoRefreshOutput(false);
+    setEditableOutput(next);
+  }, []);
+
+  const handleToggleAutoRefreshOutput = useCallback(
+    (next: boolean) => {
+      autoRefreshOutputRef.current = next;
+      setAutoRefreshOutput(next);
+      if (next) {
+        setEditableOutput(result.outputText);
+      }
+    },
+    [result.outputText]
+  );
+
+  const effectiveBpm = isAqActive
+    ? aqConfig.fallbackBpm
+    : isQuickPosActive
+    ? quickConfig.bpm
+    : playbackBpm;
+  const effectiveDiv = isAqActive
+    ? aqConfig.fallbackDiv
+    : isQuickPosActive
+    ? quickConfig.div
+    : playbackDiv;
+
+  const liveOutputReport = useMemo(() => {
+    if (!activeAlphaUi || !editableOutput.trim()) return null;
+    if (autoRefreshOutput && result.alphaOutputReport && editableOutput === result.outputText) {
+      return result.alphaOutputReport;
+    }
+    return analyzeAlphaOutput(editableOutput);
+  }, [activeAlphaUi, autoRefreshOutput, editableOutput, result.outputText, result.alphaOutputReport]);
+
+  const hasOutputSyntaxError = Boolean(
+    (autoRefreshOutput && !result.ok) || liveOutputReport?.hasErrors
+  );
+
+  const parsedMonitorChart = useMemo(() => {
+    if (!activeAlphaUi || hasOutputSyntaxError) {
+      return { notes: [], slots: [], events: [], totalDuration: 0 };
+    }
+    return parseChartForMonitor(editableOutput, effectiveBpm, effectiveDiv);
+  }, [activeAlphaUi, hasOutputSyntaxError, editableOutput, effectiveBpm, effectiveDiv]);
+
+  const selectedSlotNotes = useMemo(() => {
+    if (!activeAlphaUi || selectedSlotIndex === null) return [];
+    return parsedMonitorChart.notes.filter((n) => n.slotIndex === selectedSlotIndex);
+  }, [activeAlphaUi, parsedMonitorChart.notes, selectedSlotIndex]);
+
+  useEffect(() => {
+    if (!activeAlphaUi) {
+      setSelectedSlotIndex(null);
+      setActiveSlotNoteIndex(0);
+      setActivePlaybackSlotRange(null);
+      return;
+    }
+    if (selectedSlotNotes.length === 0) {
+      if (workspaceMode === 'quick' && parsedMonitorChart.notes.length > 0) {
+        const lastNote = parsedMonitorChart.notes[parsedMonitorChart.notes.length - 1];
+        setSelectedSlotIndex(lastNote.slotIndex);
+        setActiveSlotNoteIndex(0);
+      } else {
+        if (selectedSlotIndex !== null) setSelectedSlotIndex(null);
+        setActiveSlotNoteIndex(0);
+        setActivePlaybackSlotRange(null);
+      }
+    } else if (activeSlotNoteIndex >= selectedSlotNotes.length) {
+      setActiveSlotNoteIndex(selectedSlotNotes.length - 1);
+    }
+  }, [
+    activeAlphaUi,
+    workspaceMode,
+    parsedMonitorChart.notes,
+    selectedSlotIndex,
+    selectedSlotNotes.length,
+    activeSlotNoteIndex,
+  ]);
+
+  const selectedNoteRange = useMemo(() => {
+    if (!activeAlphaUi || selectedSlotNotes.length === 0) return null;
+    const n = selectedSlotNotes[activeSlotNoteIndex] ?? selectedSlotNotes[0];
+    return n ? { start: n.charStart, end: n.charEnd } : null;
+  }, [activeAlphaUi, selectedSlotNotes, activeSlotNoteIndex]);
+
+  const handleOutputSelectionChange = useCallback(
+    (start: number, end: number) => {
+      if (workspaceModeRef.current !== 'quick' && !configRef.current.alphaMode) return;
+      const matched = findSlotSelection(parsedMonitorChart.notes, start, end);
+      if (!matched) {
+        setSelectedSlotIndex(null);
+        setActiveSlotNoteIndex(0);
+        return;
+      }
+      setSelectedSlotIndex(matched.slotIndex);
+      const localIdx = matched.slotNotes.findIndex((n) => n.id === matched.activeNote.id);
+      setActiveSlotNoteIndex(localIdx >= 0 ? localIdx : 0);
+    },
+    [parsedMonitorChart.notes]
+  );
 
   const handleConfigChange = useCallback((patch: Partial<GeneratorConfig>) => {
     setActiveHistoryId(null);
@@ -95,20 +333,25 @@ export const App: React.FC = () => {
 
   const handleToggleAlphaMode = useCallback((nextAlpha: boolean) => {
     setActiveHistoryId(null);
+    if (!nextAlpha && workspaceModeRef.current === 'quick') {
+      workspaceModeRef.current = 'template';
+      setWorkspaceMode('template');
+      autoRefreshOutputRef.current = true;
+      setAutoRefreshOutput(true);
+    }
     setConfig((prev) => {
       if (nextAlpha) {
         return { ...prev, alphaMode: true };
       }
-      // Turning Alpha OFF: convert any RGB tokens in template into literal "RRGGBB"
+      // Turning Alpha OFF: preserve RGB tokens in template so they render as atomic white RRGGBB/RRGGBB1...
+      // and automatically restore back to RGB/RGB1... when Alpha is re-enabled!
       const rgbIds = new Set(prev.rgbVars.map((r) => r.id));
-      const nextTemplate = convertRgbTokensToLiteral(prev.template, rgbIds);
       const nextActiveVarId = rgbIds.has(prev.activeVarId)
         ? prev.xVars[0]?.id ?? 'x_1'
         : prev.activeVarId;
       return {
         ...prev,
         alphaMode: false,
-        template: nextTemplate,
         activeVarId: nextActiveVarId,
       };
     });
@@ -119,37 +362,12 @@ export const App: React.FC = () => {
     setConfig((prev) => {
       const id = `${category}_${++varIdSeq}`;
       if (category === 'x') {
-        const nextXVars = [
-          ...prev.xVars,
-          { id, channel: createChannelConfig('linear', 0, 1, 2, false) },
-        ];
-        // When growing from 1 -> 2 x-variables, `x` becomes `x1`: rewrite all y formulas to keep binding!
-        const nextYVars =
-          prev.xVars.length === 1
-            ? prev.yVars.map((yv) => ({
-                ...yv,
-                formula: rewriteFormulaIdentifiers(yv.formula, { x: 'x1' }),
-              }))
-            : prev.yVars;
+        const nextName = allocateNextAutoXName(prev.xVars);
+        const appended = [...prev.xVars, createXVariable(id, nextName, false, 't')];
+        const reconciled = reconcileAutoXNames(appended);
         return {
           ...prev,
-          xVars: nextXVars,
-          yVars: nextYVars,
-          activeVarId: id,
-        };
-      }
-      if (category === 'y') {
-        return {
-          ...prev,
-          yVars: [
-            ...prev.yVars,
-            {
-              id,
-              mode: 'curve',
-              formula: prev.xVars.length === 1 ? '1 - x' : '1 - x1',
-              channel: createChannelConfig('linear', 0, 1, 2, false),
-            },
-          ],
+          xVars: reconciled,
           activeVarId: id,
         };
       }
@@ -161,38 +379,57 @@ export const App: React.FC = () => {
     });
   }, []);
 
+  const handleRenameXVariable = useCallback(
+    (varId: string, rawNewName: string): { ok: true } | { ok: false; error: string } => {
+      const cur = configRef.current;
+      const target = cur.xVars.find((v) => v.id === varId);
+      if (!target) return { ok: false, error: '变量不存在' };
+
+      const validation = validateXVariableName(rawNewName, varId, cur.xVars);
+      if (!validation.ok) return validation;
+
+      const newName = validation.name;
+      setActiveHistoryId(null);
+      setConfig((prev) => {
+        const prevTarget = prev.xVars.find((v) => v.id === varId);
+        if (!prevTarget) return prev;
+        const oldName = prevTarget.name;
+        const renamed = prev.xVars.map((v) => {
+          if (v.id === varId) {
+            return { ...v, name: newName, userNamed: true };
+          }
+          if (oldName !== newName) {
+            return {
+              ...v,
+              formula: rewriteFormulaIdentifiers(v.formula, { [oldName]: newName }, true),
+            };
+          }
+          return v;
+        });
+        const reconciled = reconcileAutoXNames(renamed);
+        return { ...prev, xVars: reconciled };
+      });
+      return { ok: true };
+    },
+    []
+  );
+
   const commitRemoveVariable = useCallback((varId: string) => {
     setActiveHistoryId(null);
     setConfig((prev) => {
       let xVars = prev.xVars;
-      let yVars = prev.yVars;
       let rgbVars = prev.rgbVars;
 
-      const xIdx = xVars.findIndex((v) => v.id === varId);
-      if (xIdx !== -1 && xVars.length > 1) {
-        const oldNameById = new Map<string, string>();
-        xVars.forEach((xv, i) => {
-          oldNameById.set(xv.id, xVars.length === 1 ? 'x' : `x${i + 1}`);
-        });
-        const deletedName = oldNameById.get(varId)!;
-        const nextXVars = xVars.filter((v) => v.id !== varId);
-
-        const renameMap: Record<string, string | null> = {
-          [deletedName.toLowerCase()]: null,
-        };
-        nextXVars.forEach((xv, newIdx) => {
-          const oldName = oldNameById.get(xv.id)!;
-          const newName = nextXVars.length === 1 ? 'x' : `x${newIdx + 1}`;
-          renameMap[oldName.toLowerCase()] = newName;
-        });
-
-        xVars = nextXVars;
-        yVars = prev.yVars.map((yv) => ({
-          ...yv,
-          formula: rewriteFormulaIdentifiers(yv.formula, renameMap),
-        }));
-      } else if (yVars.some((v) => v.id === varId) && yVars.length > 1) {
-        yVars = yVars.filter((v) => v.id !== varId);
+      const targetX = xVars.find((v) => v.id === varId);
+      if (targetX && xVars.length > 1) {
+        const deletedName = targetX.name;
+        const remaining = xVars
+          .filter((v) => v.id !== varId)
+          .map((v) => ({
+            ...v,
+            formula: rewriteFormulaIdentifiers(v.formula, { [deletedName]: null }, true),
+          }));
+        xVars = reconcileAutoXNames(remaining);
       } else if (rgbVars.some((v) => v.id === varId) && rgbVars.length > 1) {
         rgbVars = rgbVars.filter((v) => v.id !== varId);
       } else {
@@ -205,26 +442,25 @@ export const App: React.FC = () => {
       const activeVarId =
         prev.activeVarId === varId ? xVars[0].id : prev.activeVarId;
 
-      return { ...prev, xVars, yVars, rgbVars, template, activeVarId };
+      return { ...prev, xVars, rgbVars, template, activeVarId };
     });
   }, []);
 
   const handleRemoveVariable = useCallback(
     (varId: string) => {
       const cur = configRef.current;
-      const xIdx = cur.xVars.findIndex((v) => v.id === varId);
-      if (xIdx !== -1 && cur.xVars.length > 1) {
-        const xName = `x${xIdx + 1}`;
-        const referencingYNames: string[] = [];
-        cur.yVars.forEach((yv, yIdx) => {
-          if (yv.mode !== 'formula') return;
-          const refs = extractFormulaIdentifiers(yv.formula);
-          if (refs.includes(xName.toLowerCase())) {
-            referencingYNames.push(cur.yVars.length === 1 ? 'y' : `y${yIdx + 1}`);
+      const targetX = cur.xVars.find((v) => v.id === varId);
+      if (targetX && cur.xVars.length > 1) {
+        const referencingNames: string[] = [];
+        cur.xVars.forEach((other) => {
+          if (other.id === varId || other.mode !== 'formula') return;
+          const refs = extractFormulaIdentifiers(other.formula, true);
+          if (refs.includes(targetX.name)) {
+            referencingNames.push(other.name);
           }
         });
-        if (referencingYNames.length > 0) {
-          setPendingDeleteX({ varId, varName: xName, referencingYNames });
+        if (referencingNames.length > 0) {
+          setPendingDeleteX({ varId, varName: targetX.name, referencingNames });
           return;
         }
       }
@@ -233,36 +469,23 @@ export const App: React.FC = () => {
     [commitRemoveVariable]
   );
 
+  const handleXVarChange = useCallback(
+    (varId: string, patch: Partial<XVariableConfig>) => {
+      setActiveHistoryId(null);
+      setConfig((prev) => ({
+        ...prev,
+        xVars: prev.xVars.map((v) => (v.id === varId ? { ...v, ...patch } : v)),
+      }));
+    },
+    []
+  );
+
   const handleXChannelChange = useCallback(
     (varId: string, patch: Partial<CurveChannelConfig>) => {
       setActiveHistoryId(null);
       setConfig((prev) => ({
         ...prev,
         xVars: prev.xVars.map((v) =>
-          v.id === varId ? { ...v, channel: patchChannelWithReset(v.channel, patch) } : v
-        ),
-      }));
-    },
-    []
-  );
-
-  const handleYVarChange = useCallback(
-    (varId: string, patch: Partial<YVariableConfig>) => {
-      setActiveHistoryId(null);
-      setConfig((prev) => ({
-        ...prev,
-        yVars: prev.yVars.map((v) => (v.id === varId ? { ...v, ...patch } : v)),
-      }));
-    },
-    []
-  );
-
-  const handleYChannelChange = useCallback(
-    (varId: string, patch: Partial<CurveChannelConfig>) => {
-      setActiveHistoryId(null);
-      setConfig((prev) => ({
-        ...prev,
-        yVars: prev.yVars.map((v) =>
           v.id === varId ? { ...v, channel: patchChannelWithReset(v.channel, patch) } : v
         ),
       }));
@@ -328,7 +551,7 @@ export const App: React.FC = () => {
     setConfig((prev) => ({
       ...prev,
       rgbVars: prev.rgbVars.map((v) =>
-        v.id === varId ? convertRgbGradientToChannelBeziers(v) : v
+        v.id === varId ? convertRgbGradientToChannelBeziers(v, prev.randomSeed) : v
       ),
     }));
   }, []);
@@ -367,8 +590,51 @@ export const App: React.FC = () => {
     []
   );
 
+  const handleQuickChange = useCallback((patch: Partial<QuickPositionConfig>) => {
+    setQuickConfig((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const handleQuickChannelChange = useCallback((patch: Partial<CurveChannelConfig>) => {
+    setQuickConfig((prev) => ({
+      ...prev,
+      channel: patchChannelWithReset(prev.channel, patch),
+    }));
+  }, []);
+
+  const handleAqChange = useCallback((patch: Partial<AqConvertConfig>) => {
+    setAqConfig((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const handleQuickSubFeatureChange = useCallback((next: QuickSubFeature) => {
+    quickSubFeatureRef.current = next;
+    setQuickSubFeature(next);
+    autoRefreshOutputRef.current = true;
+    setAutoRefreshOutput(true);
+    setSelectedSlotIndex(null);
+    setActiveSlotNoteIndex(0);
+    setActivePlaybackSlotRange(null);
+  }, []);
+
+  const handleWorkspaceModeChange = useCallback((next: AppWorkspaceMode) => {
+    if (next === 'quick' && !configRef.current.alphaMode) return;
+    workspaceModeRef.current = next;
+    setWorkspaceMode(next);
+    autoRefreshOutputRef.current = true;
+    setAutoRefreshOutput(true);
+    setSelectedSlotIndex(null);
+    setActiveSlotNoteIndex(0);
+    setActivePlaybackSlotRange(null);
+  }, []);
+
   const handleAnchorsChange = useCallback(
     (varId: string, nextAnchors: BezierAnchor[], rgbAxis?: RgbAxis) => {
+      if (varId === QUICK_POS_VAR_ID) {
+        setQuickConfig((prev) => ({
+          ...prev,
+          channel: { ...prev.channel, bezierAnchors: nextAnchors },
+        }));
+        return;
+      }
       setActiveHistoryId(null);
       setConfig((prev) => {
         if (rgbAxis) {
@@ -403,19 +669,9 @@ export const App: React.FC = () => {
             ),
           };
         }
-        if (prev.xVars.some((v) => v.id === varId)) {
-          return {
-            ...prev,
-            xVars: prev.xVars.map((v) =>
-              v.id === varId
-                ? { ...v, channel: { ...v.channel, bezierAnchors: nextAnchors } }
-                : v
-            ),
-          };
-        }
         return {
           ...prev,
-          yVars: prev.yVars.map((v) =>
+          xVars: prev.xVars.map((v) =>
             v.id === varId
               ? { ...v, channel: { ...v.channel, bezierAnchors: nextAnchors } }
               : v
@@ -427,6 +683,19 @@ export const App: React.FC = () => {
   );
 
   const handleResetAnchors = useCallback((varId: string, rgbAxis?: RgbAxis) => {
+    if (varId === QUICK_POS_VAR_ID) {
+      setQuickConfig((prev) => {
+        const easing = EASING_MAP[prev.channel.easingId] ?? EASINGS[0];
+        return {
+          ...prev,
+          channel: {
+            ...prev.channel,
+            bezierAnchors: createAnchorsFromEasing(easing, prev.channel.power),
+          },
+        };
+      });
+      return;
+    }
     setActiveHistoryId(null);
     setConfig((prev) => {
       const resetCh = (ch: CurveChannelConfig): CurveChannelConfig => {
@@ -462,86 +731,312 @@ export const App: React.FC = () => {
           ),
         };
       }
-      if (prev.xVars.some((v) => v.id === varId)) {
-        return {
-          ...prev,
-          xVars: prev.xVars.map((v) =>
-            v.id === varId ? { ...v, channel: resetCh(v.channel) } : v
-          ),
-        };
-      }
       return {
         ...prev,
-        yVars: prev.yVars.map((v) =>
+        xVars: prev.xVars.map((v) =>
           v.id === varId ? { ...v, channel: resetCh(v.channel) } : v
         ),
       };
     });
   }, []);
 
-  const handleImportConfig = useCallback((nextCfg: GeneratorConfig) => {
+  const handleExportAppStateCode = useCallback((): string => {
+    return exportAppStateCode({
+      config: configRef.current,
+      workspaceMode: workspaceModeRef.current,
+      quickSubFeature: quickSubFeatureRef.current,
+      quickConfig: quickConfigRef.current,
+      aqConfig: aqConfigRef.current,
+      playbackBpm: playbackBpmRef.current,
+      playbackDiv: playbackDivRef.current,
+      baseRingSpeed: baseRingSpeedRef.current,
+      trackPlaybackRate: trackPlaybackRateRef.current,
+      trackLoop: trackLoopRef.current,
+    });
+  }, []);
+
+  const handleImportAppState = useCallback((next: AppExportState) => {
     setActiveHistoryId(null);
-    setConfig(nextCfg);
+    skipNextHoistBpmRef.current = true;
+    skipNextHoistDivRef.current = true;
+    workspaceModeRef.current = next.workspaceMode;
+    quickSubFeatureRef.current = next.quickSubFeature;
+    setWorkspaceMode(next.workspaceMode);
+    setQuickSubFeature(next.quickSubFeature);
+    setConfig(next.config);
+    setQuickConfig(next.quickConfig);
+    setAqConfig(next.aqConfig);
+    setPlaybackBpm(next.playbackBpm);
+    setPlaybackDiv(next.playbackDiv);
+    setBaseRingSpeed(next.baseRingSpeed);
+    setTrackPlaybackRate(next.trackPlaybackRate);
+    setTrackLoop(next.trackLoop);
+    autoRefreshOutputRef.current = true;
+    setAutoRefreshOutput(true);
+    const importedOutput =
+      next.workspaceMode === 'quick' && next.config.alphaMode
+        ? next.quickSubFeature === 'aq_sv'
+          ? convertChartToAqSv(next.aqConfig, next.baseRingSpeed).outputText
+          : generateQuickPositionResult(next.quickConfig, next.baseRingSpeed).outputText
+        : generateText(next.config).outputText;
+    setEditableOutput(importedOutput);
+    setSelectedSlotIndex(null);
+    setActiveSlotNoteIndex(0);
+    setActivePlaybackSlotRange(null);
+    setOutputFlash((n) => n + 1);
     setPulseGenerate(true);
     setTimeout(() => setPulseGenerate(false), 260);
   }, []);
 
   const handleExplicitGenerate = useCallback(() => {
     playGenerate();
-    setEditableOutput(result.outputText);
+
+    if (workspaceModeRef.current === 'quick' && configRef.current.alphaMode) {
+      if (quickSubFeatureRef.current === 'aq_sv') {
+        const curAq = aqConfigRef.current;
+        const curHs = baseRingSpeedRef.current;
+        const nextRes = convertChartToAqSv(curAq, curHs);
+        autoRefreshOutputRef.current = true;
+        setAutoRefreshOutput(true);
+        setEditableOutput(nextRes.outputText);
+        setSelectedSlotIndex(null);
+        setOutputFlash((n) => n + 1);
+        setPulseGenerate(true);
+        setTimeout(() => setPulseGenerate(false), 260);
+
+        const hasError = !nextRes.ok || !nextRes.allValid || Boolean(nextRes.alphaOutputReport?.hasErrors);
+        const hasWarn = Boolean(nextRes.alphaOutputReport?.hasWarnings);
+        const status: HistoryEntryStatus = hasError ? 'error' : hasWarn ? 'warn' : 'ok';
+        const firstWarn = nextRes.alphaOutputReport?.issues.find((i) => i.severity === 'warning')?.message;
+        const statusTitle = hasError
+          ? nextRes.errorMessage ?? '转换失败'
+          : hasWarn
+          ? firstWarn ?? '存在警告'
+          : '转换正常';
+        const charCount = nextRes.outputText.length;
+        const summary = `AQ 变速 · ≤{${curAq.maxDiv}} · 间距${curAq.noteSpacing} · ${charCount}字`;
+
+        const latest = historyRef.current[0];
+        if (
+          latest &&
+          latest.workspaceMode === 'quick' &&
+          latest.quickSubFeature === 'aq_sv' &&
+          latest.aqConfig &&
+          areAqConvertConfigsEqual(curAq, latest.aqConfig, curHs, latest.baseRingSpeed ?? 7.5)
+        ) {
+          const updatedEntry: HistoryEntry = {
+            ...latest,
+            timestamp: formatNowTime(),
+            summary,
+            charCount,
+            status,
+            statusTitle,
+            outputText: nextRes.outputText || nextRes.errorMessage || '转换失败',
+            aqConfig: cloneAqConvertConfig(curAq),
+            baseRingSpeed: curHs,
+            seedRefreshCount: (latest.seedRefreshCount ?? 0) + 1,
+          };
+          setHistory((prev) =>
+            prev.length > 0 ? [updatedEntry, ...prev.slice(1)] : [updatedEntry]
+          );
+          setActiveHistoryId(latest.id);
+          setHistoryRefreshSignal({ id: latest.id, tick: Date.now() });
+          return;
+        }
+
+        const id = `hist_${Date.now()}_${historySeq++}`;
+        const entry: HistoryEntry = {
+          id,
+          timestamp: formatNowTime(),
+          summary,
+          charCount,
+          status,
+          statusTitle,
+          outputText: nextRes.outputText || nextRes.errorMessage || '转换失败',
+          config: cloneConfig(configRef.current),
+          workspaceMode: 'quick',
+          quickSubFeature: 'aq_sv',
+          aqConfig: cloneAqConvertConfig(curAq),
+          baseRingSpeed: curHs,
+        };
+        setHistory((prev) => [entry, ...prev].slice(0, 50));
+        setActiveHistoryId(id);
+        return;
+      }
+
+      const curQ = quickConfigRef.current;
+      const curHs = baseRingSpeedRef.current;
+      const nextSeed = generateRandomSeed(curQ.randomSeed);
+      const nextQ: QuickPositionConfig = { ...curQ, randomSeed: nextSeed };
+      const nextRes = generateQuickPositionResult(nextQ, curHs);
+      setQuickConfig(nextQ);
+      autoRefreshOutputRef.current = true;
+      setAutoRefreshOutput(true);
+      setEditableOutput(nextRes.outputText);
+      setSelectedSlotIndex(null);
+      setOutputFlash((n) => n + 1);
+      setPulseGenerate(true);
+      setTimeout(() => setPulseGenerate(false), 260);
+
+      const hasError = !nextRes.ok || !nextRes.allValid || Boolean(nextRes.alphaOutputReport?.hasErrors);
+      const hasWarn = Boolean(nextRes.alphaOutputReport?.hasWarnings);
+      const status: HistoryEntryStatus = hasError ? 'error' : hasWarn ? 'warn' : 'ok';
+      const firstWarn = nextRes.alphaOutputReport?.issues.find((i) => i.severity === 'warning')?.message;
+      const statusTitle = hasError
+        ? nextRes.errorMessage ?? '生成失败'
+        : hasWarn
+        ? firstWarn ?? '存在警告'
+        : '生成正常';
+      const dur = resolveQuickDuration(nextQ.durationExpr, nextQ.bpm, nextQ.div);
+      const durLabel = dur.ok ? `${dur.actualBeatLabel}` : nextQ.durationExpr.trim();
+      const targetLabel = nextQ.targets.length === 0 ? '全局' : nextQ.targets.join('+');
+      const charCount = nextRes.outputText.length;
+      const summary = `音符位置调控 · ${targetLabel} · ${durLabel} · ${charCount}字`;
+
+      const latest = historyRef.current[0];
+      if (
+        latest &&
+        latest.workspaceMode === 'quick' &&
+        latest.quickSubFeature !== 'aq_sv' &&
+        latest.quickConfig &&
+        areQuickPositionConfigsEqualIgnoringSeed(
+          nextQ,
+          latest.quickConfig,
+          curHs,
+          latest.baseRingSpeed ?? 7.5
+        )
+      ) {
+        const updatedEntry: HistoryEntry = {
+          ...latest,
+          timestamp: formatNowTime(),
+          summary,
+          charCount,
+          status,
+          statusTitle,
+          outputText: nextRes.outputText || nextRes.errorMessage || '生成失败',
+          quickConfig: cloneQuickPositionConfig(nextQ),
+          baseRingSpeed: curHs,
+          seedRefreshCount: (latest.seedRefreshCount ?? 0) + 1,
+        };
+        setHistory((prev) =>
+          prev.length > 0 ? [updatedEntry, ...prev.slice(1)] : [updatedEntry]
+        );
+        setActiveHistoryId(latest.id);
+        setHistoryRefreshSignal({ id: latest.id, tick: Date.now() });
+        return;
+      }
+
+      const id = `hist_${Date.now()}_${historySeq++}`;
+      const entry: HistoryEntry = {
+        id,
+        timestamp: formatNowTime(),
+        summary,
+        charCount,
+        status,
+        statusTitle,
+        outputText: nextRes.outputText || nextRes.errorMessage || '生成失败',
+        config: cloneConfig(configRef.current),
+        workspaceMode: 'quick',
+        quickSubFeature: 'note_position',
+        quickConfig: cloneQuickPositionConfig(nextQ),
+        baseRingSpeed: curHs,
+      };
+      setHistory((prev) => [entry, ...prev].slice(0, 50));
+      setActiveHistoryId(id);
+      return;
+    }
+
+    const curCfg = configRef.current;
+    // Refresh global random seed on every explicit generate action
+    const nextSeed = generateRandomSeed(curCfg.randomSeed);
+    const nextCfg: GeneratorConfig = { ...curCfg, randomSeed: nextSeed };
+    const nextResult = generateText(nextCfg);
+
+    setConfig(nextCfg);
+    autoRefreshOutputRef.current = true;
+    setAutoRefreshOutput(true);
+    setEditableOutput(nextResult.outputText);
     setOutputFlash((n) => n + 1);
     setPulseGenerate(true);
     setTimeout(() => setPulseGenerate(false), 260);
 
-    const hasTemplateContent = config.template.some((p) =>
+    const hasTemplateContent = nextCfg.template.some((p) =>
       p.kind === 'token' ? true : p.value.length > 0
     );
-    if (!hasTemplateContent && !result.outputText) return;
+    if (!hasTemplateContent && !nextResult.outputText) return;
 
     const alphaSyntaxError = Boolean(
-      config.alphaMode &&
-        (result.alphaTemplateReport?.hasErrors || result.alphaOutputReport?.hasErrors)
+      nextCfg.alphaMode &&
+        (nextResult.alphaTemplateReport?.hasErrors || nextResult.alphaOutputReport?.hasErrors)
     );
-    const hasError = !result.ok || !result.allValid || alphaSyntaxError;
+    const hasError = !nextResult.ok || !nextResult.allValid || alphaSyntaxError;
     const hasWarn = Boolean(
-      config.alphaMode &&
-        (result.hasOutOfBounds ||
-          result.alphaTemplateReport?.hasOverlapWarnings ||
-          result.alphaOutputReport?.hasOverlapWarnings)
+      nextCfg.alphaMode &&
+        (nextResult.hasOutOfBounds ||
+          nextResult.alphaTemplateReport?.hasWarnings ||
+          nextResult.alphaOutputReport?.hasWarnings)
     );
     const status: HistoryEntryStatus = hasError ? 'error' : hasWarn ? 'warn' : 'ok';
+    const firstWarnMsg =
+      nextResult.alphaTemplateReport?.issues.find((i) => i.severity === 'warning')?.message ??
+      nextResult.alphaOutputReport?.issues.find((i) => i.severity === 'warning')?.message;
     const statusTitle = hasError
-      ? result.errorMessage ??
-        result.alphaTemplateReport?.issues.find((i) => i.severity === 'error')?.message ??
-        result.alphaOutputReport?.issues.find((i) => i.severity === 'error')?.message ??
+      ? nextResult.errorMessage ??
+        nextResult.alphaTemplateReport?.issues.find((i) => i.severity === 'error')?.message ??
+        nextResult.alphaOutputReport?.issues.find((i) => i.severity === 'error')?.message ??
         '存在报错'
       : hasWarn
-      ? result.hasOutOfBounds
+      ? nextResult.hasOutOfBounds
         ? '存在数值超限警告'
-        : '存在同槽位效果重叠警告'
+        : firstWarnMsg ?? '存在语法警告'
       : '生成正常';
 
-    const charCount = result.outputText.length;
+    const charCount = nextResult.outputText.length;
     let summary: string;
 
-    if (config.alphaMode) {
-      const varCount = config.xVars.length + config.yVars.length + config.rgbVars.length;
+    if (nextCfg.alphaMode) {
+      const varCount = nextCfg.xVars.length + nextCfg.rgbVars.length;
       if (!hasError) {
-        // Count slot-separating top-level commas outside <...>, (...), [...], {...}
-        const genericParts = config.template.map((p) =>
+        const genericParts = nextCfg.template.map((p) =>
           p.kind === 'text'
             ? { kind: 'text' as const, value: p.value }
             : { kind: 'token' as const, tokenId: p.varId }
         );
         const topCommas = countTopLevelTemplateCommas(genericParts);
-        const slotItemCount = topCommas === 0 ? 1 : config.sampleCount * topCommas;
+        const slotItemCount = topCommas === 0 ? 1 : nextCfg.sampleCount * topCommas;
         summary = `Alpha 模式 · ${varCount}变量 · ${slotItemCount}项 · ${charCount}字`;
       } else {
         summary = `Alpha 模式 · ${varCount}变量 · ${charCount}字`;
       }
     } else {
-      const varCount = config.xVars.length + config.yVars.length;
-      summary = `普通模式 · ${varCount}变量 · ${config.sampleCount}点 · ${charCount}字`;
+      const varCount = nextCfg.xVars.length;
+      summary = `普通模式 · ${varCount}变量 · ${nextCfg.sampleCount}点 · ${charCount}字`;
+    }
+
+    const latest = historyRef.current[0];
+    if (
+      latest &&
+      latest.workspaceMode !== 'quick' &&
+      areGenerationConfigsEqualIgnoringSeed(nextCfg, latest.config)
+    ) {
+      // Settings match the latest history record: overwrite only its seed & output and highlight it!
+      const updatedEntry: HistoryEntry = {
+        ...latest,
+        timestamp: formatNowTime(),
+        summary,
+        charCount,
+        status,
+        statusTitle,
+        outputText: nextResult.outputText || nextResult.errorMessage || '生成失败',
+        config: cloneConfig(nextCfg),
+        seedRefreshCount: (latest.seedRefreshCount ?? 0) + 1,
+      };
+      setHistory((prev) =>
+        prev.length > 0 ? [updatedEntry, ...prev.slice(1)] : [updatedEntry]
+      );
+      setActiveHistoryId(latest.id);
+      setHistoryRefreshSignal({ id: latest.id, tick: Date.now() });
+      return;
     }
 
     const id = `hist_${Date.now()}_${historySeq++}`;
@@ -552,16 +1047,44 @@ export const App: React.FC = () => {
       charCount,
       status,
       statusTitle,
-      outputText: result.outputText || result.errorMessage || '生成失败',
-      config: cloneConfig(config),
+      outputText: nextResult.outputText || nextResult.errorMessage || '生成失败',
+      config: cloneConfig(nextCfg),
     };
     setHistory((prev) => [entry, ...prev].slice(0, 50));
     setActiveHistoryId(id);
-  }, [config, result]);
+  }, []);
 
   const handleRestoreHistory = useCallback((entry: HistoryEntry) => {
     playRestore();
-    setConfig(cloneConfig(entry.config));
+    autoRefreshOutputRef.current = true;
+    setAutoRefreshOutput(true);
+    if (entry.workspaceMode === 'quick' && entry.quickSubFeature === 'aq_sv' && entry.aqConfig) {
+      workspaceModeRef.current = 'quick';
+      quickSubFeatureRef.current = 'aq_sv';
+      setWorkspaceMode('quick');
+      setQuickSubFeature('aq_sv');
+      setConfig((prev) => ({ ...prev, alphaMode: true }));
+      setAqConfig(cloneAqConvertConfig(entry.aqConfig));
+      if (entry.baseRingSpeed !== undefined) {
+        setBaseRingSpeed(entry.baseRingSpeed);
+      }
+      setSelectedSlotIndex(null);
+    } else if (entry.workspaceMode === 'quick' && entry.quickConfig) {
+      workspaceModeRef.current = 'quick';
+      quickSubFeatureRef.current = 'note_position';
+      setWorkspaceMode('quick');
+      setQuickSubFeature('note_position');
+      setConfig((prev) => ({ ...prev, alphaMode: true }));
+      setQuickConfig(cloneQuickPositionConfig(entry.quickConfig));
+      if (entry.baseRingSpeed !== undefined) {
+        setBaseRingSpeed(entry.baseRingSpeed);
+      }
+      setSelectedSlotIndex(null);
+    } else {
+      workspaceModeRef.current = 'template';
+      setWorkspaceMode('template');
+      setConfig(cloneConfig(entry.config));
+    }
     setEditableOutput(entry.outputText);
     setOutputFlash((n) => n + 1);
     setActiveHistoryId(entry.id);
@@ -595,30 +1118,96 @@ export const App: React.FC = () => {
     const onContextMenu = (e: MouseEvent) => {
       e.preventDefault();
     };
+    const onGlobalWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+      }
+    };
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('contextmenu', onContextMenu);
+    window.addEventListener('wheel', onGlobalWheel, { passive: false });
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('contextmenu', onContextMenu);
+      window.removeEventListener('wheel', onGlobalWheel);
     };
   }, [handleExplicitGenerate]);
 
+  const effectiveCurveConfig: GeneratorConfig = useMemo(() => {
+    if (!isQuickActive) return config;
+    const derivedSamples = quickDurRes.ok ? quickDurRes.svSlotCount + 1 : 17;
+    let effectiveFormula = quickConfig.formula;
+    if (quickConfig.mode === 'formula' && quickConfig.alignFormulaEndToDestroy) {
+      const alignOffset = computeQuickFormulaAlignOffset(
+        quickConfig.formula,
+        quickConfig.destroyRadius,
+        quickConfig.randomSeed
+      );
+      if (alignOffset !== null && Math.abs(alignOffset) >= 1e-6) {
+        const cleanAbs = Number(Math.abs(alignOffset).toFixed(6));
+        const signOp = alignOffset >= 0 ? '+' : '-';
+        effectiveFormula = `(${quickConfig.formula}) ${signOp} ${cleanAbs}`;
+      }
+    }
+    return {
+      ...config,
+      alphaMode: false,
+      xVars: [
+        {
+          id: QUICK_POS_VAR_ID,
+          name: 'r',
+          userNamed: true,
+          mode: quickConfig.mode,
+          channel: {
+            ...quickConfig.channel,
+            rightValue: quickConfig.destroyRadius,
+          },
+          formula: effectiveFormula,
+        },
+      ],
+      activeVarId: QUICK_POS_VAR_ID,
+      sampleCount: derivedSamples,
+      precision: quickConfig.precision,
+      randomSeed: quickConfig.randomSeed,
+    };
+  }, [isQuickActive, config, quickConfig, quickDurRes]);
+
   return (
-    <main className="app-shell">
-      <div className="app-grid">
+    <main className={activeAlphaUi ? 'app-shell has-monitor' : 'app-shell'}>
+      <div
+        className={
+          activeAlphaUi
+            ? isAqActive
+              ? 'app-grid has-monitor aq-lanes'
+              : 'app-grid has-monitor'
+            : 'app-grid'
+        }
+      >
         <div className="left-stack">
           <ConfigPanel
+            workspaceMode={workspaceMode}
+            quickSubFeature={quickSubFeature}
             config={config}
+            quickConfig={quickConfig}
+            aqConfig={aqConfig}
+            baseRingSpeed={baseRingSpeed}
             formulaErrors={result.formulaErrors}
-            alphaTemplateReport={result.alphaTemplateReport}
+            alphaTemplateReport={
+              workspaceMode === 'template' ? result.alphaTemplateReport : null
+            }
             pulseGenerate={pulseGenerate}
+            onWorkspaceModeChange={handleWorkspaceModeChange}
+            onQuickSubFeatureChange={handleQuickSubFeatureChange}
+            onQuickChange={handleQuickChange}
+            onQuickChannelChange={handleQuickChannelChange}
+            onAqChange={handleAqChange}
             onChange={handleConfigChange}
             onToggleAlphaMode={handleToggleAlphaMode}
             onAddVariable={handleAddVariable}
             onRemoveVariable={handleRemoveVariable}
+            onRenameXVariable={handleRenameXVariable}
+            onXVarChange={handleXVarChange}
             onXChannelChange={handleXChannelChange}
-            onYVarChange={handleYVarChange}
-            onYChannelChange={handleYChannelChange}
             onRgbSubChange={handleRgbSubChange}
             onRgbModeChange={handleRgbModeChange}
             onRgbGradientChange={handleRgbGradientChange}
@@ -626,13 +1215,15 @@ export const App: React.FC = () => {
             onConvertRgbGradientToChannels={handleConvertRgbGradientToChannels}
             onRgbAxisChange={handleRgbAxisChange}
             onRgbAxisChannelChange={handleRgbAxisChannelChange}
-            onImportConfig={handleImportConfig}
+            onExportAppStateCode={handleExportAppStateCode}
+            onImportAppState={handleImportAppState}
             onGenerate={handleExplicitGenerate}
           />
 
           <HistoryCard
             entries={history}
             activeId={activeHistoryId}
+            refreshSignal={historyRefreshSignal}
             onRestore={handleRestoreHistory}
             onDelete={handleDeleteHistory}
             onClear={handleClearHistory}
@@ -640,22 +1231,85 @@ export const App: React.FC = () => {
         </div>
 
         <div className="right-stack">
+          {!isAqActive && (
           <CurveCard
-            config={config}
+            config={effectiveCurveConfig}
             samples={result.samples}
+            playbackBpm={effectiveBpm}
+            playbackDiv={effectiveDiv}
+            showPlaybackBpmDiv={!isQuickActive && config.alphaMode}
+            invertYAxis={isQuickPosActive && quickConfig.invertYAxis}
+            showInvertYAxisToggle={isQuickPosActive}
+            onInvertYAxisChange={(invertYAxis) => handleQuickChange({ invertYAxis })}
+            lockEndAnchor={isQuickPosActive}
+            activeHighlightRange={
+              isQuickPosActive
+                ? {
+                    spawnVal: quickConfig.spawnRadius,
+                    destroyVal: quickConfig.destroyRadius,
+                    appearVal:
+                      quickConfig.spawnRadius -
+                      (Math.abs(quickConfig.destroyRadius - quickConfig.spawnRadius) <= 1e-6
+                        ? 1
+                        : Math.sign(quickConfig.destroyRadius - quickConfig.spawnRadius)) *
+                        2.5,
+                    jlineNeg: -4.8,
+                    jlinePos: 4.8,
+                  }
+                : null
+            }
+            playbackDurationOverrideSec={
+              isQuickPosActive && quickDurRes.ok ? quickDurRes.actualDurationSec : null
+            }
+            onPlaybackBpmChange={setPlaybackBpm}
+            onPlaybackDivChange={setPlaybackDiv}
             onAnchorsChange={handleAnchorsChange}
             onResetAnchors={handleResetAnchors}
           />
+          )}
           <OutputCard
             result={result}
             outputText={editableOutput}
-            alphaMode={config.alphaMode}
+            alphaMode={activeAlphaUi}
             alphaClampBounds={config.alphaClampBounds}
             flashTrigger={outputFlash}
+            autoRefreshOutput={autoRefreshOutput}
+            selectedNoteRange={isAqActive ? null : selectedNoteRange}
+            activePlaybackSlotRange={activePlaybackSlotRange}
+            onToggleAutoRefreshOutput={handleToggleAutoRefreshOutput}
             onToggleClampBounds={handleToggleClampBounds}
-            onOutputChange={setEditableOutput}
+            onOutputChange={handleManualOutputChange}
+            onTextSelectionChange={isAqActive ? undefined : handleOutputSelectionChange}
           />
         </div>
+
+        {activeAlphaUi &&
+          (isAqActive ? (
+            <AqStreamLaneCard
+              parsedChart={parsedMonitorChart}
+              baseRingSpeed={baseRingSpeed}
+              playbackRate={trackPlaybackRate}
+              loop={trackLoop}
+              onBaseRingSpeedChange={setBaseRingSpeed}
+              onPlaybackRateChange={setTrackPlaybackRate}
+              onLoopChange={setTrackLoop}
+              onActivePlaybackSlotChange={setActivePlaybackSlotRange}
+            />
+          ) : (
+            <NoteTrackCard
+              parsedChart={parsedMonitorChart}
+              slotNotes={selectedSlotNotes}
+              activeSlotNoteIndex={activeSlotNoteIndex}
+              baseRingSpeed={baseRingSpeed}
+              playbackRate={trackPlaybackRate}
+              loop={trackLoop}
+              onBaseRingSpeedChange={setBaseRingSpeed}
+              onPlaybackRateChange={setTrackPlaybackRate}
+              onLoopChange={setTrackLoop}
+              onSelectSlotNoteIndex={setActiveSlotNoteIndex}
+              onActivePlaybackSlotChange={setActivePlaybackSlotRange}
+            />
+          ))}
       </div>
       {/* Confirmation Modal when deleting an x variable referenced by y formula(s) */}
       {pendingDeleteX && (
@@ -687,7 +1341,7 @@ export const App: React.FC = () => {
             <p className="confirm-modal-desc">
               变量 <strong>{pendingDeleteX.varName}</strong> 当前已被以下变量的函数表达式引用：
               <strong className="confirm-ref-list">
-                {pendingDeleteX.referencingYNames.join('、')}
+                {pendingDeleteX.referencingNames.join('、')}
               </strong>
               。确定删除吗？
             </p>

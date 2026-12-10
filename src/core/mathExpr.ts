@@ -12,6 +12,9 @@ type Token =
   | { type: 'op'; value: '+' | '-' | '*' | '/' | '%' | '^' }
   | { type: 'lparen' }
   | { type: 'rparen' }
+  | { type: 'lbracket' }
+  | { type: 'rbracket' }
+  | { type: 'eq' }
   | { type: 'comma' };
 
 export type ExprNode =
@@ -19,7 +22,15 @@ export type ExprNode =
   | { kind: 'var'; name: string }
   | { kind: 'unary'; op: '+' | '-'; arg: ExprNode }
   | { kind: 'binary'; op: '+' | '-' | '*' | '/' | '%' | '^'; left: ExprNode; right: ExprNode }
-  | { kind: 'call'; name: string; args: ExprNode[] };
+  | { kind: 'call'; name: string; args: ExprNode[] }
+  | {
+      kind: 'rand';
+      freq?: ExprNode;
+      mode?: ExprNode;
+      rangeStart?: ExprNode;
+      rangeEnd?: ExprNode;
+      id?: ExprNode;
+    };
 
 export interface CompileOptions {
   /** Allowed variable names (case-insensitive for y-mode, exact or case-insensitive for RGB) */
@@ -34,7 +45,8 @@ export interface CompiledExpression {
   ok: true;
   ast: ExprNode;
   referencedVars: string[];
-  evaluate: (vars: Record<string, number>) => number;
+  usesRandom: boolean;
+  evaluate: (vars: Record<string, number>, seed?: number) => number;
 }
 
 export interface ExpressionError {
@@ -83,6 +95,230 @@ const FUNCTIONS: Record<string, (...args: number[]) => number> = {
 
 export const MATH_CONSTANTS = Object.keys(CONSTANTS);
 export const MATH_FUNCTIONS = Object.keys(FUNCTIONS);
+export const RANDOM_FUNCTION_NAME = 'RAND';
+
+export type RandParamKey = 'freq' | 'mode' | 'range' | 'id';
+
+export interface RandParamSpec {
+  key: RandParamKey;
+  label: string;
+  hint: string;
+  isBracketed?: boolean;
+}
+
+export interface RandModeSpec {
+  index: number;
+  name: string;
+  label: string;
+}
+
+export const RAND_MODES: RandModeSpec[] = [
+  { index: 0, name: 'step', label: '阶梯' },
+  { index: 1, name: 'linear', label: '线性' },
+  { index: 2, name: 'smooth', label: '平滑' },
+  { index: 3, name: 'smoother', label: '超平滑' },
+  { index: 4, name: 'cosine', label: '余弦' },
+  { index: 5, name: 'spline', label: '样条' },
+  { index: 6, name: 'easein', label: '缓入' },
+  { index: 7, name: 'easeout', label: '缓出' },
+];
+
+export const RAND_MODE_NAMES: string[] = RAND_MODES.map((m) => m.name);
+const RAND_MODE_NAME_TO_INDEX = new Map<string, number>(
+  RAND_MODES.map((m) => [m.name, m.index])
+);
+const RAND_MAX_MODE_INDEX = RAND_MODES.length - 1;
+
+export const RAND_PARAM_SPECS: RandParamSpec[] = [
+  { key: 'freq', label: 'freq', hint: '采样频率（分段数，<=0 逐点，默认 8）' },
+  {
+    key: 'mode',
+    label: 'mode',
+    hint: '过渡方式：0 step / 1 linear / 2 smooth / 3 smoother / 4 cosine / 5 spline / 6 easein / 7 easeout（默认 linear）',
+  },
+  {
+    key: 'range',
+    label: 'range=[a,b]',
+    hint: '生效定义域 [起点t, 终点t]（须满足 0 ≤ 起点 < 终点 ≤ 1，默认 [0, 1]）',
+    isBracketed: true,
+  },
+  { key: 'id', label: 'id', hint: '随机编号（同号同参数结果一致，默认 0）' },
+];
+
+export const RAND_PARAM_KEYS: RandParamKey[] = RAND_PARAM_SPECS.map((s) => s.key);
+const RAND_PARAM_KEY_SET = new Set<string>(RAND_PARAM_KEYS);
+
+const IDENT_START_RE = /^[\p{ID_Start}_]/u;
+const IDENT_CONT_RE = /^[\p{ID_Continue}]/u;
+const IDENT_GLOBAL_RE = /[\p{ID_Start}_][\p{ID_Continue}]*/gu;
+
+export const PYTHON_KEYWORDS = new Set<string>([
+  'False', 'None', 'True', 'and', 'as', 'assert', 'async', 'await',
+  'break', 'class', 'continue', 'def', 'del', 'elif', 'else', 'except',
+  'finally', 'for', 'from', 'global', 'if', 'import', 'in', 'is',
+  'lambda', 'nonlocal', 'not', 'or', 'pass', 'raise', 'return', 'try',
+  'while', 'with', 'yield',
+]);
+
+export function isValidPythonIdentifier(name: string): boolean {
+  if (!name) return false;
+  if (PYTHON_KEYWORDS.has(name)) return false;
+  return /^[\p{ID_Start}_][\p{ID_Continue}]*$/u.test(name);
+}
+
+/**
+ * Generate a fresh 32-bit unsigned integer random seed (1 ~ 999999999),
+ * avoiding immediate collision with `exclude`.
+ */
+export function generateRandomSeed(exclude?: number): number {
+  let next = 0;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+      const buf = new Uint32Array(1);
+      crypto.getRandomValues(buf);
+      next = (buf[0] % 999999999) + 1;
+    } else {
+      next = Math.floor(Math.random() * 999999999) + 1;
+    }
+    if (next !== exclude) return next;
+  }
+  return ((exclude ?? 0) % 999999999) + 1;
+}
+
+/**
+ * Deterministic uniform float in [0, 1) from (seed, channelId, latticeIdx).
+ * Uses SplitMix32 avalanche mixing so adjacent seeds/ids/indices are statistically independent.
+ */
+function hashToUnitFloat(seed: number, channelId: number, latticeIdx: number): number {
+  let h = (seed | 0) ^ 0x9e3779b9;
+  h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
+  h = (h + Math.imul((channelId | 0) ^ 0x7f4a7c15, 0xc2b2ae35)) | 0;
+  h = Math.imul(h ^ (h >>> 15), 0x2c1b3c6d);
+  h = (h + Math.imul((latticeIdx | 0) ^ 0x1b873593, 0x297a2d39)) | 0;
+  h = Math.imul(h ^ (h >>> 16), 0x7feb352d);
+  h = Math.imul(h ^ (h >>> 15), 0x846ca68b);
+  h = (h ^ (h >>> 16)) >>> 0;
+  return h / 4294967296;
+}
+
+/**
+ * Evaluate simplified `RAND(freq=, mode=, range=[start, end], id=)` with fixed [0, 1] value range.
+ * - freq:   sampling segments across active domain (default 8; <=0 per-point)
+ * - mode:   0=step, 1=linear (default), 2=smooth, 3=smoother, 4=cosine, 5=spline, 6=easein, 7=easeout
+ * - range:  [domStart, domEnd] within [0, 1] with domStart < domEnd (default [0, 1]; returns 0 outside)
+ * - id:     channel ID (default 0; same id + same params => identical random curve)
+ */
+function evaluateRandValues(
+  freq: number,
+  interp: number,
+  domStart: number,
+  domEnd: number,
+  channelId: number,
+  t: number,
+  seed: number
+): number {
+  if (
+    !Number.isFinite(freq) ||
+    !Number.isFinite(interp) ||
+    !Number.isFinite(domStart) ||
+    !Number.isFinite(domEnd) ||
+    !Number.isFinite(channelId)
+  ) {
+    return 0;
+  }
+
+  const mode = Math.round(interp);
+  const cid = Math.round(channelId);
+  const eps = 1e-9;
+  if (t < domStart - eps || t > domEnd + eps) {
+    return 0;
+  }
+
+  const domSpan = domEnd - domStart;
+  const u = domSpan > eps ? Math.max(0, Math.min(1, (t - domStart) / domSpan)) : 0;
+
+  const sampleAtLattice = (k: number): number => hashToUnitFloat(seed, cid, k);
+
+  if (freq <= 0) {
+    const key = Math.round(t * 1000000);
+    return sampleAtLattice(key);
+  }
+
+  const clampedFreq = Math.min(10000, freq);
+  const pos = u * clampedFreq;
+  const i0 = Math.floor(pos);
+  const frac = pos - i0;
+
+  if (mode === 0) {
+    // 0: step
+    const maxStepIdx = Math.max(0, Math.ceil(clampedFreq) - 1);
+    return sampleAtLattice(Math.min(i0, maxStepIdx));
+  }
+
+  if (mode === 1) {
+    // 1: linear
+    const v0 = sampleAtLattice(i0);
+    const v1 = sampleAtLattice(i0 + 1);
+    return v0 + (v1 - v0) * frac;
+  }
+
+  if (mode === 2) {
+    // 2: smooth (SmoothStep)
+    const s = frac * frac * (3 - 2 * frac);
+    const v0 = sampleAtLattice(i0);
+    const v1 = sampleAtLattice(i0 + 1);
+    return v0 + (v1 - v0) * s;
+  }
+
+  if (mode === 3) {
+    // 3: smoother (SmootherStep)
+    const s = frac * frac * frac * (frac * (frac * 6 - 15) + 10);
+    const v0 = sampleAtLattice(i0);
+    const v1 = sampleAtLattice(i0 + 1);
+    return v0 + (v1 - v0) * s;
+  }
+
+  if (mode === 4) {
+    // 4: cosine
+    const s = (1 - Math.cos(Math.PI * frac)) * 0.5;
+    const v0 = sampleAtLattice(i0);
+    const v1 = sampleAtLattice(i0 + 1);
+    return v0 + (v1 - v0) * s;
+  }
+
+  if (mode === 5) {
+    // 5: spline (Catmull-Rom C1 smooth spline, bounded cleanly within [0, 1])
+    const p0 = sampleAtLattice(i0 - 1);
+    const p1 = sampleAtLattice(i0);
+    const p2 = sampleAtLattice(i0 + 1);
+    const p3 = sampleAtLattice(i0 + 2);
+    const f = frac;
+    const f2 = f * f;
+    const f3 = f2 * f;
+    const val =
+      0.5 *
+      (2 * p1 +
+        (-p0 + p2) * f +
+        (2 * p0 - 5 * p1 + 4 * p2 - p3) * f2 +
+        (-p0 + 3 * p1 - 3 * p2 + p3) * f3);
+    return Math.max(0, Math.min(1, val));
+  }
+
+  if (mode === 6) {
+    // 6: easein (quadratic ease-in)
+    const s = frac * frac;
+    const v0 = sampleAtLattice(i0);
+    const v1 = sampleAtLattice(i0 + 1);
+    return v0 + (v1 - v0) * s;
+  }
+
+  // 7: easeout (quadratic ease-out)
+  const inv = 1 - frac;
+  const s = 1 - inv * inv;
+  const v0 = sampleAtLattice(i0);
+  const v1 = sampleAtLattice(i0 + 1);
+  return v0 + (v1 - v0) * s;
+}
 
 export interface FormulaQuickItem {
   label: string;
@@ -90,12 +326,21 @@ export interface FormulaQuickItem {
   cursorBack?: number;
   syntax?: string;
   desc?: string;
+  specialKind?: 'rand';
 }
 
 /**
- * Removed `1-x` and `x^2`; promoted `clamp()` and `tan()` from extra items to keep layout balanced.
+ * Removed `1-x` and `x^2`; promoted `clamp()`, `tan()` and `RAND()` to quick items.
  */
 export const FORMULA_QUICK_ITEMS: FormulaQuickItem[] = [
+  {
+    label: 'RAND()',
+    insert: 'RAND()',
+    cursorBack: 1,
+    syntax: 'RAND(freq=, mode=, range=[a,b], id=)',
+    desc: '输出0~1随机数，支持多种模式；括号内按Tab补全关键字，支持位置或关键字参数',
+    specialKind: 'rand',
+  },
   { label: 'pi', insert: 'pi', syntax: 'pi', desc: '圆周率 π ≈ 3.14159' },
   { label: 'tau', insert: 'tau', syntax: 'tau', desc: '圆周常数 2π ≈ 6.28319' },
   { label: 'e', insert: 'e', syntax: 'e', desc: '自然常数 e ≈ 2.71828' },
@@ -215,11 +460,11 @@ function tokenize(input: string, hexMode: boolean): Token[] {
       continue;
     }
 
-    // Identifier (or pure hex literal starting with A-F in hexMode)
-    if (/[a-zA-Z_]/.test(ch)) {
+    // Identifier (supports ASCII + Unicode Python identifiers, or pure hex literal starting with A-F in hexMode)
+    if (IDENT_START_RE.test(ch)) {
       const start = i;
       i++;
-      while (i < len && /[a-zA-Z0-9_]/.test(input[i])) i++;
+      while (i < len && IDENT_CONT_RE.test(input[i])) i++;
       const ident = input.slice(start, i);
       const nextCh = input[i];
 
@@ -266,6 +511,21 @@ function tokenize(input: string, hexMode: boolean): Token[] {
       i++;
       continue;
     }
+    if (ch === '[') {
+      tokens.push({ type: 'lbracket' });
+      i++;
+      continue;
+    }
+    if (ch === ']') {
+      tokens.push({ type: 'rbracket' });
+      i++;
+      continue;
+    }
+    if (ch === '=') {
+      tokens.push({ type: 'eq' });
+      i++;
+      continue;
+    }
     if (ch === ',') {
       tokens.push({ type: 'comma' });
       i++;
@@ -281,6 +541,7 @@ function tokenize(input: string, hexMode: boolean): Token[] {
 class Parser {
   private pos = 0;
   public readonly referencedVars = new Set<string>();
+  public usesRandom = false;
 
   constructor(
     private readonly tokens: Token[],
@@ -289,8 +550,8 @@ class Parser {
     private readonly hexMode: boolean
   ) {}
 
-  private peek(): Token | undefined {
-    return this.tokens[this.pos];
+  private peek(offset = 0): Token | undefined {
+    return this.tokens[this.pos + offset];
   }
 
   private consume(): Token {
@@ -365,6 +626,169 @@ class Parser {
     return base;
   }
 
+  private isConstantNode(node: ExprNode): boolean {
+    switch (node.kind) {
+      case 'number':
+        return true;
+      case 'var':
+      case 'rand':
+        return false;
+      case 'unary':
+        return this.isConstantNode(node.arg);
+      case 'binary':
+        return this.isConstantNode(node.left) && this.isConstantNode(node.right);
+      case 'call':
+        return node.args.every((a) => this.isConstantNode(a));
+    }
+  }
+
+  private parseRandModeArg(): ExprNode {
+    const cur = this.peek();
+    const nxt = this.peek(1);
+    // Support bare named transition modes like `mode=linear` or `RAND(4, smooth)`
+    if (
+      cur?.type === 'ident' &&
+      (nxt === undefined || nxt.type === 'comma' || nxt.type === 'rparen')
+    ) {
+      const lower = cur.value.toLowerCase();
+      const idx = RAND_MODE_NAME_TO_INDEX.get(lower);
+      if (idx !== undefined) {
+        this.consume();
+        return { kind: 'number', value: idx };
+      }
+      throw new Error(
+        `RAND 不支持的过渡模式 “${cur.value}”（可选 0~${RAND_MAX_MODE_INDEX} 或 ${RAND_MODE_NAMES.join(' / ')}）`
+      );
+    }
+
+    const expr = this.parseAddSub();
+    if (!this.isConstantNode(expr)) {
+      throw new Error(
+        `RAND 的 mode 仅支持 0~${RAND_MAX_MODE_INDEX} 整数编号或模式名称`
+      );
+    }
+    const val = evalNode(expr, {}, 0);
+    if (!Number.isFinite(val) || !Number.isInteger(val) || val < 0 || val > RAND_MAX_MODE_INDEX) {
+      throw new Error(
+        `RAND 的 mode 超出范围（仅支持 0~${RAND_MAX_MODE_INDEX} 整数编号或 ${RAND_MODE_NAMES.join(' / ')}）`
+      );
+    }
+    return { kind: 'number', value: val };
+  }
+
+  private parseRangeBracket(): { start: ExprNode; end: ExprNode } {
+    if (this.peek()?.type !== 'lbracket') {
+      throw new Error('range 参数须使用方括号 [起点, 终点]');
+    }
+    this.consume();
+    if (this.peek()?.type === 'rbracket') {
+      throw new Error('range 方括号不能为空，请填写 [起点, 终点]');
+    }
+    const start = this.parseAddSub();
+    if (this.peek()?.type !== 'comma') {
+      throw new Error('range 参数格式应为 [起点, 终点]');
+    }
+    this.consume();
+    const end = this.parseAddSub();
+    if (this.peek()?.type !== 'rbracket') {
+      throw new Error('range 缺少右方括号 "]"');
+    }
+    this.consume();
+
+    if (!this.isConstantNode(start) || !this.isConstantNode(end)) {
+      throw new Error('RAND 的 range 边界须为 [0, 1] 内的常量数值');
+    }
+    const sVal = evalNode(start, {}, 0);
+    const eVal = evalNode(end, {}, 0);
+    if (!Number.isFinite(sVal) || !Number.isFinite(eVal)) {
+      throw new Error('RAND 的 range 边界必须为有效数值');
+    }
+    if (sVal < 0 || sVal > 1 || eVal < 0 || eVal > 1) {
+      throw new Error(`RAND 的 range 超出范围，最宽为 [0, 1]（当前 [${sVal}, ${eVal}]）`);
+    }
+    if (sVal >= eVal) {
+      throw new Error(`RAND 的 range 左边界必须小于右边界（当前 [${sVal}, ${eVal}]）`);
+    }
+    return {
+      start: { kind: 'number', value: sVal },
+      end: { kind: 'number', value: eVal },
+    };
+  }
+
+  private parseRandCall(): ExprNode {
+    // '(' already consumed
+    const result: Extract<ExprNode, { kind: 'rand' }> = { kind: 'rand' };
+    const used = new Set<RandParamKey>();
+    let posIdx = 0;
+    let seenKeyword = false;
+
+    const assignArg = (key: RandParamKey) => {
+      if (used.has(key)) {
+        throw new Error(`RAND 参数 "${key}" 重复`);
+      }
+      used.add(key);
+      if (key === 'range') {
+        const pair = this.parseRangeBracket();
+        result.rangeStart = pair.start;
+        result.rangeEnd = pair.end;
+      } else if (key === 'mode') {
+        result.mode = this.parseRandModeArg();
+      } else {
+        const expr = this.parseAddSub();
+        if (key === 'freq') result.freq = expr;
+        else if (key === 'id') result.id = expr;
+      }
+    };
+
+    if (this.peek()?.type !== 'rparen') {
+      while (true) {
+        const cur = this.peek();
+        const nxt = this.peek(1);
+        if (cur?.type === 'ident' && nxt?.type === 'eq') {
+          this.consume(); // ident
+          this.consume(); // '='
+          const keyLower = cur.value.toLowerCase();
+          if (!RAND_PARAM_KEY_SET.has(keyLower)) {
+            throw new Error(
+              `RAND 未知参数 "${cur.value}"（可用: freq / mode / range / id）`
+            );
+          }
+          seenKeyword = true;
+          assignArg(keyLower as RandParamKey);
+        } else {
+          if (seenKeyword) {
+            throw new Error('RAND 关键字参数之后请继续使用关键字参数');
+          }
+          if (posIdx >= RAND_PARAM_KEYS.length) {
+            throw new Error('RAND 最多支持 4 个参数（freq, mode, range, id）');
+          }
+          const slotKey = RAND_PARAM_KEYS[posIdx];
+          if (slotKey === 'range' && cur?.type !== 'lbracket') {
+            throw new Error('RAND 第 3 个参数 range 须使用方括号 [起点, 终点]');
+          }
+          assignArg(slotKey);
+          posIdx++;
+        }
+
+        if (this.peek()?.type === 'comma') {
+          this.consume();
+          if (this.peek()?.type === 'rparen') {
+            throw new Error('RAND 参数末尾存在多余逗号');
+          }
+          continue;
+        }
+        break;
+      }
+    }
+
+    if (this.peek()?.type !== 'rparen') {
+      throw new Error(`函数 ${RANDOM_FUNCTION_NAME} 缺少右括号`);
+    }
+    this.consume();
+    this.usesRandom = true;
+    return result;
+  }
+
   private parsePrimary(): ExprNode {
     const tok = this.peek();
     if (!tok) throw new Error('表达式不完整');
@@ -380,6 +804,13 @@ class Parser {
       const lower = rawName.toLowerCase();
       const next = this.peek();
       if (next && next.type === 'lparen') {
+        if (rawName === RANDOM_FUNCTION_NAME) {
+          this.consume();
+          return this.parseRandCall();
+        }
+        if (lower === RANDOM_FUNCTION_NAME.toLowerCase()) {
+          throw new Error(`随机函数须使用纯大写: ${RANDOM_FUNCTION_NAME}(...)`);
+        }
         if (!(lower in FUNCTIONS)) {
           throw new Error(`未知函数: ${rawName}`);
         }
@@ -435,19 +866,19 @@ class Parser {
   }
 }
 
-function evalNode(node: ExprNode, vars: Record<string, number>): number {
+function evalNode(node: ExprNode, vars: Record<string, number>, seed: number): number {
   switch (node.kind) {
     case 'number':
       return node.value;
     case 'var':
       return vars[node.name] ?? 0;
     case 'unary': {
-      const v = evalNode(node.arg, vars);
+      const v = evalNode(node.arg, vars, seed);
       return node.op === '-' ? -v : v;
     }
     case 'binary': {
-      const l = evalNode(node.left, vars);
-      const r = evalNode(node.right, vars);
+      const l = evalNode(node.left, vars, seed);
+      const r = evalNode(node.right, vars, seed);
       switch (node.op) {
         case '+':
           return l + r;
@@ -463,9 +894,17 @@ function evalNode(node: ExprNode, vars: Record<string, number>): number {
           return Math.pow(l, r);
       }
     }
+    case 'rand': {
+      const freq = node.freq ? evalNode(node.freq, vars, seed) : 8;
+      const mode = node.mode ? evalNode(node.mode, vars, seed) : 1;
+      const domStart = node.rangeStart ? evalNode(node.rangeStart, vars, seed) : 0;
+      const domEnd = node.rangeEnd ? evalNode(node.rangeEnd, vars, seed) : 1;
+      const id = node.id ? evalNode(node.id, vars, seed) : 0;
+      return evaluateRandValues(freq, mode, domStart, domEnd, id, vars['t'] ?? 0, seed);
+    }
     case 'call': {
+      const evaluated = node.args.map((a) => evalNode(a, vars, seed));
       const fn = FUNCTIONS[node.name];
-      const evaluated = node.args.map((a) => evalNode(a, vars));
       return fn(...evaluated);
     }
   }
@@ -495,8 +934,9 @@ export function compileMathExpression(
       ok: true,
       ast,
       referencedVars: Array.from(parser.referencedVars),
-      evaluate: (vars) => {
-        const out = evalNode(ast, vars);
+      usesRandom: parser.usesRandom,
+      evaluate: (vars, seed = 0) => {
+        const out = evalNode(ast, vars, seed);
         return Number.isFinite(out) ? out : 0;
       },
     };
@@ -509,50 +949,79 @@ export function compileMathExpression(
 }
 
 /**
- * Extract all variable identifiers referenced in a y = f(x) formula (lowercased),
- * ignoring known math function calls and built-in constants.
+ * Extract all variable identifiers referenced in a formula,
+ * ignoring known math function calls, RAND keywords, and built-in constants.
  */
-export function extractFormulaIdentifiers(source: string): string[] {
+export function extractFormulaIdentifiers(
+  source: string,
+  caseSensitive = false
+): string[] {
   const found = new Set<string>();
-  const regex = /[a-zA-Z_][a-zA-Z0-9_]*/g;
+  const regex = new RegExp(IDENT_GLOBAL_RE.source, 'gu');
   let match: RegExpExecArray | null;
   while ((match = regex.exec(source)) !== null) {
     const ident = match[0];
     const lower = ident.toLowerCase();
     const afterIdx = match.index + ident.length;
     const nextNonSpace = source.slice(afterIdx).match(/^\s*(.)/)?.[1];
-    if (nextNonSpace === '(' && Object.prototype.hasOwnProperty.call(FUNCTIONS, lower)) {
+    if (
+      nextNonSpace === '(' &&
+      (ident === RANDOM_FUNCTION_NAME || Object.prototype.hasOwnProperty.call(FUNCTIONS, lower))
+    ) {
       continue;
+    }
+    if (nextNonSpace === '=' && RAND_PARAM_KEY_SET.has(lower)) {
+      continue;
+    }
+    if (RAND_MODE_NAME_TO_INDEX.has(lower)) {
+      const beforeText = source.slice(0, match.index);
+      if (/mode\s*=\s*$/i.test(beforeText)) {
+        continue;
+      }
     }
     if (Object.prototype.hasOwnProperty.call(CONSTANTS, lower)) {
       continue;
     }
-    found.add(lower);
+    found.add(caseSensitive ? ident : lower);
   }
   return Array.from(found);
 }
 
 /**
- * Single-pass identifier rewriter for y = f(x) formulas.
- * - Maps `oldName -> newName` without cascading collisions (e.g. x2->x1 and x3->x2 simultaneously).
- * - Maps `oldName -> null` to strip a deleted variable's references (naturally triggering syntax errors).
+ * Single-pass identifier rewriter for formulas.
+ * - Maps `oldName -> newName` without cascading collisions.
+ * - Maps `oldName -> null` to strip a deleted variable's references.
  */
 export function rewriteFormulaIdentifiers(
   source: string,
-  renameMap: Record<string, string | null>
+  renameMap: Record<string, string | null>,
+  caseSensitive = false
 ): string {
-  return source.replace(/[a-zA-Z_][a-zA-Z0-9_]*/g, (ident, offset: number, full: string) => {
+  return source.replace(IDENT_GLOBAL_RE, (ident, offset: number, full: string) => {
     const lower = ident.toLowerCase();
     const afterIdx = offset + ident.length;
     const nextNonSpace = full.slice(afterIdx).match(/^\s*(.)/)?.[1];
-    if (nextNonSpace === '(' && Object.prototype.hasOwnProperty.call(FUNCTIONS, lower)) {
+    if (
+      nextNonSpace === '(' &&
+      (ident === RANDOM_FUNCTION_NAME || Object.prototype.hasOwnProperty.call(FUNCTIONS, lower))
+    ) {
       return ident;
+    }
+    if (nextNonSpace === '=' && RAND_PARAM_KEY_SET.has(lower)) {
+      return ident;
+    }
+    if (RAND_MODE_NAME_TO_INDEX.has(lower)) {
+      const beforeText = full.slice(0, offset);
+      if (/mode\s*=\s*$/i.test(beforeText)) {
+        return ident;
+      }
     }
     if (Object.prototype.hasOwnProperty.call(CONSTANTS, lower)) {
       return ident;
     }
-    if (Object.prototype.hasOwnProperty.call(renameMap, lower)) {
-      const target = renameMap[lower];
+    const lookupKey = caseSensitive ? ident : lower;
+    if (Object.prototype.hasOwnProperty.call(renameMap, lookupKey)) {
+      const target = renameMap[lookupKey];
       return target === null ? '' : target;
     }
     return ident;
