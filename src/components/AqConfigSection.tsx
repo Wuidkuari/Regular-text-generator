@@ -1,7 +1,17 @@
 import React, { useMemo, useRef, useState } from 'react';
-import { AlertCircle, AlertTriangle, Check, CheckCircle2, Wand2 } from 'lucide-react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  SlidersHorizontal,
+  Wand2,
+} from 'lucide-react';
 import {
   AqConvertConfig,
+  AqNearestDistMode,
   inspectAqSourceMeta,
 } from '../core/aqConverter';
 import {
@@ -30,7 +40,7 @@ const MAX_DIV_PRESETS = [128, 256, 512, 1024, 2048];
 const SPACING_PRESETS = [0.5, 1, 1.5, 2];
 
 const PROPORTIONAL_TOOLTIP =
-  '默认采用 aq 变速模式，\n强行将所有音符拉到等距；\n勾选此项后将恢复音符正常排列时\n音符间距的比例（与 aq 有所不同）；\n音符时值间隔固定时，此选项对结果无影响。';
+  '默认采用 aq 变速模式，\n强行将所有音符拉到等距；\n勾选此项后将保持音符正常排列时\n音符间距的比例（与 aq 有所不同）；\n音符时值间隔固定时，此选项对结果无影响。';
 
 function renderAlphaSourceBackdrop(text: string): React.ReactNode {
   if (!text) return null;
@@ -66,9 +76,25 @@ export const AqConfigSection: React.FC<AqConfigSectionProps> = ({
   const taRef = useRef<HTMLTextAreaElement>(null);
   const backdropRef = useRef<HTMLDivElement>(null);
   const [editorHeight, setEditorHeight] = useState<number>(96);
+  const [moreOpen, setMoreOpen] = useState<boolean>(false);
   const resizeDragRef = useRef<{ startY: number; startH: number } | null>(null);
 
   const isGlobalTarget = aqConfig.targets.length === 0;
+  const activeMoreCount = useMemo(() => {
+    let n = 0;
+    if (aqConfig.nearestDistMode !== 'unchanged') n++;
+    if (!aqConfig.applySvAtHoldTail) n++;
+    if (aqConfig.holdAdvanceBeatsPerMeasure > 0) n++;
+    if (aqConfig.applySvAtSlideStart) n++;
+    if (aqConfig.targets.length > 0) n++;
+    return n;
+  }, [
+    aqConfig.nearestDistMode,
+    aqConfig.applySvAtHoldTail,
+    aqConfig.holdAdvanceBeatsPerMeasure,
+    aqConfig.applySvAtSlideStart,
+    aqConfig.targets.length,
+  ]);
   const sourceMeta = useMemo(
     () => inspectAqSourceMeta(aqConfig.sourceChart),
     [aqConfig.sourceChart]
@@ -322,7 +348,7 @@ export const AqConfigSection: React.FC<AqConfigSectionProps> = ({
             <span className="preserve-check-box" aria-hidden="true">
               {isProportional && <Check size={11} strokeWidth={3} />}
             </span>
-            <span className="preserve-check-label">恢复音符间距比例</span>
+            <span className="preserve-check-label">保持音符间距比例</span>
           </label>
         </div>
         <div className="divisions-row">
@@ -367,35 +393,180 @@ export const AqConfigSection: React.FC<AqConfigSectionProps> = ({
         />
       </div>
 
-      {/* Note Target Multi-Select */}
-      <div className="field-group">
-        <div className="field-label-row">
-          <span className="field-label">应用音符类型</span>
-        </div>
-        <div className="quick-target-grid" role="group" aria-label="应用音符类型">
-          <button
-            type="button"
-            className={`quick-target-btn global-btn ${isGlobalTarget ? 'active' : ''}`}
-            aria-pressed={isGlobalTarget}
-            onClick={() => handleTargetClick('global')}
-          >
-            不指定
-          </button>
-          {QUICK_NOTE_TARGETS.map((tg) => {
-            const active = aqConfig.targets.includes(tg.id);
-            return (
-              <button
-                key={tg.id}
-                type="button"
-                className={`quick-target-btn ${active ? 'active' : ''}`}
-                aria-pressed={active}
-                onClick={() => handleTargetClick(tg.id)}
+      {/* Collapsible More Settings: Nearest Note Distance, Hold Tail SV, Hold Per-Measure Advance, Note Targets */}
+      <div className={`aq-more-settings ${moreOpen ? 'open' : ''}`}>
+        <button
+          type="button"
+          className="aq-more-toggle"
+          aria-expanded={moreOpen}
+          onClick={() => {
+            playTap();
+            setMoreOpen((v) => !v);
+          }}
+        >
+          <span className="aq-more-toggle-left">
+            <SlidersHorizontal size={12} />
+            <span>更多设置</span>
+            {activeMoreCount > 0 && (
+              <span className="aq-more-badge" title="已调整的进阶设置数量">
+                {activeMoreCount}
+              </span>
+            )}
+          </span>
+          {moreOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+        </button>
+
+        {moreOpen && (
+          <div className="aq-more-body">
+            {/* 1. Nearest Pending Note Distance to JLINE */}
+            <div className="field-group">
+              <div className="field-label-row">
+                <span className="field-label">最近待击打音符与判定线距离</span>
+              </div>
+              <div className="aq-dist-mode-row">
+                <div className="mini-segment" role="group" aria-label="最近待击打音符与判定线距离模式">
+                  {([
+                    { id: 'unchanged', label: '不改变' },
+                    { id: 'zero', label: '0' },
+                    { id: 'custom', label: '自定义' },
+                  ] as ReadonlyArray<{ id: AqNearestDistMode; label: string }>).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      className={`mini-seg-btn seg-cyan ${
+                        aqConfig.nearestDistMode === opt.id ? 'active' : ''
+                      }`}
+                      onClick={() => {
+                        if (aqConfig.nearestDistMode !== opt.id) playTap();
+                        onAqChange({ nearestDistMode: opt.id });
+                      }}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+
+                {aqConfig.nearestDistMode === 'custom' && (
+                  <div
+                    className="aq-dist-custom-inline"
+                    title="以“不改变”时默认间距为 1；0 表示紧贴判定线；负值可使音符越过判定线超界"
+                  >
+                    <NumericInput
+                      id="input-aq-nearest-dist"
+                      className="dark-input aq-compact-num-input"
+                      value={aqConfig.nearestDistRatio}
+                      mode="decimal"
+                      allowNegative
+                      min={-10}
+                      max={10}
+                      fallback={1}
+                      onCommit={(nearestDistRatio) => onAqChange({ nearestDistRatio })}
+                    />
+                    <span className="wrap-affix">倍</span>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* 2. Hold Tail SV + Slide Start SV + 3. Hold Beat Advance per Measure (Independent!) */}
+            <div className="field-group">
+              <div className="field-label-row">
+                <span className="field-label">长条与星星变速规则</span>
+              </div>
+              <div className="aq-check-stack">
+                <label
+                  className="preserve-check"
+                  title={'开启后将 Hold 尾判时刻也视为变速点，\n保持长条在静止画面中的视觉长度；\n若与其它音符或星星启动拍重合则自动合并，不重复变速。'}
+                >
+                  <input
+                    type="checkbox"
+                    checked={aqConfig.applySvAtHoldTail}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      playToggle(next);
+                      onAqChange({ applySvAtHoldTail: next });
+                    }}
+                  />
+                  <span className="preserve-check-box" aria-hidden="true">
+                    {aqConfig.applySvAtHoldTail && <Check size={11} strokeWidth={3} />}
+                  </span>
+                  <span className="preserve-check-label">在长条尾判应用变速</span>
+                </label>
+
+                <label
+                  className="preserve-check"
+                  title={'开启后将星星（Slide）的启动拍也视为变速点；\n若与其它音符、长条尾判或另一条星星启动拍重合则只保留一次变速；\n无法整除时向下近似至启动前最近拍位，不改变任何音符时机。'}
+                >
+                  <input
+                    type="checkbox"
+                    checked={aqConfig.applySvAtSlideStart}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      playToggle(next);
+                      onAqChange({ applySvAtSlideStart: next });
+                    }}
+                  />
+                  <span className="preserve-check-box" aria-hidden="true">
+                    {aqConfig.applySvAtSlideStart && <Check size={11} strokeWidth={3} />}
+                  </span>
+                  <span className="preserve-check-label">在星星启动拍应用变速</span>
+                </label>
+              </div>
+              <div
+                className="wrap-inline-input aq-hold-beat-row"
+                title={'输入正数 N 表示一小节为 N 拍，\n从 Hold 头判起每经过 1 拍（1/N 小节）插入一次突进变速\n（超出长条本身时长部分无效，与“在长条尾判应用变速”独立生效）。'}
               >
-                {tg.label}
-              </button>
-            );
-          })}
-        </div>
+                <span className="wrap-affix">Hold 按每小节</span>
+                <NumericInput
+                  id="input-aq-hold-beats"
+                  className="dark-input wrap-num-input aq-hold-beat-input"
+                  value={aqConfig.holdAdvanceBeatsPerMeasure}
+                  mode="decimal"
+                  allowNegative={false}
+                  min={0}
+                  max={512}
+                  emptyAsZero
+                  placeholder="—"
+                  onCommit={(holdAdvanceBeatsPerMeasure) =>
+                    onAqChange({ holdAdvanceBeatsPerMeasure })
+                  }
+                />
+                <span className="wrap-affix">拍突进</span>
+              </div>
+            </div>
+
+            {/* 4. Note Target Multi-Select */}
+            <div className="field-group">
+              <div className="field-label-row">
+                <span className="field-label">应用音符类型</span>
+              </div>
+              <div className="quick-target-grid" role="group" aria-label="应用音符类型">
+                <button
+                  type="button"
+                  className={`quick-target-btn global-btn ${isGlobalTarget ? 'active' : ''}`}
+                  aria-pressed={isGlobalTarget}
+                  onClick={() => handleTargetClick('global')}
+                >
+                  不指定
+                </button>
+                {QUICK_NOTE_TARGETS.map((tg) => {
+                  const active = aqConfig.targets.includes(tg.id);
+                  return (
+                    <button
+                      key={tg.id}
+                      type="button"
+                      className={`quick-target-btn ${active ? 'active' : ''}`}
+                      aria-pressed={active}
+                      onClick={() => handleTargetClick(tg.id)}
+                    >
+                      {tg.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* AQ Line Wrapping: Per-Note Newline + Optional Max Chars Per Line (can be combined!) */}

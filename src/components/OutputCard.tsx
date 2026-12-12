@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertCircle,
@@ -56,14 +56,94 @@ const DiagonalExpandIcon: React.FC = () => (
   </svg>
 );
 
-/** Above this character count, skip per-token syntax <span> flooding to keep 60fps smooth on huge full-song AQ outputs */
-const MAX_FULL_COLOR_OUTPUT_LEN = 45000;
+/** Above this character count, use viewport-windowed syntax coloring so arbitrarily large outputs stay 100% colored AND 60fps smooth */
+const FULL_COLOR_THRESHOLD = 40000;
+const WINDOW_BUFFER_CHARS = 14000;
+const WINDOW_HYSTERESIS_CHARS = 3500;
+
+function snapWindowToLineBounds(text: string, rawStart: number, rawEnd: number): { start: number; end: number } {
+  const len = text.length;
+  let start = Math.max(0, Math.min(len, rawStart));
+  let end = Math.max(start, Math.min(len, rawEnd));
+  if (start > 0) {
+    const prevNl = text.lastIndexOf('\n', start - 1);
+    start = prevNl === -1 ? 0 : prevNl + 1;
+  }
+  if (end < len) {
+    const nextNl = text.indexOf('\n', end);
+    end = nextNl === -1 ? len : nextNl + 1;
+  }
+  return { start, end };
+}
+
+function renderPlainRangeWithMarks(
+  text: string,
+  rangeStart: number,
+  rangeEnd: number,
+  spans: HighlightSpanRange[],
+  selectedRange: { start: number; end: number } | null,
+  activeSlotRange: { start: number; end: number } | null,
+  keyPrefix: string
+): React.ReactNode[] {
+  if (rangeEnd <= rangeStart) return [];
+  const relevantSpans = spans.filter((sp) => sp.end > rangeStart && sp.start < rangeEnd);
+  const hasSel = Boolean(
+    selectedRange && selectedRange.end > rangeStart && selectedRange.start < rangeEnd
+  );
+  const hasSlot = Boolean(
+    activeSlotRange && activeSlotRange.end > rangeStart && activeSlotRange.start < rangeEnd
+  );
+  if (relevantSpans.length === 0 && !hasSel && !hasSlot) {
+    return [text.slice(rangeStart, rangeEnd)];
+  }
+  const pts = new Set<number>([rangeStart, rangeEnd]);
+  for (const sp of relevantSpans) {
+    pts.add(Math.max(rangeStart, Math.min(rangeEnd, sp.start)));
+    pts.add(Math.max(rangeStart, Math.min(rangeEnd, sp.end)));
+  }
+  if (hasSel && selectedRange) {
+    pts.add(Math.max(rangeStart, Math.min(rangeEnd, selectedRange.start)));
+    pts.add(Math.max(rangeStart, Math.min(rangeEnd, selectedRange.end)));
+  }
+  if (hasSlot && activeSlotRange) {
+    pts.add(Math.max(rangeStart, Math.min(rangeEnd, activeSlotRange.start)));
+    pts.add(Math.max(rangeStart, Math.min(rangeEnd, activeSlotRange.end)));
+  }
+  const sorted = Array.from(pts).sort((a, b) => a - b);
+  const nodes: React.ReactNode[] = [];
+  for (let k = 0; k < sorted.length - 1; k++) {
+    const s = sorted[k];
+    const e = sorted[k + 1];
+    if (e <= s) continue;
+    const isOob = relevantSpans.some((sp) => s >= sp.start && e <= sp.end);
+    const isSel = Boolean(hasSel && selectedRange && s >= selectedRange.start && e <= selectedRange.end);
+    const isSlot = Boolean(hasSlot && activeSlotRange && s >= activeSlotRange.start && e <= activeSlotRange.end);
+    const slice = text.slice(s, e);
+    if (isOob || isSel || isSlot) {
+      const cls = [
+        isOob ? 'output-oob-mark' : '',
+        isSlot ? 'output-active-slot-mark' : '',
+        isSel ? 'output-selected-note-mark' : '',
+      ]
+        .filter(Boolean)
+        .join(' ');
+      nodes.push(
+        <mark key={`${keyPrefix}-${s}`} className={cls}>
+          {slice}
+        </mark>
+      );
+    } else {
+      nodes.push(slice);
+    }
+  }
+  return nodes;
+}
 
 function renderHighlightedSegments(
   text: string,
   spans: HighlightSpanRange[],
   alphaMode: boolean,
-  colors: AlphaSyntaxColorKind[] | null,
+  windowColors: { start: number; end: number; colors: AlphaSyntaxColorKind[] } | null,
   selectedRange: { start: number; end: number } | null,
   activeSlotRange: { start: number; end: number } | null
 ): React.ReactNode {
@@ -75,86 +155,70 @@ function renderHighlightedSegments(
   const len = text.length;
   if (len === 0) return null;
 
-  // Ultra-fast O(K) boundary-point slicing when per-char syntax coloring is omitted on huge (>45KB) outputs
-  if (!colors) {
-    if (!hasSel && !hasSlot && spans.length === 0) {
-      return text.endsWith('\n') ? `${text}\n` : text;
-    }
-    const pts = new Set<number>([0, len]);
-    for (const sp of spans) {
-      pts.add(Math.max(0, Math.min(len, sp.start)));
-      pts.add(Math.max(0, Math.min(len, sp.end)));
-    }
-    if (hasSel && selectedRange) {
-      pts.add(Math.max(0, Math.min(len, selectedRange.start)));
-      pts.add(Math.max(0, Math.min(len, selectedRange.end)));
-    }
-    if (hasSlot && activeSlotRange) {
-      pts.add(Math.max(0, Math.min(len, activeSlotRange.start)));
-      pts.add(Math.max(0, Math.min(len, activeSlotRange.end)));
-    }
-    const sorted = Array.from(pts).sort((a, b) => a - b);
-    const nodes: React.ReactNode[] = [];
-    for (let k = 0; k < sorted.length - 1; k++) {
-      const s = sorted[k];
-      const e = sorted[k + 1];
-      if (e <= s) continue;
-      const isOob = spans.some((sp) => s >= sp.start && e <= sp.end);
-      const isSel = Boolean(hasSel && selectedRange && s >= selectedRange.start && e <= selectedRange.end);
-      const isSlot = Boolean(hasSlot && activeSlotRange && s >= activeSlotRange.start && e <= activeSlotRange.end);
-      const slice = text.slice(s, e);
-      if (isOob || isSel || isSlot) {
-        const cls = [
-          isOob ? 'output-oob-mark' : '',
-          isSlot ? 'output-active-slot-mark' : '',
-          isSel ? 'output-selected-note-mark' : '',
-        ]
-          .filter(Boolean)
-          .join(' ');
-        nodes.push(
-          <mark key={`fast-${s}`} className={cls}>
-            {slice}
-          </mark>
-        );
-      } else {
-        nodes.push(slice);
-      }
-    }
+  if (!windowColors || windowColors.end <= windowColors.start) {
+    const nodes = renderPlainRangeWithMarks(
+      text,
+      0,
+      len,
+      spans,
+      hasSel ? selectedRange : null,
+      hasSlot ? activeSlotRange : null,
+      'plain'
+    );
     if (text.endsWith('\n')) nodes.push('\n');
     return nodes;
   }
 
-  const oobFlags = new Uint8Array(len);
+  const wStart = windowColors.start;
+  const wEnd = Math.min(len, windowColors.end);
+  const wLen = wEnd - wStart;
+  const colors = windowColors.colors;
+
+  const nodes: React.ReactNode[] = [];
+  if (wStart > 0) {
+    nodes.push(
+      ...renderPlainRangeWithMarks(
+        text,
+        0,
+        wStart,
+        spans,
+        hasSel ? selectedRange : null,
+        hasSlot ? activeSlotRange : null,
+        'pre'
+      )
+    );
+  }
+
+  const oobFlags = new Uint8Array(wLen);
   for (const sp of spans) {
-    const s = Math.max(0, Math.min(len, sp.start));
-    const e = Math.max(s, Math.min(len, sp.end));
+    const s = Math.max(wStart, Math.min(wEnd, sp.start)) - wStart;
+    const e = Math.max(s + wStart, Math.min(wEnd, sp.end)) - wStart;
     for (let k = s; k < e; k++) oobFlags[k] = 1;
   }
 
-  const selFlags = new Uint8Array(len);
+  const selFlags = new Uint8Array(wLen);
   if (hasSel && selectedRange) {
-    const s = Math.max(0, Math.min(len, selectedRange.start));
-    const e = Math.max(s, Math.min(len, selectedRange.end));
+    const s = Math.max(wStart, Math.min(wEnd, selectedRange.start)) - wStart;
+    const e = Math.max(s + wStart, Math.min(wEnd, selectedRange.end)) - wStart;
     for (let k = s; k < e; k++) selFlags[k] = 1;
   }
 
-  const slotFlags = new Uint8Array(len);
+  const slotFlags = new Uint8Array(wLen);
   if (hasSlot && activeSlotRange) {
-    const s = Math.max(0, Math.min(len, activeSlotRange.start));
-    const e = Math.max(s, Math.min(len, activeSlotRange.end));
+    const s = Math.max(wStart, Math.min(wEnd, activeSlotRange.start)) - wStart;
+    const e = Math.max(s + wStart, Math.min(wEnd, activeSlotRange.end)) - wStart;
     for (let k = s; k < e; k++) slotFlags[k] = 1;
   }
 
-  const nodes: React.ReactNode[] = [];
   let i = 0;
-  while (i < len) {
+  while (i < wLen) {
     const isOob = oobFlags[i] === 1;
     const isSel = selFlags[i] === 1;
     const isSlot = slotFlags[i] === 1;
     const kind = colors[i];
     let end = i + 1;
     while (
-      end < len &&
+      end < wLen &&
       (oobFlags[end] === 1) === isOob &&
       (selFlags[end] === 1) === isSel &&
       (slotFlags[end] === 1) === isSlot &&
@@ -162,7 +226,8 @@ function renderHighlightedSegments(
     ) {
       end++;
     }
-    const slice = text.slice(i, end);
+    const absStart = wStart + i;
+    const slice = text.slice(absStart, wStart + end);
     if (isOob) {
       const cls = [
         'output-oob-mark',
@@ -172,7 +237,7 @@ function renderHighlightedSegments(
         .filter(Boolean)
         .join(' ');
       nodes.push(
-        <mark key={`oob-${i}`} className={cls}>
+        <mark key={`oob-${absStart}`} className={cls}>
           {slice}
         </mark>
       );
@@ -185,7 +250,7 @@ function renderHighlightedSegments(
         .filter(Boolean)
         .join(' ');
       nodes.push(
-        <mark key={`hl-${i}`} className={cls}>
+        <mark key={`hl-${absStart}`} className={cls}>
           {slice}
         </mark>
       );
@@ -193,12 +258,26 @@ function renderHighlightedSegments(
       nodes.push(slice);
     } else {
       nodes.push(
-        <span key={`syn-${i}`} className={`alpha-syn-${kind}`}>
+        <span key={`syn-${absStart}`} className={`alpha-syn-${kind}`}>
           {slice}
         </span>
       );
     }
     i = end;
+  }
+
+  if (wEnd < len) {
+    nodes.push(
+      ...renderPlainRangeWithMarks(
+        text,
+        wEnd,
+        len,
+        spans,
+        hasSel ? selectedRange : null,
+        hasSlot ? activeSlotRange : null,
+        'post'
+      )
+    );
   }
 
   // Trailing newline ensures backdrop height stays synchronized with textarea scroll
@@ -285,13 +364,92 @@ const OutputCardInner: React.FC<OutputCardProps> = ({
   const hasRedHighlights = activeOobSpans.length > 0;
   const showBackdrop = alphaMode || hasRedHighlights;
 
-  const precomputedAlphaColors = useMemo(
-    () =>
-      alphaMode && outputText.length > 0 && outputText.length <= MAX_FULL_COLOR_OUTPUT_LEN
-        ? computeAlphaCharColors(outputText)
-        : null,
+  const isLargeOutput = alphaMode && outputText.length > FULL_COLOR_THRESHOLD;
+  const [colorWindow, setColorWindow] = useState<{ start: number; end: number }>(() =>
+    snapWindowToLineBounds(outputText, 0, Math.min(outputText.length, WINDOW_BUFFER_CHARS * 2))
+  );
+  const scrollRafRef = useRef<number>(0);
+
+  const updateColorWindowForTextarea = useCallback(
+    (ta: HTMLTextAreaElement | null, force = false) => {
+      if (!alphaMode || outputText.length <= FULL_COLOR_THRESHOLD) return;
+      const len = outputText.length;
+      if (!ta || ta.scrollHeight <= 0) {
+        const next = snapWindowToLineBounds(outputText, 0, Math.min(len, WINDOW_BUFFER_CHARS * 2));
+        setColorWindow((prev) => (prev.start === next.start && prev.end === next.end ? prev : next));
+        return;
+      }
+      const ratioTop = Math.max(0, Math.min(1, ta.scrollTop / ta.scrollHeight));
+      const ratioBot = Math.max(ratioTop, Math.min(1, (ta.scrollTop + ta.clientHeight) / ta.scrollHeight));
+      const estStart = Math.floor(ratioTop * len);
+      const estEnd = Math.ceil(ratioBot * len);
+      setColorWindow((prev) => {
+        if (
+          !force &&
+          prev.end <= len &&
+          (prev.start === 0 || estStart - WINDOW_HYSTERESIS_CHARS >= prev.start) &&
+          (prev.end === len || estEnd + WINDOW_HYSTERESIS_CHARS <= prev.end)
+        ) {
+          return prev;
+        }
+        const next = snapWindowToLineBounds(
+          outputText,
+          estStart - WINDOW_BUFFER_CHARS,
+          estEnd + WINDOW_BUFFER_CHARS
+        );
+        return prev.start === next.start && prev.end === next.end ? prev : next;
+      });
+    },
     [alphaMode, outputText]
   );
+
+  // Re-initialize color window whenever outputText changes or fullscreen toggles
+  useEffect(() => {
+    if (!isLargeOutput) return;
+    const activeTa = isFullscreen ? fsTextareaRef.current : textareaRef.current;
+    updateColorWindowForTextarea(activeTa, true);
+  }, [isLargeOutput, isFullscreen, outputText, updateColorWindowForTextarea]);
+
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current) cancelAnimationFrame(scrollRafRef.current);
+    };
+  }, []);
+
+  const scheduleColorWindowUpdate = useCallback(
+    (ta: HTMLTextAreaElement | null) => {
+      if (!isLargeOutput || !ta) return;
+      if (scrollRafRef.current) return;
+      scrollRafRef.current = requestAnimationFrame(() => {
+        scrollRafRef.current = 0;
+        updateColorWindowForTextarea(ta, false);
+      });
+    },
+    [isLargeOutput, updateColorWindowForTextarea]
+  );
+
+  const effectiveWindow = useMemo(() => {
+    if (!alphaMode || outputText.length === 0) return null;
+    if (!isLargeOutput) {
+      return { start: 0, end: outputText.length };
+    }
+    const start = Math.max(0, Math.min(outputText.length, colorWindow.start));
+    const end = Math.max(start, Math.min(outputText.length, colorWindow.end));
+    return { start, end };
+  }, [alphaMode, outputText.length, isLargeOutput, colorWindow.start, colorWindow.end]);
+
+  const precomputedWindowColors = useMemo(() => {
+    if (!effectiveWindow || effectiveWindow.end <= effectiveWindow.start) return null;
+    const slice =
+      effectiveWindow.start === 0 && effectiveWindow.end === outputText.length
+        ? outputText
+        : outputText.slice(effectiveWindow.start, effectiveWindow.end);
+    return {
+      start: effectiveWindow.start,
+      end: effectiveWindow.end,
+      colors: computeAlphaCharColors(slice),
+    };
+  }, [effectiveWindow, outputText]);
 
   const backdropNodes = useMemo(
     () =>
@@ -300,7 +458,7 @@ const OutputCardInner: React.FC<OutputCardProps> = ({
             outputText,
             activeOobSpans,
             alphaMode,
-            precomputedAlphaColors,
+            precomputedWindowColors,
             selectedNoteRange,
             activePlaybackSlotRange
           )
@@ -310,7 +468,7 @@ const OutputCardInner: React.FC<OutputCardProps> = ({
       outputText,
       activeOobSpans,
       alphaMode,
-      precomputedAlphaColors,
+      precomputedWindowColors,
       selectedNoteRange,
       activePlaybackSlotRange,
     ]
@@ -574,6 +732,7 @@ const OutputCardInner: React.FC<OutputCardProps> = ({
             }}
             onScroll={() => {
               syncScroll(textareaRef.current, backdropRef.current);
+              scheduleColorWindowUpdate(textareaRef.current);
               alphaAssist.refreshAssist(textareaRef.current);
             }}
           />
@@ -684,6 +843,7 @@ const OutputCardInner: React.FC<OutputCardProps> = ({
                 }}
                 onScroll={() => {
                   syncScroll(fsTextareaRef.current, fsBackdropRef.current);
+                  scheduleColorWindowUpdate(fsTextareaRef.current);
                   alphaAssist.refreshAssist(fsTextareaRef.current);
                 }}
               />

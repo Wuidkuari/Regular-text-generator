@@ -22,6 +22,7 @@ import {
 import { QuickNoteTarget } from './quickGen';
 
 export type AqSpacingMode = 'uniform' | 'proportional';
+export type AqNearestDistMode = 'unchanged' | 'zero' | 'custom';
 
 export interface AqConvertConfig {
   /** Source Simai chart segment to convert */
@@ -36,6 +37,16 @@ export interface AqConvertConfig {
   noteSpacing: number;
   /** 'uniform' = constant Δr per hit; 'proportional' = Δr per beat scaled by musical gap */
   spacingMode: AqSpacingMode;
+  /** Nearest pending note distance to JLINE: 'unchanged' (k=1) | 'zero' (k=0) | 'custom' (k=nearestDistRatio) */
+  nearestDistMode: AqNearestDistMode;
+  /** Distance ratio k relative to default spacing when nearestDistMode === 'custom' (allows negative overshoot) */
+  nearestDistRatio: number;
+  /** Also apply AQ SV transition at Hold / TouchHold tail judgement moments (default ON) */
+  applySvAtHoldTail: boolean;
+  /** Optional Hold beat-advance subdivision N (beats per measure, 0 = disabled; independent of applySvAtHoldTail) */
+  holdAdvanceBeatsPerMeasure: number;
+  /** Also apply AQ SV transition at Slide (star) launch / startup beat moments */
+  applySvAtSlideStart: boolean;
   /** Decimal digits for generated SV values */
   precision: number;
   /** Empty = global <SV*...>; non-empty = combined multi-target <SV*tap=...,hold=...> */
@@ -61,6 +72,11 @@ export function createDefaultAqConvertConfig(): AqConvertConfig {
     maxDiv: 512,
     noteSpacing: 1,
     spacingMode: 'uniform',
+    nearestDistMode: 'unchanged',
+    nearestDistRatio: 1,
+    applySvAtHoldTail: true,
+    holdAdvanceBeatsPerMeasure: 0,
+    applySvAtSlideStart: false,
     precision: 2,
     targets: [],
     restoreSvAtEnd: false,
@@ -97,7 +113,299 @@ interface ParsedAqSlot {
   bpmPrefix: string[];
   bodyContent: string;
   hasNote: boolean;
+  /** Positive Hold / TouchHold durations (in seconds) starting at this slot */
+  holdDurationsSec: number[];
+  /** Positive Slide (star) launch wait times (in seconds) starting at this slot */
+  slideWaitTimesSec: number[];
   hadNewlineBefore: boolean;
+}
+
+interface AqWorkSlot {
+  bpm: number;
+  /** Exact rational whole-note duration `wholeNum / wholeDen` (null when fixedSlotSec or non-integer div) */
+  wholeNum: number | null;
+  wholeDen: number | null;
+  /** Fallback non-integer div when wholeNum/wholeDen are null and fixedSlotSec is null */
+  rawDiv: number;
+  fixedSlotSec: number | null;
+  slotDurationSec: number;
+  startTime: number;
+  endTime: number;
+  bpmPrefix: string[];
+  bodyContent: string;
+  hasNote: boolean;
+  /** True for real note slots AND virtual Hold-tail / Hold-beat SV transition points */
+  hasSvEvent: boolean;
+  hadNewlineBefore: boolean;
+}
+
+function gcdInt(a: number, b: number): number {
+  let x = Math.abs(Math.round(a));
+  let y = Math.abs(Math.round(b));
+  while (y !== 0) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x || 1;
+}
+
+function lcmInt(a: number, b: number): number {
+  const x = Math.abs(Math.round(a));
+  const y = Math.abs(Math.round(b));
+  if (x === 0 || y === 0) return 0;
+  return (x / gcdInt(x, y)) * y;
+}
+
+/**
+ * Recognize a positive float `val` as an exact rational `p / q` with `1 <= q <= maxDen`
+ * within `tol`, using best rational approximation (continued fraction / Stern-Brocot).
+ */
+function findExactRational(val: number, maxDen: number, tol = 1e-6): [number, number] | null {
+  if (!Number.isFinite(val) || val <= 0 || maxDen < 1) return null;
+  let bestP = 0;
+  let bestQ = 1;
+  let bestErr = Infinity;
+  // Fast scan via continued fraction convergents & semi-convergents
+  let h0 = 0;
+  let k0 = 1;
+  let h1 = 1;
+  let k1 = 0;
+  let x = val;
+  for (let iter = 0; iter < 24; iter++) {
+    const a = Math.floor(x);
+    const h2 = a * h1 + h0;
+    const k2 = a * k1 + k0;
+    if (k2 > maxDen) {
+      const m = Math.floor((maxDen - k0) / k1);
+      if (m > 0) {
+        const hs = m * h1 + h0;
+        const ks = m * k1 + k0;
+        const err = Math.abs(val - hs / ks);
+        if (err < bestErr) {
+          bestErr = err;
+          bestP = hs;
+          bestQ = ks;
+        }
+      }
+      break;
+    }
+    const err = Math.abs(val - h2 / k2);
+    if (err < bestErr) {
+      bestErr = err;
+      bestP = h2;
+      bestQ = k2;
+    }
+    if (err <= tol) break;
+    const frac = x - a;
+    if (frac < 1e-12) break;
+    x = 1 / frac;
+    h0 = h1;
+    k0 = k1;
+    h1 = h2;
+    k1 = k2;
+  }
+  if (bestErr <= tol && bestP > 0 && bestQ >= 1 && bestQ <= maxDen) {
+    const g = gcdInt(bestP, bestQ);
+    return [bestP / g, bestQ / g];
+  }
+  return null;
+}
+
+function parseSimaiHoldDurationSec(raw: string, bpm: number): number {
+  const s = raw.trim();
+  if (!s) return 0;
+  // Ignore slide `##` wait-time durations (Hold brackets don't use `##`)
+  if (s.includes('##')) return 0;
+  if (s.startsWith('#')) {
+    const sec = Number(s.slice(1).trim());
+    return Number.isFinite(sec) && sec > 0 ? sec : 0;
+  }
+  const hashIdx = s.indexOf('#');
+  if (hashIdx !== -1) {
+    const customBpm = Number(s.slice(0, hashIdx).trim());
+    const rest = s.slice(hashIdx + 1).trim();
+    if (!Number.isFinite(customBpm) || customBpm <= 0) return 0;
+    const colon = rest.indexOf(':');
+    if (colon !== -1) {
+      const den = Number(rest.slice(0, colon).trim());
+      const num = Number(rest.slice(colon + 1).trim());
+      if (Number.isFinite(den) && Number.isFinite(num) && den > 0 && num > 0) {
+        return (240 / customBpm) * (num / den);
+      }
+    } else {
+      const sec = Number(rest);
+      return Number.isFinite(sec) && sec > 0 ? sec : 0;
+    }
+    return 0;
+  }
+  const colon = s.indexOf(':');
+  if (colon !== -1) {
+    const den = Number(s.slice(0, colon).trim());
+    const num = Number(s.slice(colon + 1).trim());
+    if (Number.isFinite(den) && Number.isFinite(num) && den > 0 && num > 0) {
+      return (240 / bpm) * (num / den);
+    }
+  }
+  return 0;
+}
+
+/** Extract all positive Hold / TouchHold durations (in seconds) from a slot body without Alpha tags */
+function extractHoldDurationsSec(bodyWithoutTags: string, bpm: number): number[] {
+  const cleaned = bodyWithoutTags
+    .replace(/~\[[^\]]*\]/g, '')
+    .replace(/\s+/g, '')
+    .trim();
+  if (!cleaned || cleaned === 'E' || !cleaned.includes('h')) return [];
+
+  let depth = 0;
+  let start = 0;
+  const parts: string[] = [];
+  for (let i = 0; i < cleaned.length; i++) {
+    const ch = cleaned[i];
+    if (ch === '[') depth++;
+    else if (ch === ']' && depth > 0) depth--;
+    else if ((ch === '/' || ch === '`') && depth === 0) {
+      parts.push(cleaned.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(cleaned.slice(start));
+
+  const durations: number[] = [];
+  for (const raw of parts) {
+    const p = raw.trim();
+    if (!p || !p.includes('h') || p.startsWith('X')) continue;
+    // Match Button Hold `^[1-8][bxhf$!?@md]*\[dur\]` (containing 'h') or TouchHold `^(?:[ABDE][1-8]|C[12]?)[fh]*\[dur\]` (containing 'h')
+    const btnMatch = p.match(/^[1-8]([bxhf$!?@md]*)\[([^\]]+)\]/);
+    if (btnMatch && btnMatch[1].includes('h')) {
+      const d = parseSimaiHoldDurationSec(btnMatch[2], bpm);
+      if (d > 1e-6) durations.push(d);
+      continue;
+    }
+    const touchMatch = p.match(/^(?:[ABDE][1-8]|C[12]?)([fh]*)\[([^\]]+)\]/);
+    if (touchMatch && touchMatch[1].includes('h')) {
+      const d = parseSimaiHoldDurationSec(touchMatch[2], bpm);
+      if (d > 1e-6) durations.push(d);
+    }
+  }
+  return durations;
+}
+
+/**
+ * Parse the launch wait delay (启动拍等待时长, in seconds) from a Simai Slide `[...]` bracket:
+ * - `[waitSec##...]` (e.g. `[1##8:1]`, `[0.3333##1.549]`): explicit wait seconds (or beat fraction before `##`)
+ * - `[#sec]`: default 1 beat at current BPM (`60 / bpm`)
+ * - `[customBpm#den:num]` / `[customBpm#sec]`: 1 beat at `customBpm` (`60 / customBpm`)
+ * - `[den:num]`: default 1 beat at current BPM (`60 / bpm`)
+ */
+function parseSimaiSlideWaitSec(raw: string, bpm: number): number {
+  const s = raw.trim();
+  if (!s) return 0;
+
+  const dblHash = s.indexOf('##');
+  if (dblHash !== -1) {
+    const waitPart = s.slice(0, dblHash).trim();
+    if (!waitPart) return 0;
+    if (waitPart.includes(':')) {
+      return parseSimaiHoldDurationSec(waitPart, bpm);
+    }
+    const sec = Number(waitPart);
+    return Number.isFinite(sec) && sec > 0 ? sec : 0;
+  }
+
+  if (s.startsWith('#')) {
+    const sec = Number(s.slice(1).trim());
+    return Number.isFinite(sec) && sec > 0 ? 60 / bpm : 0;
+  }
+
+  const singleHash = s.indexOf('#');
+  if (singleHash !== -1) {
+    const customBpm = Number(s.slice(0, singleHash).trim());
+    return Number.isFinite(customBpm) && customBpm > 0 ? 60 / customBpm : 0;
+  }
+
+  if (s.includes(':')) {
+    const [denStr, numStr] = s.split(':');
+    const den = Number(denStr?.trim());
+    const num = Number(numStr?.trim());
+    if (Number.isFinite(den) && Number.isFinite(num) && den > 0 && num >= 0) {
+      return 60 / bpm;
+    }
+  }
+  return 0;
+}
+
+/**
+ * Extract all positive Slide launch wait times (in seconds) from a slot body without Alpha tags.
+ * Supports multi-branch `*`-split slides (each branch evaluated independently), Each `/`-split notes,
+ * chained segments (using the first `[...]` of each branch as its launch timing), and modifiers (`b x $ ! ? @ m d`).
+ */
+function extractSlideWaitTimesSec(bodyWithoutTags: string, bpm: number): number[] {
+  const cleaned = bodyWithoutTags
+    .replace(/~\[[^\]]*\]/g, '')
+    .replace(/\s+/g, '')
+    .trim();
+  if (!cleaned || cleaned === 'E' || !cleaned.includes('[')) return [];
+
+  let depth = 0;
+  let start = 0;
+  const parts: string[] = [];
+  for (let i = 0; i < cleaned.length; i++) {
+    const ch = cleaned[i];
+    if (ch === '[') depth++;
+    else if (ch === ']' && depth > 0) depth--;
+    else if ((ch === '/' || ch === '`') && depth === 0) {
+      parts.push(cleaned.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(cleaned.slice(start));
+
+  const waits: number[] = [];
+  for (const raw of parts) {
+    const p = raw.trim();
+    if (!p || !/^[1-8]/.test(p) || !p.includes('[')) continue;
+
+    // Strip leading button digit + head modifiers
+    const headM = p.match(/^[1-8]([bxhf$!?@md]*)/);
+    if (!headM) continue;
+    let rest = p.slice(headM[0].length);
+    // If the head itself is a Hold with `[dur]` followed by a slide, skip the head's Hold bracket
+    if (headM[1].includes('h') && rest.startsWith('[')) {
+      const closeH = rest.indexOf(']');
+      if (closeH !== -1) rest = rest.slice(closeH + 1);
+    }
+    if (!rest || !/^(?:pp|qq|[-^v<>pqszVw])/.test(rest)) continue;
+
+    // Split `*`-separated branches outside `[...]`
+    const branches: string[] = [];
+    let bDepth = 0;
+    let bStart = 0;
+    for (let k = 0; k < rest.length; k++) {
+      const c = rest[k];
+      if (c === '[') bDepth++;
+      else if (c === ']' && bDepth > 0) bDepth--;
+      else if (c === '*' && bDepth === 0) {
+        branches.push(rest.slice(bStart, k));
+        bStart = k + 1;
+      }
+    }
+    branches.push(rest.slice(bStart));
+
+    for (const br of branches) {
+      if (!br || !/^(?:pp|qq|[-^v<>pqszVw])/.test(br)) continue;
+      const openIdx = br.indexOf('[');
+      if (openIdx === -1) continue;
+      const closeIdx = br.indexOf(']', openIdx + 1);
+      if (closeIdx === -1) continue;
+      const waitSec = parseSimaiSlideWaitSec(br.slice(openIdx + 1, closeIdx), bpm);
+      if (waitSec > 1e-6) {
+        waits.push(waitSec);
+      }
+    }
+  }
+  return waits;
 }
 
 function formatCleanNum(v: number): string {
@@ -246,6 +554,8 @@ function parseSourceSlotsForAq(
         bpmPrefix,
         bodyContent: trimmedBody,
         hasNote: slotBodyHasPlayableNote(bodyWithoutTags),
+        holdDurationsSec: extractHoldDurationsSec(bodyWithoutTags, bpm),
+        slideWaitTimesSec: extractSlideWaitTimesSec(bodyWithoutTags, bpm),
         hadNewlineBefore: sawNewline,
       });
       currentTime = endTime;
@@ -379,6 +689,482 @@ function buildSvTag(targets: QuickNoteTarget[], valStr: string): string {
   return `<SV*${targets.map((tg) => `${tg}=${valStr}`).join(',')}>`;
 }
 
+/**
+ * Build working slots by injecting virtual SV-event split points from:
+ * - `applySvAtHoldTail`: Hold/TouchHold tail judgement moments (`t_head + dur`)
+ * - `holdAdvanceBeatsPerMeasure`: Beat-stepped Hold advances (`t_head + m * (240 / bpm / N)` <= `t_tail`)
+ * Both options operate independently and deduplicate automatically against real notes and each other.
+ */
+function buildAqWorkSlots(
+  slots: ParsedAqSlot[],
+  cfg: AqConvertConfig,
+  maxDiv: number
+): { workSlots: AqWorkSlot[]; hasTrailingEndEvent: boolean; usedApproxTail: boolean } {
+  const EPS = 1e-5;
+  const chartEndTime = slots.length > 0 ? slots[slots.length - 1].endTime : 0;
+
+  // 1. Collect all virtual event timestamps strictly within (0, chartEndTime + EPS]
+  const rawTargets: number[] = [];
+  const beatN =
+    Number.isFinite(cfg.holdAdvanceBeatsPerMeasure) && cfg.holdAdvanceBeatsPerMeasure > 0
+      ? cfg.holdAdvanceBeatsPerMeasure
+      : 0;
+
+  if (cfg.applySvAtHoldTail || beatN > 0 || cfg.applySvAtSlideStart) {
+    for (let i = 0; i < slots.length; i++) {
+      const slot = slots[i];
+      const tHead = slot.startTime;
+      if ((cfg.applySvAtHoldTail || beatN > 0) && slot.holdDurationsSec.length > 0) {
+        for (const durSec of slot.holdDurationsSec) {
+          const tTail = tHead + durSec;
+          if (cfg.applySvAtHoldTail && tTail <= chartEndTime + EPS) {
+            rawTargets.push(tTail);
+          }
+          if (beatN > 0) {
+            const stepSec = 240 / (slot.bpm * beatN);
+            if (stepSec > 1e-5) {
+              for (let m = 1; m <= 512; m++) {
+                const tBeat = tHead + m * stepSec;
+                if (tBeat > tTail + EPS || tBeat > chartEndTime + EPS) break;
+                rawTargets.push(tBeat);
+              }
+            }
+          }
+        }
+      }
+      if (cfg.applySvAtSlideStart && slot.slideWaitTimesSec.length > 0) {
+        for (const waitSec of slot.slideWaitTimesSec) {
+          const tLaunch = tHead + waitSec;
+          if (tLaunch <= chartEndTime + EPS) {
+            rawTargets.push(tLaunch);
+          }
+        }
+      }
+    }
+  }
+
+  // Sort & deduplicate virtual targets within EPS
+  rawTargets.sort((a, b) => a - b);
+  const virtualTimes: number[] = [];
+  for (const t of rawTargets) {
+    if (virtualTimes.length === 0 || t - virtualTimes[virtualTimes.length - 1] > EPS) {
+      virtualTimes.push(t);
+    }
+  }
+
+  // 2. Map virtual times onto slot boundaries or split slots cleanly
+  const boundaryEventSlots = new Set<number>(); // slot indices (0..slots.length) receiving a boundary virtual event
+  const interiorBySlot = new Map<number, number[]>();
+  let vCursor = 0;
+  for (let i = 0; i < slots.length && vCursor < virtualTimes.length; i++) {
+    const slot = slots[i];
+    while (vCursor < virtualTimes.length && virtualTimes[vCursor] <= slot.startTime + EPS) {
+      if (Math.abs(virtualTimes[vCursor] - slot.startTime) <= EPS) {
+        boundaryEventSlots.add(i);
+      }
+      vCursor++;
+    }
+    while (vCursor < virtualTimes.length && virtualTimes[vCursor] < slot.endTime - EPS) {
+      let arr = interiorBySlot.get(i);
+      if (!arr) {
+        arr = [];
+        interiorBySlot.set(i, arr);
+      }
+      arr.push(virtualTimes[vCursor]);
+      vCursor++;
+    }
+    while (vCursor < virtualTimes.length && virtualTimes[vCursor] <= slot.endTime + EPS) {
+      boundaryEventSlots.add(i + 1);
+      vCursor++;
+    }
+  }
+
+  const workSlots: AqWorkSlot[] = [];
+  let usedApproxTail = false;
+  const gridBudget = Math.max(8, Math.floor(maxDiv / 2));
+
+  for (let i = 0; i < slots.length; i++) {
+    const slot = slots[i];
+    const isIntDiv = slot.fixedSlotSec === null && Math.abs(slot.div - Math.round(slot.div)) < 1e-6;
+    const baseDiv = isIntDiv ? Math.max(1, Math.round(slot.div)) : 0;
+    const interior = interiorBySlot.get(i);
+    const startHasVirtual = boundaryEventSlots.has(i);
+
+    if (!interior || interior.length === 0) {
+      workSlots.push({
+        bpm: slot.bpm,
+        wholeNum: isIntDiv ? 1 : null,
+        wholeDen: isIntDiv ? baseDiv : null,
+        rawDiv: slot.div,
+        fixedSlotSec: slot.fixedSlotSec,
+        slotDurationSec: slot.slotDurationSec,
+        startTime: slot.startTime,
+        endTime: slot.endTime,
+        bpmPrefix: slot.bpmPrefix,
+        bodyContent: slot.bodyContent,
+        hasNote: slot.hasNote,
+        hasSvEvent: slot.hasNote || startHasVirtual,
+        hadNewlineBefore: slot.hadNewlineBefore,
+      });
+      continue;
+    }
+
+    // Slot contains interior virtual event(s) -> split while keeping exact total duration
+    if (!isIntDiv) {
+      // Fixed-second or non-integer div slot: split cleanly in seconds
+      const cuts = [slot.startTime, ...interior, slot.endTime];
+      for (let c = 0; c < cuts.length - 1; c++) {
+        const segStart = cuts[c];
+        const segEnd = cuts[c + 1];
+        const segDur = segEnd - segStart;
+        if (segDur <= 1e-6) continue;
+        const isFirst = c === 0;
+        workSlots.push({
+          bpm: slot.bpm,
+          wholeNum: null,
+          wholeDen: null,
+          rawDiv: slot.div,
+          fixedSlotSec: segDur,
+          slotDurationSec: segDur,
+          startTime: segStart,
+          endTime: segEnd,
+          bpmPrefix: isFirst ? slot.bpmPrefix : [],
+          bodyContent: isFirst ? slot.bodyContent : '',
+          hasNote: isFirst ? slot.hasNote : false,
+          hasSvEvent: isFirst ? slot.hasNote || startHasVirtual : true,
+          hadNewlineBefore: isFirst ? slot.hadNewlineBefore : false,
+        });
+      }
+      continue;
+    }
+
+    // Integer-div slot (`1 / baseDiv` whole note): try exact small-LCM rational split first
+    const wholeNoteSec = 240 / slot.bpm;
+    const wOffs = interior.map((t) => (t - slot.startTime) / wholeNoteSec);
+
+    let gridDen = baseDiv;
+    let exactOk = true;
+    for (const w of wOffs) {
+      const rat = findExactRational(w, gridBudget, 1e-6);
+      if (!rat) {
+        exactOk = false;
+        break;
+      }
+      const nextLcm = lcmInt(gridDen, rat[1]);
+      if (nextLcm <= 0 || nextLcm > gridBudget) {
+        exactOk = false;
+        break;
+      }
+      gridDen = nextLcm;
+    }
+
+    let totalTicks: number;
+    let tickCuts: number[];
+
+    if (exactOk) {
+      totalTicks = Math.round(gridDen / baseDiv);
+      tickCuts = wOffs.map((w) => Math.round(w * gridDen));
+    } else {
+      // Nearest-earlier floor approximation within `gridBudget` (never overshoots t_tail, zero drift on real notes!)
+      usedApproxTail = true;
+      let pow2 = 1;
+      while (baseDiv * pow2 * 2 <= gridBudget && pow2 < 16384) {
+        pow2 *= 2;
+      }
+      gridDen = baseDiv * pow2;
+      totalTicks = pow2;
+      if (totalTicks < 2) {
+        // Fallback when baseDiv already > gridBudget: allow up to maxDiv
+        const mult = Math.max(1, Math.floor(maxDiv / baseDiv));
+        gridDen = baseDiv * mult;
+        totalTicks = mult;
+      }
+      tickCuts = wOffs.map((w) => Math.floor(w * gridDen + 1e-9));
+    }
+
+    // Normalize & deduplicate tick cuts strictly within (0, totalTicks)
+    const cleanCuts: number[] = [];
+    for (const rawTick of tickCuts) {
+      if (rawTick <= 0) {
+        // Snapped to slot start
+        boundaryEventSlots.add(i);
+        continue;
+      }
+      if (rawTick >= totalTicks) {
+        // Snapped to slot end -> mark next slot boundary
+        boundaryEventSlots.add(i + 1);
+        continue;
+      }
+      if (cleanCuts.length === 0 || rawTick > cleanCuts[cleanCuts.length - 1]) {
+        cleanCuts.push(rawTick);
+      }
+    }
+
+    const bounds = [0, ...cleanCuts, totalTicks];
+    const effStartVirtual = startHasVirtual || boundaryEventSlots.has(i);
+    for (let c = 0; c < bounds.length - 1; c++) {
+      const tickA = bounds[c];
+      const tickB = bounds[c + 1];
+      const segTicks = tickB - tickA;
+      if (segTicks <= 0) continue;
+      const g = gcdInt(segTicks, gridDen);
+      const wNum = segTicks / g;
+      const wDen = gridDen / g;
+      const segStart = slot.startTime + (tickA / gridDen) * wholeNoteSec;
+      const segEnd = slot.startTime + (tickB / gridDen) * wholeNoteSec;
+      const isFirst = c === 0;
+      workSlots.push({
+        bpm: slot.bpm,
+        wholeNum: wNum,
+        wholeDen: wDen,
+        rawDiv: wDen / wNum,
+        fixedSlotSec: null,
+        slotDurationSec: segEnd - segStart,
+        startTime: segStart,
+        endTime: segEnd,
+        bpmPrefix: isFirst ? slot.bpmPrefix : [],
+        bodyContent: isFirst ? slot.bodyContent : '',
+        hasNote: isFirst ? slot.hasNote : false,
+        hasSvEvent: isFirst ? slot.hasNote || effStartVirtual : true,
+        hadNewlineBefore: isFirst ? slot.hadNewlineBefore : false,
+      });
+    }
+  }
+
+  return {
+    workSlots,
+    hasTrailingEndEvent: boundaryEventSlots.has(slots.length),
+    usedApproxTail,
+  };
+}
+
+/**
+ * Emit a sequence of Simai `{div}` comma items totaling exact rational duration `wNum / wDen`
+ * (or fixed seconds), optionally placing an ultra-brief leading SV pulse (`frontJump`)
+ * and/or trailing SV pulse (`backJump`) with `<SV*0>` freeze in between.
+ */
+function emitAqWorkSlotItems(params: {
+  slot: AqWorkSlot;
+  inlineBpmPrefix: string;
+  frontJump: number;
+  backJump: number;
+  maxDiv: number;
+  vEff: number;
+  precision: number;
+  targets: QuickNoteTarget[];
+  svZeroTag: string;
+  state: {
+    svIsZero: boolean;
+    lastEmittedDiv: number | null;
+    lastEmittedFixed: number | null;
+    maxUsedPulseDiv: number;
+    maxSvVal: number;
+    minSvVal: number;
+    pulseCount: number;
+    exceededMaxDivWarning: boolean;
+  };
+}): string[] {
+  const { slot, inlineBpmPrefix, frontJump, backJump, maxDiv, vEff, precision, targets, svZeroTag, state } = params;
+  const hasFront = Math.abs(frontJump) > 1e-7;
+  const hasBack = Math.abs(backJump) > 1e-7;
+  const items: string[] = [];
+
+  const emitDivPrefix = (divVal: number): string => {
+    if (state.lastEmittedDiv !== divVal || state.lastEmittedFixed !== null) {
+      state.lastEmittedDiv = divVal;
+      state.lastEmittedFixed = null;
+      return `{${formatCleanNum(divVal)}}`;
+    }
+    return '';
+  };
+
+  const emitFixedPrefix = (secVal: number): string => {
+    if (state.lastEmittedFixed !== secVal) {
+      state.lastEmittedFixed = secVal;
+      state.lastEmittedDiv = null;
+      return `{#${formatCleanNum(secVal)}}`;
+    }
+    return '';
+  };
+
+  const recordSv = (rawSv: number): string => {
+    const svStr = formatNumericValue(rawSv, precision);
+    const svNum = Number(svStr);
+    if (Number.isFinite(svNum)) {
+      state.maxSvVal = Math.max(state.maxSvVal, svNum);
+      state.minSvVal = Math.min(state.minSvVal, svNum);
+    }
+    return svStr;
+  };
+
+  // Case 1: Pure freeze slot (no front or back pulse)
+  if (!hasFront && !hasBack) {
+    if (slot.fixedSlotSec !== null || slot.wholeNum === null || slot.wholeDen === null) {
+      let head = inlineBpmPrefix;
+      head +=
+        slot.fixedSlotSec !== null
+          ? emitFixedPrefix(slot.fixedSlotSec)
+          : emitDivPrefix(slot.rawDiv);
+      if (!state.svIsZero) {
+        head += svZeroTag;
+        state.svIsZero = true;
+      }
+      items.push(`${head}${slot.bodyContent},`);
+      return items;
+    }
+
+    // Rational `wNum / wDen`: emit cleanly as `wNum` slots of `{wDen}` (combining pairs of 2 when possible? Keep exact & readable!)
+    const wNum = slot.wholeNum;
+    const wDen = slot.wholeDen;
+    let rem = wNum;
+    let first = true;
+    // Decompose `wNum / wDen` greedily by powers-of-2 divisors of `wDen` for compact Simai output (e.g. 3/4 -> {2}, {4},)
+    const pieces: number[] = [];
+    let curDen = wDen;
+    let curUnit = 1;
+    // Collect power-of-2 factors of wDen
+    const availUnits: Array<{ unit: number; div: number }> = [{ unit: 1, div: wDen }];
+    while (curDen % 2 === 0 && curDen > 1) {
+      curDen /= 2;
+      curUnit *= 2;
+      availUnits.push({ unit: curUnit, div: curDen });
+    }
+    for (let u = availUnits.length - 1; u >= 0 && rem > 0; u--) {
+      while (rem >= availUnits[u].unit) {
+        pieces.push(availUnits[u].div);
+        rem -= availUnits[u].unit;
+      }
+    }
+    for (const d of pieces) {
+      let head = first ? inlineBpmPrefix : '';
+      head += emitDivPrefix(d);
+      if (!state.svIsZero) {
+        head += svZeroTag;
+        state.svIsZero = true;
+      }
+      items.push(`${head}${first ? slot.bodyContent : ''},`);
+      first = false;
+    }
+    return items;
+  }
+
+  // Case 2: Fixed-second or non-integer-div slot with front and/or back pulse
+  if (slot.fixedSlotSec !== null || slot.wholeNum === null || slot.wholeDen === null) {
+    const totalSec = slot.slotDurationSec;
+    const targetPulseSec = 240 / (slot.bpm * maxDiv);
+    const maxSinglePulse = totalSec * (hasFront && hasBack ? 0.25 : 0.5);
+    const pulseSec = Math.min(maxSinglePulse, targetPulseSec);
+    const freezeSec = Math.max(1e-6, totalSec - (hasFront ? pulseSec : 0) - (hasBack ? pulseSec : 0));
+
+    let bodyPlaced = false;
+    if (hasFront) {
+      const svStr = recordSv(frontJump / Math.max(1e-9, vEff * pulseSec));
+      items.push(
+        `${inlineBpmPrefix}${emitFixedPrefix(pulseSec)}${buildSvTag(targets, svStr)}${slot.bodyContent},`
+      );
+      bodyPlaced = true;
+      state.svIsZero = false;
+      state.pulseCount++;
+    }
+    if (freezeSec > 1e-6) {
+      const head = `${bodyPlaced ? '' : inlineBpmPrefix}${emitFixedPrefix(freezeSec)}${state.svIsZero ? '' : svZeroTag}`;
+      items.push(`${head}${bodyPlaced ? '' : slot.bodyContent},`);
+      bodyPlaced = true;
+      state.svIsZero = true;
+    }
+    if (hasBack) {
+      const svStr = recordSv(backJump / Math.max(1e-9, vEff * pulseSec));
+      items.push(`${bodyPlaced ? '' : inlineBpmPrefix}${emitFixedPrefix(pulseSec)}${buildSvTag(targets, svStr)},`);
+      state.svIsZero = false;
+      state.pulseCount++;
+    }
+    return items;
+  }
+
+  // Case 3: Exact rational `wNum / wDen` with leading and/or trailing binary-subdivision pulse
+  const wNum = slot.wholeNum;
+  const wDen = slot.wholeDen;
+  const minTicksNeeded = hasFront && hasBack ? 3 : 2;
+  let steps = 0;
+  let pow2 = 1;
+  while (wDen * pow2 * 2 <= maxDiv && steps < 14) {
+    pow2 *= 2;
+    steps++;
+  }
+  while (wNum * pow2 < minTicksNeeded && steps < 16) {
+    pow2 *= 2;
+    steps++;
+    if (wDen * pow2 > maxDiv) {
+      state.exceededMaxDivWarning = true;
+    }
+  }
+  const pulseDiv = wDen * pow2;
+  state.maxUsedPulseDiv = Math.max(state.maxUsedPulseDiv, pulseDiv);
+  const pulseDt = 240 / (slot.bpm * pulseDiv);
+
+  const totalTicks = wNum * pow2;
+  const frontTicks = hasFront ? 1 : 0;
+  const backTicks = hasBack ? 1 : 0;
+  const midTicks = totalTicks - frontTicks - backTicks;
+
+  // Decompose `midTicks / pulseDiv` into exact Simai `{div}` pieces (sum === midTicks / pulseDiv)
+  // Collect all power-of-2 multiples of base unit dividing `pulseDiv`:
+  // unit 2^j corresponds to div = pulseDiv / 2^j (valid integer whenever `pulseDiv % 2^j === 0`).
+  const midDivs: number[] = [];
+  if (midTicks > 0) {
+    const unitList: Array<{ unit: number; div: number }> = [];
+    let u = 1;
+    let d = pulseDiv;
+    unitList.push({ unit: u, div: d });
+    while (d % 2 === 0 && d > 1) {
+      d /= 2;
+      u *= 2;
+      unitList.push({ unit: u, div: d });
+    }
+    let rem = midTicks;
+    for (let idx = unitList.length - 1; idx >= 0 && rem > 0; idx--) {
+      while (rem >= unitList[idx].unit) {
+        midDivs.push(unitList[idx].div);
+        rem -= unitList[idx].unit;
+      }
+    }
+    // Classic AQ (back-only): descending duration (small div -> large div), e.g. {16},{32},{64},{128}
+    // Front-only (`k=0`): ascending duration (large div -> small div), e.g. {128}<SV*P>1,<SV*0>,{64},{32},{16}
+    // Both front & back (`custom`): descending duration fits smoothly between {pulseDiv} front and {pulseDiv} back
+    if (hasFront && !hasBack) {
+      midDivs.reverse();
+    }
+  }
+
+  let bodyPlaced = false;
+  if (hasFront) {
+    const svStr = recordSv(frontJump / Math.max(1e-9, vEff * pulseDt));
+    const head = `${inlineBpmPrefix}${emitDivPrefix(pulseDiv)}${buildSvTag(targets, svStr)}`;
+    items.push(`${head}${slot.bodyContent},`);
+    bodyPlaced = true;
+    state.svIsZero = false;
+    state.pulseCount++;
+  }
+
+  for (let m = 0; m < midDivs.length; m++) {
+    const d = midDivs[m];
+    const head = `${bodyPlaced ? '' : inlineBpmPrefix}${emitDivPrefix(d)}${state.svIsZero ? '' : svZeroTag}`;
+    items.push(`${head}${bodyPlaced ? '' : slot.bodyContent},`);
+    bodyPlaced = true;
+    state.svIsZero = true;
+  }
+
+  if (hasBack) {
+    const svStr = recordSv(backJump / Math.max(1e-9, vEff * pulseDt));
+    const head = `${bodyPlaced ? '' : inlineBpmPrefix}${emitDivPrefix(pulseDiv)}${buildSvTag(targets, svStr)}`;
+    items.push(`${head}${bodyPlaced ? '' : slot.bodyContent},`);
+    state.svIsZero = false;
+    state.pulseCount++;
+  }
+
+  return items;
+}
+
 export function convertChartToAqSv(
   cfg: AqConvertConfig,
   baseRingSpeed = 7.5
@@ -389,6 +1175,15 @@ export function convertChartToAqSv(
   const noteSpacing = Math.max(0.05, Math.min(8, Number(cfg.noteSpacing) || 0.9));
   const precision = Math.max(0, Math.min(6, Math.round(cfg.precision)));
   const vEff = toViewNoteSpeed(baseRingSpeed);
+
+  const distRatio =
+    cfg.nearestDistMode === 'zero'
+      ? 0
+      : cfg.nearestDistMode === 'custom'
+      ? Number.isFinite(cfg.nearestDistRatio)
+        ? cfg.nearestDistRatio
+        : 1
+      : 1;
 
   const makeErr = (msg: string): GenerationResult => ({
     ok: false,
@@ -434,36 +1229,84 @@ export function convertChartToAqSv(
     return makeErr('未识别到带逗号 `,` 的有效谱面拍位，请确认输入段落以逗号分隔');
   }
 
-  const noteCount = slots.filter((s) => s.hasNote).length;
-  const lastNoteSlotIdx = (() => {
-    for (let i = slots.length - 1; i >= 0; i--) {
-      if (slots[i].hasNote) return i;
-    }
-    return -1;
-  })();
+  const { workSlots, hasTrailingEndEvent, usedApproxTail } = buildAqWorkSlots(slots, cfg, maxDiv);
+  const noteCount = workSlots.filter((s) => s.hasNote).length;
 
-  // Pre-compute inter-note pulse gaps & median reference gap so proportional mode
-  // preserves exact musical spacing ratios AND produces zero difference when gaps are uniform.
-  const pulseGapBySlot = new Map<number, number>();
-  const pulseGaps: number[] = [];
-  let prevNoteTime = 0;
-  for (let i = 0; i < slots.length; i++) {
-    const slot = slots[i];
-    const nextHasNote = i + 1 < slots.length && slots[i + 1].hasNote;
-    const isLastNoteTrailingPulse = i === lastNoteSlotIdx && i === slots.length - 1;
-    if (nextHasNote || isLastNoteTrailingPulse) {
-      const gapSec = Math.max(1e-6, slot.endTime - prevNoteTime);
-      pulseGapBySlot.set(i, gapSec);
-      pulseGaps.push(gapSec);
-      prevNoteTime = slot.endTime;
+  // Locate all SV event slot indices (real notes + deduplicated Hold tail / Hold beat events)
+  const eventIndices: number[] = [];
+  for (let i = 0; i < workSlots.length; i++) {
+    if (workSlots[i].hasSvEvent) eventIndices.push(i);
+  }
+  const lastEventSlotIdx = eventIndices.length > 0 ? eventIndices[eventIndices.length - 1] : -1;
+  const includeFinalSlotPulse =
+    eventIndices.length > 0 &&
+    (hasTrailingEndEvent ||
+      (lastEventSlotIdx === workSlots.length - 1 && workSlots[lastEventSlotIdx].hasNote));
+
+  // Build ordered event intervals [startIdx, endIdx) for spacing & front/back jump allocation
+  interface EventInterval {
+    startIdx: number;
+    endIdx: number; // exclusive
+    gapSec: number;
+    isLeadingRest: boolean;
+  }
+  const intervals: EventInterval[] = [];
+  if (eventIndices.length > 0) {
+    if (eventIndices[0] > 0) {
+      intervals.push({
+        startIdx: 0,
+        endIdx: eventIndices[0],
+        gapSec: Math.max(1e-6, workSlots[eventIndices[0]].startTime - workSlots[0].startTime),
+        isLeadingRest: true,
+      });
+    }
+    for (let e = 0; e < eventIndices.length - 1; e++) {
+      const a = eventIndices[e];
+      const b = eventIndices[e + 1];
+      intervals.push({
+        startIdx: a,
+        endIdx: b,
+        gapSec: Math.max(1e-6, workSlots[b].startTime - workSlots[a].startTime),
+        isLeadingRest: false,
+      });
+    }
+    if (includeFinalSlotPulse) {
+      const a = lastEventSlotIdx;
+      const endT = workSlots[workSlots.length - 1].endTime;
+      intervals.push({
+        startIdx: a,
+        endIdx: workSlots.length,
+        gapSec: Math.max(1e-6, endT - workSlots[a].startTime),
+        isLeadingRest: false,
+      });
     }
   }
+
+  // Median gap for proportional mode (keeps identical spacing when all gaps are equal)
   const refGapSec = (() => {
-    if (pulseGaps.length === 0) return 0.25;
-    const sorted = [...pulseGaps].sort((a, b) => a - b);
+    const gaps = intervals.map((iv) => iv.gapSec);
+    if (gaps.length === 0) return 0.25;
+    const sorted = [...gaps].sort((a, b) => a - b);
     const mid = Math.floor(sorted.length / 2);
     return sorted.length % 2 === 1 ? sorted[mid] : 0.5 * (sorted[mid - 1] + sorted[mid]);
   })();
+
+  // Assign per-slot frontJump (at slot start) and backJump (at slot end)
+  const frontJumpBySlot = new Float64Array(workSlots.length);
+  const backJumpBySlot = new Float64Array(workSlots.length);
+  for (const iv of intervals) {
+    const jumpRadius =
+      cfg.spacingMode === 'proportional'
+        ? noteSpacing * (iv.gapSec / Math.max(1e-6, refGapSec))
+        : noteSpacing;
+    if (iv.isLeadingRest) {
+      // No preceding hit before the first event: only place trailing jump before first note
+      backJumpBySlot[iv.endIdx - 1] += distRatio * jumpRadius;
+    } else {
+      frontJumpBySlot[iv.startIdx] += (1 - distRatio) * jumpRadius;
+      backJumpBySlot[iv.endIdx - 1] += distRatio * jumpRadius;
+    }
+  }
 
   const svZeroTag = buildSvTag(cfg.targets, '0');
   const slotGroups: Array<{
@@ -471,21 +1314,20 @@ export function convertChartToAqSv(
     breakBefore: boolean;
     items: string[];
   }> = [];
-  let svIsZero = false;
-  let lastEmittedDiv: number | null = null;
-  let lastEmittedFixed: number | null = null;
-  let maxUsedPulseDiv = 0;
-  let maxSvVal = 0;
-  let minSvVal = Infinity;
-  let pulseCount = 0;
-  let exceededMaxDivWarning = false;
 
-  for (let i = 0; i < slots.length; i++) {
-    const slot = slots[i];
-    const nextHasNote = i + 1 < slots.length && slots[i + 1].hasNote;
-    const isLastNoteTrailingPulse = i === lastNoteSlotIdx && i === slots.length - 1;
-    const shouldPulse = nextHasNote || isLastNoteTrailingPulse;
+  const emitState = {
+    svIsZero: false,
+    lastEmittedDiv: null as number | null,
+    lastEmittedFixed: null as number | null,
+    maxUsedPulseDiv: 0,
+    maxSvVal: -Infinity,
+    minSvVal: Infinity,
+    pulseCount: 0,
+    exceededMaxDivWarning: false,
+  };
 
+  for (let i = 0; i < workSlots.length; i++) {
+    const slot = workSlots[i];
     let leadingBpmLine: string | null = null;
     let inlineBpmPrefix = '';
     if (slot.bpmPrefix.length > 0) {
@@ -495,102 +1337,21 @@ export function convertChartToAqSv(
         inlineBpmPrefix = slot.bpmPrefix.join('');
       }
     }
-    const breakBefore =
-      i > 0 && (cfg.wrapPerNote ? slot.hasNote : slot.hadNewlineBefore);
-    const items: string[] = [];
+    const breakBefore = i > 0 && (cfg.wrapPerNote ? slot.hasNote : slot.hadNewlineBefore);
 
-    if (!shouldPulse) {
-      // Keep frozen without emitting a redundant mid-rest teleport pulse
-      let head = inlineBpmPrefix;
-      if (slot.fixedSlotSec !== null) {
-        if (lastEmittedFixed !== slot.fixedSlotSec) {
-          head += `{#${formatCleanNum(slot.fixedSlotSec)}}`;
-          lastEmittedFixed = slot.fixedSlotSec;
-          lastEmittedDiv = null;
-        }
-      } else if (lastEmittedDiv !== slot.div || lastEmittedFixed !== null) {
-        head += `{${formatCleanNum(slot.div)}}`;
-        lastEmittedDiv = slot.div;
-        lastEmittedFixed = null;
-      }
-      if (!svIsZero) {
-        head += svZeroTag;
-        svIsZero = true;
-      }
-      items.push(`${head}${slot.bodyContent},`);
-      slotGroups.push({ leadingBpmLine, breakBefore, items });
-      continue;
-    }
+    const items = emitAqWorkSlotItems({
+      slot,
+      inlineBpmPrefix,
+      frontJump: frontJumpBySlot[i],
+      backJump: backJumpBySlot[i],
+      maxDiv,
+      vEff,
+      precision,
+      targets: cfg.targets,
+      svZeroTag,
+      state: emitState,
+    });
 
-    // Per-hit jump distance Δr: uniform AQ spacing or median-normalized musical ratio
-    const gapSec = pulseGapBySlot.get(i) ?? slot.slotDurationSec;
-    const jumpRadius =
-      cfg.spacingMode === 'proportional'
-        ? noteSpacing * (gapSec / Math.max(1e-6, refGapSec))
-        : noteSpacing;
-
-    if (slot.fixedSlotSec !== null) {
-      const targetPulseSec = 240 / (slot.bpm * maxDiv);
-      const pulseSec = Math.min(slot.fixedSlotSec * 0.5, targetPulseSec);
-      const freezeSec = Math.max(1e-6, slot.fixedSlotSec - pulseSec);
-      const rawSv = jumpRadius / Math.max(1e-9, vEff * pulseSec);
-      const svStr = formatNumericValue(rawSv, precision);
-      const svNum = Number(svStr);
-      if (Number.isFinite(svNum)) {
-        maxSvVal = Math.max(maxSvVal, svNum);
-        minSvVal = Math.min(minSvVal, svNum);
-      }
-      items.push(
-        `${inlineBpmPrefix}{#${formatCleanNum(freezeSec)}}${svIsZero ? '' : svZeroTag}${slot.bodyContent},`
-      );
-      items.push(`{#${formatCleanNum(pulseSec)}}${buildSvTag(cfg.targets, svStr)},`);
-      lastEmittedFixed = pulseSec;
-      lastEmittedDiv = null;
-      svIsZero = false;
-      pulseCount++;
-      slotGroups.push({ leadingBpmLine, breakBefore, items });
-      continue;
-    }
-
-    // Binary subdivision: 1/D = 1/(2D) + 1/(4D) + ... + 1/(2^k·D) + 1/(2^k·D)
-    const D = slot.div;
-    let steps = 0;
-    let pulseDiv = D;
-    while (pulseDiv * 2 <= maxDiv && steps < 14) {
-      pulseDiv *= 2;
-      steps++;
-    }
-    if (steps === 0) {
-      pulseDiv = D * 2;
-      steps = 1;
-      exceededMaxDivWarning = true;
-    }
-    maxUsedPulseDiv = Math.max(maxUsedPulseDiv, pulseDiv);
-
-    const pulseDt = 240 / (slot.bpm * pulseDiv);
-    const rawSv = jumpRadius / Math.max(1e-9, vEff * pulseDt);
-    const svStr = formatNumericValue(rawSv, precision);
-    const svNum = Number(svStr);
-    if (Number.isFinite(svNum)) {
-      maxSvVal = Math.max(maxSvVal, svNum);
-      minSvVal = Math.min(minSvVal, svNum);
-    }
-
-    // Emit freeze halving sequence `{2D}<SV*0>body,{4D},...,{2^k·D},<SV*V>,`
-    let curD = D * 2;
-    items.push(
-      `${inlineBpmPrefix}{${formatCleanNum(curD)}}${svIsZero ? '' : svZeroTag}${slot.bodyContent},`
-    );
-    for (let s = 2; s <= steps; s++) {
-      curD *= 2;
-      items.push(`{${formatCleanNum(curD)}},`);
-    }
-    items.push(`${buildSvTag(cfg.targets, svStr)},`);
-
-    lastEmittedDiv = pulseDiv;
-    lastEmittedFixed = null;
-    svIsZero = false;
-    pulseCount++;
     slotGroups.push({ leadingBpmLine, breakBefore, items });
   }
 
@@ -664,11 +1425,19 @@ export function convertChartToAqSv(
   const outputText = finalLines.join('\n');
 
   const alphaOutputReport = analyzeAlphaOutput(outputText);
-  if (exceededMaxDivWarning) {
+  if (emitState.exceededMaxDivWarning) {
     alphaOutputReport.issues.unshift({
       severity: 'warning',
       code: 'syntax',
       message: `原始谱面中存在大于最大分音 (${maxDiv}) 一半的分音，已自动倍频以保证瞬移脉冲生效`,
+    });
+    alphaOutputReport.hasWarnings = true;
+  }
+  if (usedApproxTail) {
+    alphaOutputReport.issues.unshift({
+      severity: 'warning',
+      code: 'syntax',
+      message: `部分 Hold 时长或星星启动拍无法在最大分音 (${maxDiv}) 内整除，已向下近似至对应时刻前最近拍位以保持音符时机准确`,
     });
     alphaOutputReport.hasWarnings = true;
   }
@@ -682,11 +1451,11 @@ export function convertChartToAqSv(
   }
 
   const svLabel =
-    pulseCount === 0
+    emitState.pulseCount === 0 || !Number.isFinite(emitState.maxSvVal)
       ? '无脉冲'
-      : Math.abs(maxSvVal - minSvVal) < 1e-3
-      ? `SV ${formatNumericValue(maxSvVal, precision)}`
-      : `SV ${formatNumericValue(minSvVal, precision)}~${formatNumericValue(maxSvVal, precision)}`;
+      : Math.abs(emitState.maxSvVal - emitState.minSvVal) < 1e-3
+      ? `SV ${formatNumericValue(emitState.maxSvVal, precision)}`
+      : `SV ${formatNumericValue(emitState.minSvVal, precision)}~${formatNumericValue(emitState.maxSvVal, precision)}`;
 
   return {
     ok: true,
@@ -695,12 +1464,12 @@ export function convertChartToAqSv(
     outputText,
     renderedChunks: outChunks,
     samples: [],
-    sampleCount: slots.length,
+    sampleCount: workSlots.length,
     precision,
     charCount: outputText.length,
     validations: [
-      { label: `音符: ${noteCount} 个 · 脉冲: ${pulseCount} 次`, passed: true },
-      { label: `瞬移: ${svLabel} (≤{${maxUsedPulseDiv || maxDiv}})`, passed: true },
+      { label: `音符: ${noteCount} 个 · 脉冲: ${emitState.pulseCount} 次`, passed: true },
+      { label: `瞬移: ${svLabel} (≤{${emitState.maxUsedPulseDiv || maxDiv}})`, passed: true },
       { label: `间距 ${formatCleanNum(noteSpacing)}`, passed: true },
     ],
     hasOutOfBounds: false,

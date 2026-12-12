@@ -106,6 +106,11 @@ interface CompactAqDelta {
   md?: number;
   sp?: number;
   sm?: 1;
+  nd?: 1 | 2;
+  nr?: number;
+  ht?: 0;
+  hb?: number;
+  ss?: 1;
   p?: number;
   tg?: number;
   rs?: 1;
@@ -442,6 +447,14 @@ function encodeAqDelta(aq: AqConvertConfig): CompactAqDelta | undefined {
   if (Math.round(aq.maxDiv) !== def.maxDiv) d.md = Math.round(aq.maxDiv);
   if (Math.abs(aq.noteSpacing - def.noteSpacing) > 1e-6) d.sp = round4(aq.noteSpacing);
   if (aq.spacingMode === 'proportional') d.sm = 1;
+  if (aq.nearestDistMode === 'zero') d.nd = 1;
+  else if (aq.nearestDistMode === 'custom') d.nd = 2;
+  if (aq.nearestDistMode === 'custom' && Math.abs(aq.nearestDistRatio - def.nearestDistRatio) > 1e-6) {
+    d.nr = round4(aq.nearestDistRatio);
+  }
+  if (!aq.applySvAtHoldTail) d.ht = 0;
+  if (aq.holdAdvanceBeatsPerMeasure > 0) d.hb = round4(aq.holdAdvanceBeatsPerMeasure);
+  if (aq.applySvAtSlideStart) d.ss = 1;
   if (Math.round(aq.precision) !== def.precision) d.p = Math.round(aq.precision);
   const tgMask = encodeTargetsMask(aq.targets);
   if (tgMask > 0) d.tg = tgMask;
@@ -473,6 +486,13 @@ function decodeAqDelta(raw: unknown): AqConvertConfig {
         ? Math.max(0.05, Math.min(8, d.sp))
         : base.noteSpacing,
     spacingMode: d.sm === 1 ? 'proportional' : 'uniform',
+    nearestDistMode: d.nd === 1 ? 'zero' : d.nd === 2 ? 'custom' : 'unchanged',
+    nearestDistRatio:
+      typeof d.nr === 'number' && Number.isFinite(d.nr) ? d.nr : base.nearestDistRatio,
+    applySvAtHoldTail: d.ht !== 0,
+    holdAdvanceBeatsPerMeasure:
+      typeof d.hb === 'number' && Number.isFinite(d.hb) && d.hb > 0 ? d.hb : 0,
+    applySvAtSlideStart: d.ss === 1,
     precision:
       typeof d.p === 'number' && Number.isFinite(d.p)
         ? Math.max(0, Math.min(6, Math.round(d.p)))
