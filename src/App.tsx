@@ -69,6 +69,14 @@ import {
   createDefaultAqConvertConfig,
 } from './core/aqConverter';
 import {
+  ChartOrganizeConfig,
+  areChartOrganizeConfigsEqual,
+  cloneChartOrganizeConfig,
+  createDefaultChartOrganizeConfig,
+  describeOrganizeAction,
+  runChartOrganize,
+} from './core/chartOrganizer';
+import {
   AppExportState,
   exportAppStateCode,
 } from './core/configCodec';
@@ -134,6 +142,11 @@ export const App: React.FC = () => {
   );
   const aqConfigRef = useRef<AqConvertConfig>(aqConfig);
   aqConfigRef.current = aqConfig;
+  const [organizeConfig, setOrganizeConfig] = useState<ChartOrganizeConfig>(() =>
+    createDefaultChartOrganizeConfig()
+  );
+  const organizeConfigRef = useRef<ChartOrganizeConfig>(organizeConfig);
+  organizeConfigRef.current = organizeConfig;
   const [baseRingSpeed, setBaseRingSpeed] = useState<number>(7.5);
   const baseRingSpeedRef = useRef<number>(7.5);
   baseRingSpeedRef.current = baseRingSpeed;
@@ -153,6 +166,10 @@ export const App: React.FC = () => {
     () => convertChartToAqSv(aqConfig, baseRingSpeed),
     [aqConfig, baseRingSpeed]
   );
+  const organizeResult = useMemo(
+    () => runChartOrganize(organizeConfig),
+    [organizeConfig]
+  );
   const quickDurRes = useMemo(
     () => resolveQuickDuration(quickConfig.durationExpr, quickConfig.bpm, quickConfig.div),
     [quickConfig.durationExpr, quickConfig.bpm, quickConfig.div]
@@ -160,7 +177,14 @@ export const App: React.FC = () => {
   const isQuickActive = workspaceMode === 'quick' && config.alphaMode;
   const isQuickPosActive = isQuickActive && quickSubFeature === 'note_position';
   const isAqActive = isQuickActive && quickSubFeature === 'aq_sv';
-  const result = isAqActive ? aqResult : isQuickPosActive ? quickResult : templateResult;
+  const isOrganizeActive = isQuickActive && quickSubFeature === 'chart_organize';
+  const result = isAqActive
+    ? aqResult
+    : isOrganizeActive
+    ? organizeResult
+    : isQuickPosActive
+    ? quickResult
+    : templateResult;
   const activeAlphaUi = config.alphaMode;
 
   const [editableOutput, setEditableOutput] = useState<string>(() => result.outputText);
@@ -605,6 +629,10 @@ export const App: React.FC = () => {
     setAqConfig((prev) => ({ ...prev, ...patch }));
   }, []);
 
+  const handleOrganizeChange = useCallback((patch: Partial<ChartOrganizeConfig>) => {
+    setOrganizeConfig((prev) => ({ ...prev, ...patch }));
+  }, []);
+
   const handleQuickSubFeatureChange = useCallback((next: QuickSubFeature) => {
     quickSubFeatureRef.current = next;
     setQuickSubFeature(next);
@@ -747,6 +775,7 @@ export const App: React.FC = () => {
       quickSubFeature: quickSubFeatureRef.current,
       quickConfig: quickConfigRef.current,
       aqConfig: aqConfigRef.current,
+      organizeConfig: organizeConfigRef.current,
       playbackBpm: playbackBpmRef.current,
       playbackDiv: playbackDivRef.current,
       baseRingSpeed: baseRingSpeedRef.current,
@@ -766,6 +795,7 @@ export const App: React.FC = () => {
     setConfig(next.config);
     setQuickConfig(next.quickConfig);
     setAqConfig(next.aqConfig);
+    setOrganizeConfig(next.organizeConfig);
     setPlaybackBpm(next.playbackBpm);
     setPlaybackDiv(next.playbackDiv);
     setBaseRingSpeed(next.baseRingSpeed);
@@ -777,6 +807,8 @@ export const App: React.FC = () => {
       next.workspaceMode === 'quick' && next.config.alphaMode
         ? next.quickSubFeature === 'aq_sv'
           ? convertChartToAqSv(next.aqConfig, next.baseRingSpeed).outputText
+          : next.quickSubFeature === 'chart_organize'
+          ? runChartOrganize(next.organizeConfig).outputText
           : generateQuickPositionResult(next.quickConfig, next.baseRingSpeed).outputText
         : generateText(next.config).outputText;
     setEditableOutput(importedOutput);
@@ -792,6 +824,75 @@ export const App: React.FC = () => {
     playGenerate();
 
     if (workspaceModeRef.current === 'quick' && configRef.current.alphaMode) {
+      if (quickSubFeatureRef.current === 'chart_organize') {
+        const curOrg = organizeConfigRef.current;
+        const nextRes = runChartOrganize(curOrg);
+        autoRefreshOutputRef.current = true;
+        setAutoRefreshOutput(true);
+        setEditableOutput(nextRes.outputText);
+        setSelectedSlotIndex(null);
+        setOutputFlash((n) => n + 1);
+        setPulseGenerate(true);
+        setTimeout(() => setPulseGenerate(false), 260);
+
+        const hasError = !nextRes.ok || !nextRes.allValid || Boolean(nextRes.alphaOutputReport?.hasErrors);
+        const hasWarn = Boolean(nextRes.alphaOutputReport?.hasWarnings);
+        const status: HistoryEntryStatus = hasError ? 'error' : hasWarn ? 'warn' : 'ok';
+        const firstWarn = nextRes.alphaOutputReport?.issues.find((i) => i.severity === 'warning')?.message;
+        const statusTitle = hasError
+          ? nextRes.errorMessage ?? '整理失败'
+          : hasWarn
+          ? firstWarn ?? '存在警告'
+          : '整理完成';
+        const charCount = nextRes.outputText.length;
+        const summary = `整理谱面 · ${describeOrganizeAction(curOrg)} · ${charCount}字`;
+
+        const latest = historyRef.current[0];
+        if (
+          latest &&
+          latest.workspaceMode === 'quick' &&
+          latest.quickSubFeature === 'chart_organize' &&
+          latest.organizeConfig &&
+          areChartOrganizeConfigsEqual(curOrg, latest.organizeConfig)
+        ) {
+          const updatedEntry: HistoryEntry = {
+            ...latest,
+            timestamp: formatNowTime(),
+            summary,
+            charCount,
+            status,
+            statusTitle,
+            outputText: nextRes.outputText || nextRes.errorMessage || '（空结果）',
+            organizeConfig: cloneChartOrganizeConfig(curOrg),
+            seedRefreshCount: (latest.seedRefreshCount ?? 0) + 1,
+          };
+          setHistory((prev) =>
+            prev.length > 0 ? [updatedEntry, ...prev.slice(1)] : [updatedEntry]
+          );
+          setActiveHistoryId(latest.id);
+          setHistoryRefreshSignal({ id: latest.id, tick: Date.now() });
+          return;
+        }
+
+        const id = `hist_${Date.now()}_${historySeq++}`;
+        const entry: HistoryEntry = {
+          id,
+          timestamp: formatNowTime(),
+          summary,
+          charCount,
+          status,
+          statusTitle,
+          outputText: nextRes.outputText || nextRes.errorMessage || '（空结果）',
+          config: cloneConfig(configRef.current),
+          workspaceMode: 'quick',
+          quickSubFeature: 'chart_organize',
+          organizeConfig: cloneChartOrganizeConfig(curOrg),
+        };
+        setHistory((prev) => [entry, ...prev].slice(0, 50));
+        setActiveHistoryId(id);
+        return;
+      }
+
       if (quickSubFeatureRef.current === 'aq_sv') {
         const curAq = aqConfigRef.current;
         const curHs = baseRingSpeedRef.current;
@@ -897,7 +998,7 @@ export const App: React.FC = () => {
       if (
         latest &&
         latest.workspaceMode === 'quick' &&
-        latest.quickSubFeature !== 'aq_sv' &&
+        latest.quickSubFeature === 'note_position' &&
         latest.quickConfig &&
         areQuickPositionConfigsEqualIgnoringSeed(
           nextQ,
@@ -1058,7 +1159,15 @@ export const App: React.FC = () => {
     playRestore();
     autoRefreshOutputRef.current = true;
     setAutoRefreshOutput(true);
-    if (entry.workspaceMode === 'quick' && entry.quickSubFeature === 'aq_sv' && entry.aqConfig) {
+    if (entry.workspaceMode === 'quick' && entry.quickSubFeature === 'chart_organize' && entry.organizeConfig) {
+      workspaceModeRef.current = 'quick';
+      quickSubFeatureRef.current = 'chart_organize';
+      setWorkspaceMode('quick');
+      setQuickSubFeature('chart_organize');
+      setConfig((prev) => ({ ...prev, alphaMode: true }));
+      setOrganizeConfig(cloneChartOrganizeConfig(entry.organizeConfig));
+      setSelectedSlotIndex(null);
+    } else if (entry.workspaceMode === 'quick' && entry.quickSubFeature === 'aq_sv' && entry.aqConfig) {
       workspaceModeRef.current = 'quick';
       quickSubFeatureRef.current = 'aq_sv';
       setWorkspaceMode('quick');
@@ -1190,6 +1299,7 @@ export const App: React.FC = () => {
             config={config}
             quickConfig={quickConfig}
             aqConfig={aqConfig}
+            organizeConfig={organizeConfig}
             baseRingSpeed={baseRingSpeed}
             formulaErrors={result.formulaErrors}
             alphaTemplateReport={
@@ -1201,6 +1311,7 @@ export const App: React.FC = () => {
             onQuickChange={handleQuickChange}
             onQuickChannelChange={handleQuickChannelChange}
             onAqChange={handleAqChange}
+            onOrganizeChange={handleOrganizeChange}
             onChange={handleConfigChange}
             onToggleAlphaMode={handleToggleAlphaMode}
             onAddVariable={handleAddVariable}
@@ -1231,7 +1342,7 @@ export const App: React.FC = () => {
         </div>
 
         <div className="right-stack">
-          {!isAqActive && (
+          {!isAqActive && !isOrganizeActive && (
           <CurveCard
             config={effectiveCurveConfig}
             samples={result.samples}

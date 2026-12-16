@@ -1,5 +1,5 @@
 import React, { useMemo } from 'react';
-import { AlertTriangle, Check, ChevronDown, RotateCcw, Sparkles, Wand2, Zap } from 'lucide-react';
+import { AlertTriangle, AlignLeft, Check, ChevronDown, RotateCcw, Sparkles, Wand2, Zap } from 'lucide-react';
 import {
   EASING_GROUPS,
   EASING_MAP,
@@ -20,9 +20,11 @@ import {
   toggleQuickTarget,
 } from '../core/quickGen';
 import { AqConvertConfig } from '../core/aqConverter';
+import { ChartOrganizeConfig } from '../core/chartOrganizer';
 import { UI_TEXT } from '../config/uiText';
 import { playTap, playToggle } from '../utils/sound';
 import { AqConfigSection } from './AqConfigSection';
+import { ChartOrganizeSection } from './ChartOrganizeSection';
 import { FormulaEditor } from './FormulaEditor';
 import { NumericInput } from './NumericInput';
 
@@ -30,6 +32,7 @@ interface QuickConfigSectionProps {
   quickSubFeature: QuickSubFeature;
   quickConfig: QuickPositionConfig;
   aqConfig: AqConvertConfig;
+  organizeConfig: ChartOrganizeConfig;
   baseRingSpeed: number;
   formulaErrors: Record<string, string>;
   pulseGenerate: boolean;
@@ -37,6 +40,7 @@ interface QuickConfigSectionProps {
   onQuickChange: (patch: Partial<QuickPositionConfig>) => void;
   onQuickChannelChange: (patch: Partial<CurveChannelConfig>) => void;
   onAqChange: (patch: Partial<AqConvertConfig>) => void;
+  onOrganizeChange: (patch: Partial<ChartOrganizeConfig>) => void;
   onGenerate: () => void;
 }
 
@@ -48,6 +52,7 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
   quickSubFeature,
   quickConfig,
   aqConfig,
+  organizeConfig,
   baseRingSpeed,
   formulaErrors,
   pulseGenerate,
@@ -55,6 +60,7 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
   onQuickChange,
   onQuickChannelChange,
   onAqChange,
+  onOrganizeChange,
   onGenerate,
 }) => {
   const ch = quickConfig.channel;
@@ -133,6 +139,19 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
           <Zap size={11} />
           <span>一键转换成aq变速</span>
         </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={quickSubFeature === 'chart_organize'}
+          className={`quick-subfeature-pill org-pill ${quickSubFeature === 'chart_organize' ? 'active' : ''}`}
+          onClick={() => {
+            if (quickSubFeature !== 'chart_organize') playTap();
+            onQuickSubFeatureChange('chart_organize');
+          }}
+        >
+          <AlignLeft size={11} />
+          <span>一键整理谱面</span>
+        </button>
         {quickSubFeature === 'note_position' && (
           <button
             type="button"
@@ -155,6 +174,13 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
           baseRingSpeed={baseRingSpeed}
           pulseGenerate={pulseGenerate}
           onAqChange={onAqChange}
+          onGenerate={onGenerate}
+        />
+      ) : quickSubFeature === 'chart_organize' ? (
+        <ChartOrganizeSection
+          organizeConfig={organizeConfig}
+          pulseGenerate={pulseGenerate}
+          onOrganizeChange={onOrganizeChange}
           onGenerate={onGenerate}
         />
       ) : (

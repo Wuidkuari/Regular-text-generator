@@ -766,11 +766,12 @@ function parseNoteTokenIntoList(
     return;
   }
 
-  // Touch / TouchHold `A1`, `C1h[8:1]`, `B4f`
-  const touchM = clean.match(/^([ABDE][1-8]|C[12]?)(?:[fh]|\[[^\]]+\])*$/);
+  // Touch / TouchHold / TouchMine `A1`, `C1h[8:1]`, `B4f`, `B1m`
+  const touchM = clean.match(/^([ABDE][1-8]|C[12]?)(?:[fhm]|\[[^\]]+\])*$/);
   if (touchM) {
     const sensor = touchM[1];
     const isHold = clean.includes('h') && clean.includes('[');
+    const isTouchMine = clean.includes('m');
     const durM = clean.match(/\[([^\]]+)\]/);
     const dur = isHold && durM ? parseDurationSeconds(durM[1], bpm) : 0;
     notes.push({
@@ -778,7 +779,9 @@ function parseNoteTokenIntoList(
       index: notes.length,
       slotIndex,
       rawText: trimmed,
-      displayLabel: `${isHold ? 'TouchHold' : 'Touch'} · ${sensor}`,
+      displayLabel: isTouchMine
+        ? `地雷 · ${sensor}m`
+        : `${isHold ? 'TouchHold' : 'Touch'} · ${sensor}`,
       kind: isHold ? 'touchhold' : 'touch',
       buttonLabel: sensor,
       charStart: absStart,
@@ -792,20 +795,21 @@ function parseNoteTokenIntoList(
       isBreak: false,
       isEach: slotHasMultipleNotes,
       isEx: false,
-      isMine: false,
+      isMine: isTouchMine,
       isFake: false,
     });
     return;
   }
 
   // Ring Button Note: Tap / Hold / Star (Slide head), including D-zone `1d`..`8d`
-  const btnM = clean.match(/^([1-8])([bxhf$!?@md]*)(?:\[([^\]]+)\])?(.*)$/);
+  // Modifiers (b/x/h/f/$/!/?/@/m/d) may appear before and/or after [duration] (e.g. 1hb[1:1] or 1h[1:1]b)
+  const btnM = clean.match(/^([1-8])([bxhf$!?@md]*)(?:\[([^\]]+)\]([bxhf$!?@md]*))?(.*)$/);
   if (!btnM) return;
 
   const btn = btnM[1];
-  const mods = btnM[2] ?? '';
+  const mods = (btnM[2] ?? '') + (btnM[4] ?? '');
   const firstBracket = btnM[3] ?? '';
-  const tail = btnM[4] ?? '';
+  const tail = btnM[5] ?? '';
   const hasSlidePath = /^(?:pp|qq|[-^v<>pqszVw])/.test(tail);
   const isBreak = mods.includes('b');
   const isEx = mods.includes('x');

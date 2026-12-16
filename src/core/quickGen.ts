@@ -29,7 +29,7 @@ import { analyzeAlphaOutput } from './alphaSyntax';
 import { compileMathExpression, generateRandomSeed } from './mathExpr';
 
 export type AppWorkspaceMode = 'template' | 'quick';
-export type QuickSubFeature = 'note_position' | 'aq_sv';
+export type QuickSubFeature = 'note_position' | 'aq_sv' | 'chart_organize';
 export type QuickNoteTarget = 'tap' | 'hold' | 'star' | 'break' | 'each' | 'mine';
 
 export const QUICK_NOTE_TARGETS: ReadonlyArray<{

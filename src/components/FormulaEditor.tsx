@@ -170,7 +170,7 @@ function analyzeRandAtCaret(src: string, pos: number): RandCaretContext | null {
   const completedArgs = argSlices;
   const inBrackets = bDepth > 0;
 
-  // Determine already-used parameter keys from previous arguments
+  // Determine already-used parameter keys from previous arguments (empty commas skip positional slots without marking them used!)
   const usedKeys = new Set<RandParamKey>();
   let posCursor = 0;
   for (const raw of completedArgs) {
@@ -179,7 +179,9 @@ function analyzeRandAtCaret(src: string, pos: number): RandCaretContext | null {
     if (eqM && RAND_KW_SET.has(eqM[1].toLowerCase())) {
       usedKeys.add(eqM[1].toLowerCase() as RandParamKey);
     } else if (posCursor < RAND_PARAM_KEYS.length) {
-      usedKeys.add(RAND_PARAM_KEYS[posCursor]);
+      if (t !== '') {
+        usedKeys.add(RAND_PARAM_KEYS[posCursor]);
+      }
       posCursor++;
     }
   }
@@ -193,25 +195,30 @@ function analyzeRandAtCaret(src: string, pos: number): RandCaretContext | null {
     const activeIndex = specIdx >= 0 ? specIdx : Math.min(posCursor, RAND_PARAM_SPECS.length - 1);
     const activeSpec = RAND_PARAM_SPECS[activeIndex];
     const rhsTrim = eqMatch[2].trim();
-    // If user typed `range=` with nothing after `=`, Tab can still complete `[]`!
-    const canFillBrackets = activeSpec.key === 'range' && !inBrackets && rhsTrim === '';
+    // If user typed `domain=` or `range=` with nothing after `=`, Tab completes `[]`!
+    const canFillBrackets = Boolean(activeSpec.isBracketed) && !inBrackets && rhsTrim === '';
     return {
       activeSpec,
       activeIndex,
       hasEq: true,
       inBrackets,
       prefixLen: 0,
-      tabTarget: canFillBrackets ? 'range' : null,
+      tabTarget: canFillBrackets ? activeSpec.key : null,
       tabPreview: canFillBrackets ? '[]' : null,
     };
   }
 
-  // No '=' yet in current argument: check if typing inside positional `[...]` for range
+  // No '=' yet in current argument: check if typing inside positional `[...]` for domain or range
   if (inBrackets) {
-    const rangeIdx = RAND_PARAM_SPECS.findIndex((s) => s.key === 'range');
+    const curPosKey = posCursor < RAND_PARAM_KEYS.length ? RAND_PARAM_KEYS[posCursor] : 'range';
+    const bracketKey: RandParamKey = curPosKey === 'domain' || curPosKey === 'range' ? curPosKey : 'domain';
+    const bracketIdx = Math.max(
+      0,
+      RAND_PARAM_SPECS.findIndex((s) => s.key === bracketKey)
+    );
     return {
-      activeSpec: RAND_PARAM_SPECS[rangeIdx],
-      activeIndex: rangeIdx,
+      activeSpec: RAND_PARAM_SPECS[bracketIdx],
+      activeIndex: bracketIdx,
       hasEq: false,
       inBrackets: true,
       prefixLen: 0,
@@ -226,7 +233,7 @@ function analyzeRandAtCaret(src: string, pos: number): RandCaretContext | null {
       ? RAND_PARAM_KEYS[posCursor]
       : RAND_PARAM_KEYS.find((k) => !usedKeys.has(k)) ?? null;
 
-  // Check if user has typed an identifier prefix (e.g. `r` -> `range`, `f` -> `freq`)
+  // Check if user has typed an identifier prefix (e.g. `d` -> `domain`, `r` -> `range`, `f` -> `freq`)
   const identOnlyMatch = trimmedCur.match(/^([a-zA-Z_][a-zA-Z0-9_]*)$/);
   let tabTarget: RandParamKey | null = null;
   let prefixLen = 0;
@@ -246,15 +253,16 @@ function analyzeRandAtCaret(src: string, pos: number): RandCaretContext | null {
     }
   }
 
-  const effectiveKey = tabTarget ?? defaultKey ?? 'id';
+  const effectiveKey = tabTarget ?? defaultKey ?? 'range';
   const activeIndex = Math.max(
     0,
     RAND_PARAM_SPECS.findIndex((s) => s.key === effectiveKey)
   );
   const activeSpec = RAND_PARAM_SPECS[activeIndex];
+  const targetSpec = tabTarget ? RAND_PARAM_SPECS.find((s) => s.key === tabTarget) : null;
   const tabPreview = tabTarget
-    ? tabTarget === 'range'
-      ? 'range=[]'
+    ? targetSpec?.isBracketed
+      ? `${tabTarget}=[]`
       : `${tabTarget}=`
     : null;
 
@@ -436,8 +444,9 @@ export const FormulaEditor: React.FC<FormulaEditorProps> = ({
     let caretDelta = 0;
     let consumeAfter = 0;
 
-    if (ctx.hasEq && ctx.tabTarget === 'range') {
-      // User already typed `range=` -> complete `[]` and place caret inside
+    const isBracketKey = ctx.tabTarget === 'domain' || ctx.tabTarget === 'range';
+    if (ctx.hasEq && isBracketKey) {
+      // User already typed `domain=` or `range=` -> complete `[]` and place caret inside
       if (afterText.startsWith('[]')) {
         caretDelta = 1;
         insertText = '';
@@ -445,14 +454,14 @@ export const FormulaEditor: React.FC<FormulaEditorProps> = ({
         insertText = '[]';
         caretDelta = 1;
       }
-    } else if (ctx.tabTarget === 'range') {
+    } else if (isBracketKey) {
       if (afterText.startsWith('=[]')) {
         consumeAfter = 3;
       } else if (afterText.startsWith('=')) {
         consumeAfter = 1;
       }
-      insertText = 'range=[]';
-      caretDelta = 'range=['.length; // caret inside empty brackets: range=[|]
+      insertText = `${ctx.tabTarget}=[]`;
+      caretDelta = `${ctx.tabTarget}=[`.length; // caret inside empty brackets: domain=[|] / range=[|]
     } else {
       if (afterText.startsWith('=')) {
         consumeAfter = 1;

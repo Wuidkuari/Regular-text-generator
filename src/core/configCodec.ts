@@ -32,6 +32,11 @@ import {
   AqConvertConfig,
   createDefaultAqConvertConfig,
 } from './aqConverter';
+import {
+  ChartOrganizeAction,
+  ChartOrganizeConfig,
+  createDefaultChartOrganizeConfig,
+} from './chartOrganizer';
 
 export interface AppExportState {
   config: GeneratorConfig;
@@ -39,6 +44,7 @@ export interface AppExportState {
   quickSubFeature: QuickSubFeature;
   quickConfig: QuickPositionConfig;
   aqConfig: AqConvertConfig;
+  organizeConfig: ChartOrganizeConfig;
   playbackBpm: number;
   playbackDiv: number;
   baseRingSpeed: number;
@@ -111,10 +117,26 @@ interface CompactAqDelta {
   ht?: 0;
   hb?: number;
   ss?: 1;
+  sb?: number;
+  snf?: 1;
+  sne?: 0;
   p?: number;
   tg?: number;
   rs?: 1;
   wpn?: 1;
+  wc?: number;
+  wp?: 0;
+}
+
+interface CompactOrganizeDelta {
+  src?: string;
+  act?: ChartOrganizeAction;
+  sc?: 'all' | 'selected';
+  cmds?: string[];
+  tg?: string[];
+  md?: 0;
+  wm?: 1;
+  w?: number;
   wc?: number;
   wp?: 0;
 }
@@ -127,8 +149,8 @@ interface CompactPayloadV2 {
   al?: 1;
   /** Workspace mode: 1 = quick ("写谱妙妙工具") */
   m?: 1;
-  /** Quick sub-feature: 1 = aq_sv ("一键转换成aq变速") */
-  qs?: 1;
+  /** Quick sub-feature: 1 = aq_sv, 2 = chart_organize */
+  qs?: 1 | 2;
   cl?: 0;
   n?: number;
   p?: number;
@@ -146,6 +168,8 @@ interface CompactPayloadV2 {
   q?: CompactQuickDelta;
   /** AQ SV Converter ("一键转换成aq变速") non-default diff */
   aq?: CompactAqDelta;
+  /** Chart Organizer ("一键整理谱面") non-default diff */
+  org?: CompactOrganizeDelta;
   /** Scattered page parameters (omitted when default) */
   pb?: number;
   pd?: number;
@@ -455,6 +479,9 @@ function encodeAqDelta(aq: AqConvertConfig): CompactAqDelta | undefined {
   if (!aq.applySvAtHoldTail) d.ht = 0;
   if (aq.holdAdvanceBeatsPerMeasure > 0) d.hb = round4(aq.holdAdvanceBeatsPerMeasure);
   if (aq.applySvAtSlideStart) d.ss = 1;
+  if (aq.slideAdvanceBeatsPerMeasure > 0) d.sb = round4(aq.slideAdvanceBeatsPerMeasure);
+  if (aq.slideAdvanceNoFunc) d.snf = 1;
+  if (!aq.slideNoStayAtEnd) d.sne = 0;
   if (Math.round(aq.precision) !== def.precision) d.p = Math.round(aq.precision);
   const tgMask = encodeTargetsMask(aq.targets);
   if (tgMask > 0) d.tg = tgMask;
@@ -493,6 +520,10 @@ function decodeAqDelta(raw: unknown): AqConvertConfig {
     holdAdvanceBeatsPerMeasure:
       typeof d.hb === 'number' && Number.isFinite(d.hb) && d.hb > 0 ? d.hb : 0,
     applySvAtSlideStart: d.ss === 1,
+    slideAdvanceBeatsPerMeasure:
+      typeof d.sb === 'number' && Number.isFinite(d.sb) && d.sb > 0 ? d.sb : 0,
+    slideAdvanceNoFunc: d.snf === 1,
+    slideNoStayAtEnd: d.sne !== 0,
     precision:
       typeof d.p === 'number' && Number.isFinite(d.p)
         ? Math.max(0, Math.min(6, Math.round(d.p)))
@@ -504,6 +535,54 @@ function decodeAqDelta(raw: unknown): AqConvertConfig {
       typeof d.wc === 'number' && Number.isFinite(d.wc)
         ? Math.max(0, Math.round(d.wc))
         : base.wrapMaxCharsPerLine,
+    wrapPreserveItems: d.wp !== 0,
+  };
+}
+
+function encodeOrganizeDelta(org: ChartOrganizeConfig): CompactOrganizeDelta | undefined {
+  const def = createDefaultChartOrganizeConfig();
+  const d: CompactOrganizeDelta = {};
+  if (org.sourceChart !== def.sourceChart) d.src = org.sourceChart;
+  if (org.action !== def.action) d.act = org.action;
+  if (org.clearEffectScope !== def.clearEffectScope) d.sc = org.clearEffectScope;
+  if (!sameJson(org.selectedCommands, def.selectedCommands)) d.cmds = [...org.selectedCommands];
+  if (!sameJson(org.selectedNoteTargets, def.selectedNoteTargets)) {
+    d.tg = [...org.selectedNoteTargets];
+  }
+  if (!org.moveDivToLineStart) d.md = 0;
+  if (org.wrapMode === 'chars') d.wm = 1;
+  if (org.wrapEvery > 0) d.w = Math.round(org.wrapEvery);
+  if (org.wrapChars > 0) d.wc = Math.round(org.wrapChars);
+  if (!org.wrapPreserveItems) d.wp = 0;
+  return Object.keys(d).length > 0 ? d : undefined;
+}
+
+function decodeOrganizeDelta(raw: unknown): ChartOrganizeConfig {
+  const base = createDefaultChartOrganizeConfig();
+  if (!raw || typeof raw !== 'object') return base;
+  const d = raw as CompactOrganizeDelta;
+  const validActions: ChartOrganizeAction[] = [
+    'clear_all',
+    'clear_effects',
+    'keep_effects_only',
+    'format_chart',
+  ];
+  return {
+    sourceChart: typeof d.src === 'string' ? d.src : base.sourceChart,
+    action: d.act && validActions.includes(d.act) ? d.act : base.action,
+    clearEffectScope: d.sc === 'selected' ? 'selected' : 'all',
+    selectedCommands: Array.isArray(d.cmds)
+      ? d.cmds.filter((x): x is string => typeof x === 'string')
+      : base.selectedCommands,
+    selectedNoteTargets: Array.isArray(d.tg)
+      ? d.tg.filter((x): x is string => typeof x === 'string')
+      : base.selectedNoteTargets,
+    moveDivToLineStart: d.md !== 0,
+    wrapMode: d.wm === 1 ? 'chars' : 'items',
+    wrapEvery:
+      typeof d.w === 'number' && Number.isFinite(d.w) ? Math.max(0, Math.round(d.w)) : 0,
+    wrapChars:
+      typeof d.wc === 'number' && Number.isFinite(d.wc) ? Math.max(0, Math.round(d.wc)) : 0,
     wrapPreserveItems: d.wp !== 0,
   };
 }
@@ -547,6 +626,7 @@ export function exportAppStateCode(state: AppExportState): string {
   if (config.alphaMode) payload.al = 1;
   if (config.alphaMode && state.workspaceMode === 'quick') payload.m = 1;
   if (state.quickSubFeature === 'aq_sv') payload.qs = 1;
+  else if (state.quickSubFeature === 'chart_organize') payload.qs = 2;
   if (!config.alphaClampBounds) payload.cl = 0;
   if (config.sampleCount !== defCfg.sampleCount) payload.n = config.sampleCount;
   if (config.precision !== defCfg.precision) payload.p = config.precision;
@@ -567,6 +647,8 @@ export function exportAppStateCode(state: AppExportState): string {
   if (qDelta) payload.q = qDelta;
   const aqDelta = encodeAqDelta(state.aqConfig);
   if (aqDelta) payload.aq = aqDelta;
+  const orgDelta = encodeOrganizeDelta(state.organizeConfig);
+  if (orgDelta) payload.org = orgDelta;
 
   if (Math.abs(state.playbackBpm - 120) > 1e-6) payload.pb = round4(state.playbackBpm);
   if (Math.round(state.playbackDiv) !== 16) payload.pd = Math.round(state.playbackDiv);
@@ -584,6 +666,7 @@ export function exportConfigCode(config: GeneratorConfig): string {
     quickSubFeature: 'note_position',
     quickConfig: createDefaultQuickPositionConfig(),
     aqConfig: createDefaultAqConvertConfig(),
+    organizeConfig: createDefaultChartOrganizeConfig(),
     playbackBpm: 120,
     playbackDiv: 16,
     baseRingSpeed: 7.5,
@@ -606,6 +689,7 @@ export function importAppStateCode(
     quickSubFeature: 'note_position',
     quickConfig: createDefaultQuickPositionConfig(),
     aqConfig: createDefaultAqConvertConfig(),
+    organizeConfig: createDefaultChartOrganizeConfig(),
     playbackBpm: 120,
     playbackDiv: 16,
     baseRingSpeed: 7.5,
@@ -859,9 +943,14 @@ export function importAppStateCode(
     const workspaceMode: AppWorkspaceMode =
       isV3 && alphaMode && data.m === 1 ? 'quick' : 'template';
     const quickSubFeature: QuickSubFeature =
-      isV3 && data.qs === 1 ? 'aq_sv' : 'note_position';
+      isV3 && data.qs === 2
+        ? 'chart_organize'
+        : isV3 && data.qs === 1
+        ? 'aq_sv'
+        : 'note_position';
     const quickConfig = isV3 ? decodeQuickDelta(data.q) : createDefaultQuickPositionConfig();
     const aqConfig = isV3 ? decodeAqDelta(data.aq) : createDefaultAqConvertConfig();
+    const organizeConfig = isV3 ? decodeOrganizeDelta(data.org) : createDefaultChartOrganizeConfig();
     const playbackBpm =
       isV3 && typeof data.pb === 'number' && Number.isFinite(data.pb) && data.pb >= 1
         ? data.pb
@@ -888,6 +977,7 @@ export function importAppStateCode(
         quickSubFeature,
         quickConfig,
         aqConfig,
+        organizeConfig,
         playbackBpm,
         playbackDiv,
         baseRingSpeed,

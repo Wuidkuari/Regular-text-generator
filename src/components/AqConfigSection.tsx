@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -15,14 +15,20 @@ import {
   inspectAqSourceMeta,
 } from '../core/aqConverter';
 import {
+  AlphaIssue,
   analyzeAlphaOutput,
-  computeAlphaCharColors,
 } from '../core/alphaSyntax';
 import {
   QUICK_NOTE_TARGETS,
   QuickNoteTarget,
   toggleQuickTarget,
 } from '../core/quickGen';
+import {
+  computeGutterWidthPx,
+  countTextLines,
+  jumpTextareaToIssue,
+  renderAlphaSourceBackdropWithLines,
+} from '../utils/codeEditorHelpers';
 import { playTap, playToggle } from '../utils/sound';
 import { ExpandableDiagPill } from './ExpandableDiagPill';
 import { NumericInput } from './NumericInput';
@@ -42,31 +48,6 @@ const SPACING_PRESETS = [0.5, 1, 1.5, 2];
 const PROPORTIONAL_TOOLTIP =
   '默认采用 aq 变速模式，\n强行将所有音符拉到等距；\n勾选此项后将保持音符正常排列时\n音符间距的比例（与 aq 有所不同）；\n音符时值间隔固定时，此选项对结果无影响。';
 
-function renderAlphaSourceBackdrop(text: string): React.ReactNode {
-  if (!text) return null;
-  const colors = computeAlphaCharColors(text);
-  const nodes: React.ReactNode[] = [];
-  let i = 0;
-  while (i < text.length) {
-    const kind = colors[i];
-    let end = i + 1;
-    while (end < text.length && colors[end] === kind) end++;
-    const slice = text.slice(i, end);
-    if (kind === 'plain') {
-      nodes.push(slice);
-    } else {
-      nodes.push(
-        <span key={`aq-syn-${i}`} className={`alpha-syn-${kind}`}>
-          {slice}
-        </span>
-      );
-    }
-    i = end;
-  }
-  if (text.endsWith('\n')) nodes.push('\n');
-  return nodes;
-}
-
 export const AqConfigSection: React.FC<AqConfigSectionProps> = ({
   aqConfig,
   pulseGenerate,
@@ -80,12 +61,14 @@ export const AqConfigSection: React.FC<AqConfigSectionProps> = ({
   const resizeDragRef = useRef<{ startY: number; startH: number } | null>(null);
 
   const isGlobalTarget = aqConfig.targets.length === 0;
+  const slideAdvanceEnabled = aqConfig.slideAdvanceBeatsPerMeasure > 0;
   const activeMoreCount = useMemo(() => {
     let n = 0;
     if (aqConfig.nearestDistMode !== 'unchanged') n++;
     if (!aqConfig.applySvAtHoldTail) n++;
     if (aqConfig.holdAdvanceBeatsPerMeasure > 0) n++;
     if (aqConfig.applySvAtSlideStart) n++;
+    if (aqConfig.slideAdvanceBeatsPerMeasure > 0) n++;
     if (aqConfig.targets.length > 0) n++;
     return n;
   }, [
@@ -93,6 +76,7 @@ export const AqConfigSection: React.FC<AqConfigSectionProps> = ({
     aqConfig.applySvAtHoldTail,
     aqConfig.holdAdvanceBeatsPerMeasure,
     aqConfig.applySvAtSlideStart,
+    aqConfig.slideAdvanceBeatsPerMeasure,
     aqConfig.targets.length,
   ]);
   const sourceMeta = useMemo(
@@ -103,8 +87,10 @@ export const AqConfigSection: React.FC<AqConfigSectionProps> = ({
     () => (aqConfig.sourceChart.trim() ? analyzeAlphaOutput(aqConfig.sourceChart) : null),
     [aqConfig.sourceChart]
   );
+  const lineCount = useMemo(() => countTextLines(aqConfig.sourceChart), [aqConfig.sourceChart]);
+  const gutterWidthPx = useMemo(() => computeGutterWidthPx(lineCount), [lineCount]);
   const backdropNodes = useMemo(
-    () => renderAlphaSourceBackdrop(aqConfig.sourceChart),
+    () => renderAlphaSourceBackdropWithLines(aqConfig.sourceChart),
     [aqConfig.sourceChart]
   );
 
@@ -114,11 +100,22 @@ export const AqConfigSection: React.FC<AqConfigSectionProps> = ({
     onChange: (sourceChart) => onAqChange({ sourceChart }),
   });
 
-  const syncScroll = () => {
+  const syncScroll = useCallback(() => {
     if (!taRef.current || !backdropRef.current) return;
     backdropRef.current.scrollTop = taRef.current.scrollTop;
     backdropRef.current.scrollLeft = taRef.current.scrollLeft;
-  };
+  }, []);
+
+  useLayoutEffect(() => {
+    syncScroll();
+  }, [aqConfig.sourceChart, editorHeight, gutterWidthPx, syncScroll]);
+
+  const handleJumpToIssue = useCallback(
+    (issue: AlphaIssue) => {
+      jumpTextareaToIssue(taRef.current, backdropRef.current, aqConfig.sourceChart, issue);
+    },
+    [aqConfig.sourceChart]
+  );
 
   const handleResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -167,7 +164,15 @@ export const AqConfigSection: React.FC<AqConfigSectionProps> = ({
             待转换谱面段落
           </label>
         </div>
-        <div className="aq-source-editor-wrap" style={{ height: `${editorHeight}px` }}>
+        <div
+          className="aq-source-editor-wrap with-line-numbers"
+          style={
+            {
+              height: `${editorHeight}px`,
+              ['--editor-gutter-w' as string]: `${gutterWidthPx}px`,
+            } as React.CSSProperties
+          }
+        >
           <div
             ref={backdropRef}
             className="aq-source-textarea aq-source-backdrop"
@@ -213,6 +218,7 @@ export const AqConfigSection: React.FC<AqConfigSectionProps> = ({
             icon={<AlertCircle size={12} />}
             text={`谱面语法错误：${sourceErrors[0].message}`}
             items={sourceErrors}
+            onSelectIssue={handleJumpToIssue}
           />
         )}
         {sourceWarnings.length > 0 && (
@@ -221,6 +227,7 @@ export const AqConfigSection: React.FC<AqConfigSectionProps> = ({
             icon={<AlertTriangle size={12} />}
             text={sourceWarnings[0].message}
             items={sourceWarnings}
+            onSelectIssue={handleJumpToIssue}
           />
         )}
         {sourceReport && sourceErrors.length === 0 && sourceWarnings.length === 0 && (
@@ -532,6 +539,72 @@ export const AqConfigSection: React.FC<AqConfigSectionProps> = ({
                   }
                 />
                 <span className="wrap-affix">拍突进</span>
+              </div>
+
+              <div
+                className="wrap-inline-input aq-hold-beat-row"
+                title={'输入正数 N 表示一小节为 N 拍，\n从 Slide 启动时机起在持续时间内每经过 1 拍插入一次 <SV*slide=...> 突进变速\n（刚好落在 Slide 结束时机时不插入）。'}
+              >
+                <span className="wrap-affix">Slide 按每小节</span>
+                <NumericInput
+                  id="input-aq-slide-beats"
+                  className="dark-input wrap-num-input aq-hold-beat-input"
+                  value={aqConfig.slideAdvanceBeatsPerMeasure}
+                  mode="decimal"
+                  allowNegative={false}
+                  min={0}
+                  max={512}
+                  emptyAsZero
+                  placeholder="—"
+                  onCommit={(slideAdvanceBeatsPerMeasure) =>
+                    onAqChange({ slideAdvanceBeatsPerMeasure })
+                  }
+                />
+                <span className="wrap-affix">拍突进</span>
+              </div>
+
+              <div className="aq-slide-subchecks">
+                <label
+                  className={`preserve-check ${slideAdvanceEnabled ? '' : 'disabled'}`}
+                  title={'仅在填写了“Slide 按每小节...拍突进”时启用；\n勾选后不插入 <SV*slide=(1,0,...,linear)> 函数，\n改用最大分音的定值脉冲 {maxDiv}<SV*slide=1>,<SV*slide=0>, 实现突进。'}
+                >
+                  <input
+                    type="checkbox"
+                    checked={aqConfig.slideAdvanceNoFunc}
+                    disabled={!slideAdvanceEnabled}
+                    onChange={(e) => {
+                      if (!slideAdvanceEnabled) return;
+                      const next = e.target.checked;
+                      playToggle(next);
+                      onAqChange({ slideAdvanceNoFunc: next });
+                    }}
+                  />
+                  <span className="preserve-check-box" aria-hidden="true">
+                    {aqConfig.slideAdvanceNoFunc && <Check size={11} strokeWidth={3} />}
+                  </span>
+                  <span className="preserve-check-label">不使用SV函数</span>
+                </label>
+
+                <label
+                  className={`preserve-check ${slideAdvanceEnabled ? '' : 'disabled'}`}
+                  title={'默认启用（未填写 Slide 每小节拍数时置灰）；\n额外在星星结束前约最大分音一半处追加一次同样的 Slide 突进变速，\n避免星星在完成前停留在终点。'}
+                >
+                  <input
+                    type="checkbox"
+                    checked={aqConfig.slideNoStayAtEnd}
+                    disabled={!slideAdvanceEnabled}
+                    onChange={(e) => {
+                      if (!slideAdvanceEnabled) return;
+                      const next = e.target.checked;
+                      playToggle(next);
+                      onAqChange({ slideNoStayAtEnd: next });
+                    }}
+                  />
+                  <span className="preserve-check-box" aria-hidden="true">
+                    {aqConfig.slideNoStayAtEnd && <Check size={11} strokeWidth={3} />}
+                  </span>
+                  <span className="preserve-check-label">星星不停留在终点</span>
+                </label>
               </div>
             </div>
 

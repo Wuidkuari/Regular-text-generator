@@ -47,6 +47,12 @@ export interface AqConvertConfig {
   holdAdvanceBeatsPerMeasure: number;
   /** Also apply AQ SV transition at Slide (star) launch / startup beat moments */
   applySvAtSlideStart: boolean;
+  /** Optional Slide beat-advance subdivision N (beats per measure, 0 = disabled) */
+  slideAdvanceBeatsPerMeasure: number;
+  /** When Slide beat-advance is enabled, emit constant SV pulses `{maxDiv}<SV*slide=1>,<SV*slide=0>` instead of `<SV*slide=(1,0,...,linear)>` */
+  slideAdvanceNoFunc: boolean;
+  /** When Slide beat-advance is enabled, add an extra slide pulse at `maxDiv/2` before Slide end so star does not linger at endpoint (default ON) */
+  slideNoStayAtEnd: boolean;
   /** Decimal digits for generated SV values */
   precision: number;
   /** Empty = global <SV*...>; non-empty = combined multi-target <SV*tap=...,hold=...> */
@@ -77,6 +83,9 @@ export function createDefaultAqConvertConfig(): AqConvertConfig {
     applySvAtHoldTail: true,
     holdAdvanceBeatsPerMeasure: 0,
     applySvAtSlideStart: false,
+    slideAdvanceBeatsPerMeasure: 0,
+    slideAdvanceNoFunc: false,
+    slideNoStayAtEnd: true,
     precision: 2,
     targets: [],
     restoreSvAtEnd: false,
@@ -103,6 +112,11 @@ export function areAqConvertConfigsEqual(
   return JSON.stringify(a) === JSON.stringify(b);
 }
 
+interface SlideSpanSec {
+  waitSec: number;
+  shootSec: number;
+}
+
 interface ParsedAqSlot {
   bpm: number;
   div: number;
@@ -115,8 +129,8 @@ interface ParsedAqSlot {
   hasNote: boolean;
   /** Positive Hold / TouchHold durations (in seconds) starting at this slot */
   holdDurationsSec: number[];
-  /** Positive Slide (star) launch wait times (in seconds) starting at this slot */
-  slideWaitTimesSec: number[];
+  /** Slide (star) branch launch wait + travel durations (in seconds) starting at this slot */
+  slideSpansSec: SlideSpanSec[];
   hadNewlineBefore: boolean;
 }
 
@@ -134,8 +148,10 @@ interface AqWorkSlot {
   bpmPrefix: string[];
   bodyContent: string;
   hasNote: boolean;
-  /** True for real note slots AND virtual Hold-tail / Hold-beat SV transition points */
+  /** True for real note slots AND virtual Hold-tail / Hold-beat / Slide-start global SV transition points */
   hasSvEvent: boolean;
+  /** True when a Slide per-measure advance or pre-end `<SV*slide=...>` pulse triggers at the start of this slot */
+  hasSlidePulse: boolean;
   hadNewlineBefore: boolean;
 }
 
@@ -276,15 +292,15 @@ function extractHoldDurationsSec(bodyWithoutTags: string, bpm: number): number[]
   for (const raw of parts) {
     const p = raw.trim();
     if (!p || !p.includes('h') || p.startsWith('X')) continue;
-    // Match Button Hold `^[1-8][bxhf$!?@md]*\[dur\]` (containing 'h') or TouchHold `^(?:[ABDE][1-8]|C[12]?)[fh]*\[dur\]` (containing 'h')
-    const btnMatch = p.match(/^[1-8]([bxhf$!?@md]*)\[([^\]]+)\]/);
-    if (btnMatch && btnMatch[1].includes('h')) {
+    // Match Button Hold `^[1-8][mods]\[dur\][mods]` (with 'h' before or after [dur]) or TouchHold
+    const btnMatch = p.match(/^[1-8]([bxhf$!?@md]*)\[([^\]]+)\]([bxhf$!?@md]*)/);
+    if (btnMatch && (btnMatch[1] + btnMatch[3]).includes('h')) {
       const d = parseSimaiHoldDurationSec(btnMatch[2], bpm);
       if (d > 1e-6) durations.push(d);
       continue;
     }
-    const touchMatch = p.match(/^(?:[ABDE][1-8]|C[12]?)([fh]*)\[([^\]]+)\]/);
-    if (touchMatch && touchMatch[1].includes('h')) {
+    const touchMatch = p.match(/^(?:[ABDE][1-8]|C[12]?)([fhm]*)\[([^\]]+)\]([fhm]*)/);
+    if (touchMatch && (touchMatch[1] + touchMatch[3]).includes('h')) {
       const d = parseSimaiHoldDurationSec(touchMatch[2], bpm);
       if (d > 1e-6) durations.push(d);
     }
@@ -337,11 +353,34 @@ function parseSimaiSlideWaitSec(raw: string, bpm: number): number {
 }
 
 /**
- * Extract all positive Slide launch wait times (in seconds) from a slot body without Alpha tags.
- * Supports multi-branch `*`-split slides (each branch evaluated independently), Each `/`-split notes,
- * chained segments (using the first `[...]` of each branch as its launch timing), and modifiers (`b x $ ! ? @ m d`).
+ * Parse the travel duration (星星运行总时长, in seconds) from a single Simai Slide `[...]` bracket:
+ * - `[wait##travel]` -> travel can be `bpm#den:num`, `bpm#sec`, `den:num`, or `sec`
+ * - `[#sec]` -> `sec`
+ * - `[customBpm#den:num]` / `[customBpm#sec]`
+ * - `[den:num]` -> `(240 / bpm) * (num / den)`
  */
-function extractSlideWaitTimesSec(bodyWithoutTags: string, bpm: number): number[] {
+function parseSimaiSlideTravelSec(raw: string, bpm: number): number {
+  const s = raw.trim();
+  if (!s) return 0;
+  const dblHash = s.indexOf('##');
+  if (dblHash !== -1) {
+    const rest = s.slice(dblHash + 2).trim();
+    if (!rest) return 0;
+    if (rest.includes('#') || rest.includes(':')) {
+      return parseSimaiHoldDurationSec(rest, bpm);
+    }
+    const sec = Number(rest);
+    return Number.isFinite(sec) && sec > 0 ? sec : 0;
+  }
+  return parseSimaiHoldDurationSec(s, bpm);
+}
+
+/**
+ * Extract all Slide launch wait + travel duration spans (in seconds) from a slot body without Alpha tags.
+ * Supports multi-branch `*`-split slides (each branch evaluated independently), Each `/`-split notes,
+ * chained segments (summing travel durations across all brackets in a branch), and modifiers.
+ */
+function extractSlideSpansSec(bodyWithoutTags: string, bpm: number): SlideSpanSec[] {
   const cleaned = bodyWithoutTags
     .replace(/~\[[^\]]*\]/g, '')
     .replace(/\s+/g, '')
@@ -362,7 +401,7 @@ function extractSlideWaitTimesSec(bodyWithoutTags: string, bpm: number): number[
   }
   parts.push(cleaned.slice(start));
 
-  const waits: number[] = [];
+  const spans: SlideSpanSec[] = [];
   for (const raw of parts) {
     const p = raw.trim();
     if (!p || !/^[1-8]/.test(p) || !p.includes('[')) continue;
@@ -371,10 +410,12 @@ function extractSlideWaitTimesSec(bodyWithoutTags: string, bpm: number): number[
     const headM = p.match(/^[1-8]([bxhf$!?@md]*)/);
     if (!headM) continue;
     let rest = p.slice(headM[0].length);
-    // If the head itself is a Hold with `[dur]` followed by a slide, skip the head's Hold bracket
-    if (headM[1].includes('h') && rest.startsWith('[')) {
+    // If the head itself is a Hold with `[dur]` (and optional trailing modifiers like `1h[4:1]b`) followed by a slide, skip it
+    if (rest.startsWith('[')) {
       const closeH = rest.indexOf(']');
-      if (closeH !== -1) rest = rest.slice(closeH + 1);
+      if (closeH !== -1) {
+        rest = rest.slice(closeH + 1).replace(/^[bxhf$!?@md]+/, '');
+      }
     }
     if (!rest || !/^(?:pp|qq|[-^v<>pqszVw])/.test(rest)) continue;
 
@@ -395,17 +436,29 @@ function extractSlideWaitTimesSec(bodyWithoutTags: string, bpm: number): number[
 
     for (const br of branches) {
       if (!br || !/^(?:pp|qq|[-^v<>pqszVw])/.test(br)) continue;
-      const openIdx = br.indexOf('[');
-      if (openIdx === -1) continue;
-      const closeIdx = br.indexOf(']', openIdx + 1);
-      if (closeIdx === -1) continue;
-      const waitSec = parseSimaiSlideWaitSec(br.slice(openIdx + 1, closeIdx), bpm);
-      if (waitSec > 1e-6) {
-        waits.push(waitSec);
+      let pos = 0;
+      let firstBracket = true;
+      let waitSec = 0;
+      let shootSec = 0;
+      while (pos < br.length) {
+        const openIdx = br.indexOf('[', pos);
+        if (openIdx === -1) break;
+        const closeIdx = br.indexOf(']', openIdx + 1);
+        if (closeIdx === -1) break;
+        const inside = br.slice(openIdx + 1, closeIdx);
+        if (firstBracket) {
+          waitSec = parseSimaiSlideWaitSec(inside, bpm);
+          firstBracket = false;
+        }
+        shootSec += parseSimaiSlideTravelSec(inside, bpm);
+        pos = closeIdx + 1;
+      }
+      if (!firstBracket && (waitSec > 1e-6 || shootSec > 1e-6)) {
+        spans.push({ waitSec, shootSec });
       }
     }
   }
-  return waits;
+  return spans;
 }
 
 function formatCleanNum(v: number): string {
@@ -555,7 +608,7 @@ function parseSourceSlotsForAq(
         bodyContent: trimmedBody,
         hasNote: slotBodyHasPlayableNote(bodyWithoutTags),
         holdDurationsSec: extractHoldDurationsSec(bodyWithoutTags, bpm),
-        slideWaitTimesSec: extractSlideWaitTimesSec(bodyWithoutTags, bpm),
+        slideSpansSec: extractSlideSpansSec(bodyWithoutTags, bpm),
         hadNewlineBefore: sawNewline,
       });
       currentTime = endTime;
@@ -690,10 +743,11 @@ function buildSvTag(targets: QuickNoteTarget[], valStr: string): string {
 }
 
 /**
- * Build working slots by injecting virtual SV-event split points from:
- * - `applySvAtHoldTail`: Hold/TouchHold tail judgement moments (`t_head + dur`)
- * - `holdAdvanceBeatsPerMeasure`: Beat-stepped Hold advances (`t_head + m * (240 / bpm / N)` <= `t_tail`)
- * Both options operate independently and deduplicate automatically against real notes and each other.
+ * Build working slots by injecting virtual split points from:
+ * - Global SV events (`hasSvEvent`): Hold tail, Hold per-measure beat advance, Slide launch beat
+ * - Slide-only SV pulses (`hasSlidePulse`): Slide per-measure beat advance & optional pre-end pulse
+ * Global SV events and Slide-only pulses are tracked independently so Slide-only split points
+ * never trigger global Tap/Hold jumps, while coexisting cleanly when they fall on the same slot.
  */
 function buildAqWorkSlots(
   slots: ParsedAqSlot[],
@@ -703,14 +757,31 @@ function buildAqWorkSlots(
   const EPS = 1e-5;
   const chartEndTime = slots.length > 0 ? slots[slots.length - 1].endTime : 0;
 
-  // 1. Collect all virtual event timestamps strictly within (0, chartEndTime + EPS]
-  const rawTargets: number[] = [];
+  const findBpmAtTime = (t: number, fallbackBpm: number): number => {
+    for (let k = slots.length - 1; k >= 0; k--) {
+      if (t >= slots[k].startTime - EPS) return slots[k].bpm;
+    }
+    return fallbackBpm;
+  };
+
+  interface VirtualPoint {
+    time: number;
+    isGlobal: boolean;
+    isSlide: boolean;
+  }
+
+  // 1. Collect all virtual event timestamps
+  const rawPoints: VirtualPoint[] = [];
   const beatN =
     Number.isFinite(cfg.holdAdvanceBeatsPerMeasure) && cfg.holdAdvanceBeatsPerMeasure > 0
       ? cfg.holdAdvanceBeatsPerMeasure
       : 0;
+  const slideBeatN =
+    Number.isFinite(cfg.slideAdvanceBeatsPerMeasure) && cfg.slideAdvanceBeatsPerMeasure > 0
+      ? cfg.slideAdvanceBeatsPerMeasure
+      : 0;
 
-  if (cfg.applySvAtHoldTail || beatN > 0 || cfg.applySvAtSlideStart) {
+  if (cfg.applySvAtHoldTail || beatN > 0 || cfg.applySvAtSlideStart || slideBeatN > 0) {
     for (let i = 0; i < slots.length; i++) {
       const slot = slots[i];
       const tHead = slot.startTime;
@@ -718,7 +789,7 @@ function buildAqWorkSlots(
         for (const durSec of slot.holdDurationsSec) {
           const tTail = tHead + durSec;
           if (cfg.applySvAtHoldTail && tTail <= chartEndTime + EPS) {
-            rawTargets.push(tTail);
+            rawPoints.push({ time: tTail, isGlobal: true, isSlide: false });
           }
           if (beatN > 0) {
             const stepSec = 240 / (slot.bpm * beatN);
@@ -726,69 +797,99 @@ function buildAqWorkSlots(
               for (let m = 1; m <= 512; m++) {
                 const tBeat = tHead + m * stepSec;
                 if (tBeat > tTail + EPS || tBeat > chartEndTime + EPS) break;
-                rawTargets.push(tBeat);
+                rawPoints.push({ time: tBeat, isGlobal: true, isSlide: false });
               }
             }
           }
         }
       }
-      if (cfg.applySvAtSlideStart && slot.slideWaitTimesSec.length > 0) {
-        for (const waitSec of slot.slideWaitTimesSec) {
-          const tLaunch = tHead + waitSec;
-          if (tLaunch <= chartEndTime + EPS) {
-            rawTargets.push(tLaunch);
+      if ((cfg.applySvAtSlideStart || slideBeatN > 0) && slot.slideSpansSec.length > 0) {
+        for (const span of slot.slideSpansSec) {
+          const tLaunch = tHead + span.waitSec;
+          if (cfg.applySvAtSlideStart && span.waitSec > 1e-6 && tLaunch <= chartEndTime + EPS) {
+            rawPoints.push({ time: tLaunch, isGlobal: true, isSlide: false });
+          }
+          if (slideBeatN > 0 && span.shootSec > 1e-6) {
+            const tEnd = tLaunch + span.shootSec;
+            const launchBpm = findBpmAtTime(tLaunch, slot.bpm);
+            const stepSec = 240 / (launchBpm * slideBeatN);
+            if (stepSec > 1e-5) {
+              for (let m = 0; m <= 512; m++) {
+                const tPulse = tLaunch + m * stepSec;
+                if (tPulse >= tEnd - EPS || tPulse >= chartEndTime - EPS) break;
+                rawPoints.push({ time: tPulse, isGlobal: false, isSlide: true });
+              }
+            }
+            if (cfg.slideNoStayAtEnd && tEnd <= chartEndTime + EPS) {
+              const endBpm = findBpmAtTime(tEnd - EPS, launchBpm);
+              const preOffsetSec = 480 / (endBpm * maxDiv);
+              const tPreEnd = tEnd - preOffsetSec;
+              if (tPreEnd > tLaunch + EPS && tPreEnd < chartEndTime - EPS) {
+                rawPoints.push({ time: tPreEnd, isGlobal: false, isSlide: true });
+              }
+            }
           }
         }
       }
     }
   }
 
-  // Sort & deduplicate virtual targets within EPS
-  rawTargets.sort((a, b) => a - b);
-  const virtualTimes: number[] = [];
-  for (const t of rawTargets) {
-    if (virtualTimes.length === 0 || t - virtualTimes[virtualTimes.length - 1] > EPS) {
-      virtualTimes.push(t);
+  // Sort & merge virtual targets within EPS (OR-ing isGlobal & isSlide flags)
+  rawPoints.sort((a, b) => a.time - b.time);
+  const virtualPoints: VirtualPoint[] = [];
+  for (const pt of rawPoints) {
+    const prev = virtualPoints[virtualPoints.length - 1];
+    if (prev && pt.time - prev.time <= EPS) {
+      prev.isGlobal = prev.isGlobal || pt.isGlobal;
+      prev.isSlide = prev.isSlide || pt.isSlide;
+    } else {
+      virtualPoints.push({ ...pt });
     }
   }
 
-  // 2. Map virtual times onto slot boundaries or split slots cleanly
-  const boundaryEventSlots = new Set<number>(); // slot indices (0..slots.length) receiving a boundary virtual event
-  const interiorBySlot = new Map<number, number[]>();
+  // 2. Map virtual points onto slot boundaries or split slots cleanly
+  const boundaryGlobalSlots = new Set<number>();
+  const boundarySlideSlots = new Set<number>();
+  const interiorBySlot = new Map<number, VirtualPoint[]>();
   let vCursor = 0;
-  for (let i = 0; i < slots.length && vCursor < virtualTimes.length; i++) {
+  for (let i = 0; i < slots.length && vCursor < virtualPoints.length; i++) {
     const slot = slots[i];
-    while (vCursor < virtualTimes.length && virtualTimes[vCursor] <= slot.startTime + EPS) {
-      if (Math.abs(virtualTimes[vCursor] - slot.startTime) <= EPS) {
-        boundaryEventSlots.add(i);
+    while (vCursor < virtualPoints.length && virtualPoints[vCursor].time <= slot.startTime + EPS) {
+      const vp = virtualPoints[vCursor];
+      if (Math.abs(vp.time - slot.startTime) <= EPS) {
+        if (vp.isGlobal) boundaryGlobalSlots.add(i);
+        if (vp.isSlide) boundarySlideSlots.add(i);
       }
       vCursor++;
     }
-    while (vCursor < virtualTimes.length && virtualTimes[vCursor] < slot.endTime - EPS) {
+    while (vCursor < virtualPoints.length && virtualPoints[vCursor].time < slot.endTime - EPS) {
       let arr = interiorBySlot.get(i);
       if (!arr) {
         arr = [];
         interiorBySlot.set(i, arr);
       }
-      arr.push(virtualTimes[vCursor]);
+      arr.push(virtualPoints[vCursor]);
       vCursor++;
     }
-    while (vCursor < virtualTimes.length && virtualTimes[vCursor] <= slot.endTime + EPS) {
-      boundaryEventSlots.add(i + 1);
+    while (vCursor < virtualPoints.length && virtualPoints[vCursor].time <= slot.endTime + EPS) {
+      const vp = virtualPoints[vCursor];
+      if (vp.isGlobal) boundaryGlobalSlots.add(i + 1);
+      if (vp.isSlide) boundarySlideSlots.add(i + 1);
       vCursor++;
     }
   }
 
   const workSlots: AqWorkSlot[] = [];
   let usedApproxTail = false;
-  const gridBudget = Math.max(8, Math.floor(maxDiv / 2));
+  const halfMaxDivBudget = Math.max(8, Math.floor(maxDiv / 2));
 
   for (let i = 0; i < slots.length; i++) {
     const slot = slots[i];
     const isIntDiv = slot.fixedSlotSec === null && Math.abs(slot.div - Math.round(slot.div)) < 1e-6;
     const baseDiv = isIntDiv ? Math.max(1, Math.round(slot.div)) : 0;
     const interior = interiorBySlot.get(i);
-    const startHasVirtual = boundaryEventSlots.has(i);
+    const startHasGlobal = boundaryGlobalSlots.has(i);
+    const startHasSlide = boundarySlideSlots.has(i);
 
     if (!interior || interior.length === 0) {
       workSlots.push({
@@ -803,7 +904,8 @@ function buildAqWorkSlots(
         bpmPrefix: slot.bpmPrefix,
         bodyContent: slot.bodyContent,
         hasNote: slot.hasNote,
-        hasSvEvent: slot.hasNote || startHasVirtual,
+        hasSvEvent: slot.hasNote || startHasGlobal,
+        hasSlidePulse: startHasSlide,
         hadNewlineBefore: slot.hadNewlineBefore,
       });
       continue;
@@ -811,11 +913,14 @@ function buildAqWorkSlots(
 
     // Slot contains interior virtual event(s) -> split while keeping exact total duration
     if (!isIntDiv) {
-      // Fixed-second or non-integer div slot: split cleanly in seconds
-      const cuts = [slot.startTime, ...interior, slot.endTime];
+      const cuts: Array<{ time: number; isGlobal: boolean; isSlide: boolean }> = [
+        { time: slot.startTime, isGlobal: slot.hasNote || startHasGlobal, isSlide: startHasSlide },
+        ...interior,
+        { time: slot.endTime, isGlobal: false, isSlide: false },
+      ];
       for (let c = 0; c < cuts.length - 1; c++) {
-        const segStart = cuts[c];
-        const segEnd = cuts[c + 1];
+        const segStart = cuts[c].time;
+        const segEnd = cuts[c + 1].time;
         const segDur = segEnd - segStart;
         if (segDur <= 1e-6) continue;
         const isFirst = c === 0;
@@ -831,7 +936,8 @@ function buildAqWorkSlots(
           bpmPrefix: isFirst ? slot.bpmPrefix : [],
           bodyContent: isFirst ? slot.bodyContent : '',
           hasNote: isFirst ? slot.hasNote : false,
-          hasSvEvent: isFirst ? slot.hasNote || startHasVirtual : true,
+          hasSvEvent: cuts[c].isGlobal,
+          hasSlidePulse: cuts[c].isSlide,
           hadNewlineBefore: isFirst ? slot.hadNewlineBefore : false,
         });
       }
@@ -840,7 +946,11 @@ function buildAqWorkSlots(
 
     // Integer-div slot (`1 / baseDiv` whole note): try exact small-LCM rational split first
     const wholeNoteSec = 240 / slot.bpm;
-    const wOffs = interior.map((t) => (t - slot.startTime) / wholeNoteSec);
+    const wOffs = interior.map((pt) => (pt.time - slot.startTime) / wholeNoteSec);
+    const needsSubHalfRoom = interior.some(
+      (pt) => pt.isGlobal || (pt.isSlide && cfg.slideAdvanceNoFunc)
+    );
+    const gridBudget = needsSubHalfRoom ? halfMaxDivBudget : maxDiv;
 
     let gridDen = baseDiv;
     let exactOk = true;
@@ -865,7 +975,7 @@ function buildAqWorkSlots(
       totalTicks = Math.round(gridDen / baseDiv);
       tickCuts = wOffs.map((w) => Math.round(w * gridDen));
     } else {
-      // Nearest-earlier floor approximation within `gridBudget` (never overshoots t_tail, zero drift on real notes!)
+      // Nearest-earlier floor approximation within `gridBudget` (never overshoots target, zero drift on real notes!)
       usedApproxTail = true;
       let pow2 = 1;
       while (baseDiv * pow2 * 2 <= gridBudget && pow2 < 16384) {
@@ -874,7 +984,6 @@ function buildAqWorkSlots(
       gridDen = baseDiv * pow2;
       totalTicks = pow2;
       if (totalTicks < 2) {
-        // Fallback when baseDiv already > gridBudget: allow up to maxDiv
         const mult = Math.max(1, Math.floor(maxDiv / baseDiv));
         gridDen = baseDiv * mult;
         totalTicks = mult;
@@ -882,26 +991,33 @@ function buildAqWorkSlots(
       tickCuts = wOffs.map((w) => Math.floor(w * gridDen + 1e-9));
     }
 
-    // Normalize & deduplicate tick cuts strictly within (0, totalTicks)
+    // Normalize & merge tick cuts strictly within (0, totalTicks), preserving global vs slide flags
     const cleanCuts: number[] = [];
-    for (const rawTick of tickCuts) {
+    const tickGlobal = new Set<number>();
+    const tickSlide = new Set<number>();
+    for (let idx = 0; idx < tickCuts.length; idx++) {
+      const rawTick = tickCuts[idx];
+      const vp = interior[idx];
       if (rawTick <= 0) {
-        // Snapped to slot start
-        boundaryEventSlots.add(i);
+        if (vp.isGlobal) boundaryGlobalSlots.add(i);
+        if (vp.isSlide) boundarySlideSlots.add(i);
         continue;
       }
       if (rawTick >= totalTicks) {
-        // Snapped to slot end -> mark next slot boundary
-        boundaryEventSlots.add(i + 1);
+        if (vp.isGlobal) boundaryGlobalSlots.add(i + 1);
+        if (vp.isSlide) boundarySlideSlots.add(i + 1);
         continue;
       }
+      if (vp.isGlobal) tickGlobal.add(rawTick);
+      if (vp.isSlide) tickSlide.add(rawTick);
       if (cleanCuts.length === 0 || rawTick > cleanCuts[cleanCuts.length - 1]) {
         cleanCuts.push(rawTick);
       }
     }
 
     const bounds = [0, ...cleanCuts, totalTicks];
-    const effStartVirtual = startHasVirtual || boundaryEventSlots.has(i);
+    const effStartGlobal = startHasGlobal || boundaryGlobalSlots.has(i);
+    const effStartSlide = startHasSlide || boundarySlideSlots.has(i);
     for (let c = 0; c < bounds.length - 1; c++) {
       const tickA = bounds[c];
       const tickB = bounds[c + 1];
@@ -925,7 +1041,8 @@ function buildAqWorkSlots(
         bpmPrefix: isFirst ? slot.bpmPrefix : [],
         bodyContent: isFirst ? slot.bodyContent : '',
         hasNote: isFirst ? slot.hasNote : false,
-        hasSvEvent: isFirst ? slot.hasNote || effStartVirtual : true,
+        hasSvEvent: isFirst ? slot.hasNote || effStartGlobal : tickGlobal.has(tickA),
+        hasSlidePulse: isFirst ? effStartSlide : tickSlide.has(tickA),
         hadNewlineBefore: isFirst ? slot.hadNewlineBefore : false,
       });
     }
@@ -933,7 +1050,7 @@ function buildAqWorkSlots(
 
   return {
     workSlots,
-    hasTrailingEndEvent: boundaryEventSlots.has(slots.length),
+    hasTrailingEndEvent: boundaryGlobalSlots.has(slots.length),
     usedApproxTail,
   };
 }
@@ -953,6 +1070,8 @@ function emitAqWorkSlotItems(params: {
   precision: number;
   targets: QuickNoteTarget[];
   svZeroTag: string;
+  slideAdvanceNoFunc: boolean;
+  slideFuncTag: string;
   state: {
     svIsZero: boolean;
     lastEmittedDiv: number | null;
@@ -964,9 +1083,25 @@ function emitAqWorkSlotItems(params: {
     exceededMaxDivWarning: boolean;
   };
 }): string[] {
-  const { slot, inlineBpmPrefix, frontJump, backJump, maxDiv, vEff, precision, targets, svZeroTag, state } = params;
+  const {
+    slot,
+    inlineBpmPrefix,
+    frontJump,
+    backJump,
+    maxDiv,
+    vEff,
+    precision,
+    targets,
+    svZeroTag,
+    slideAdvanceNoFunc,
+    slideFuncTag,
+    state,
+  } = params;
   const hasFront = Math.abs(frontJump) > 1e-7;
   const hasBack = Math.abs(backJump) > 1e-7;
+  const hasSlideFunc = slot.hasSlidePulse && !slideAdvanceNoFunc;
+  const hasSlideNoFunc = slot.hasSlidePulse && slideAdvanceNoFunc;
+  const leadSlideTag = hasSlideFunc ? slideFuncTag : '';
   const items: string[] = [];
 
   const emitDivPrefix = (divVal: number): string => {
@@ -997,8 +1132,8 @@ function emitAqWorkSlotItems(params: {
     return svStr;
   };
 
-  // Case 1: Pure freeze slot (no front or back pulse)
-  if (!hasFront && !hasBack) {
+  // Case 1: Pure freeze slot (no front, back, or constant-SV slide pulse)
+  if (!hasFront && !hasBack && !hasSlideNoFunc) {
     if (slot.fixedSlotSec !== null || slot.wholeNum === null || slot.wholeDen === null) {
       let head = inlineBpmPrefix;
       head +=
@@ -1009,20 +1144,18 @@ function emitAqWorkSlotItems(params: {
         head += svZeroTag;
         state.svIsZero = true;
       }
+      head += leadSlideTag;
       items.push(`${head}${slot.bodyContent},`);
       return items;
     }
 
-    // Rational `wNum / wDen`: emit cleanly as `wNum` slots of `{wDen}` (combining pairs of 2 when possible? Keep exact & readable!)
     const wNum = slot.wholeNum;
     const wDen = slot.wholeDen;
     let rem = wNum;
     let first = true;
-    // Decompose `wNum / wDen` greedily by powers-of-2 divisors of `wDen` for compact Simai output (e.g. 3/4 -> {2}, {4},)
     const pieces: number[] = [];
     let curDen = wDen;
     let curUnit = 1;
-    // Collect power-of-2 factors of wDen
     const availUnits: Array<{ unit: number; div: number }> = [{ unit: 1, div: wDen }];
     while (curDen % 2 === 0 && curDen > 1) {
       curDen /= 2;
@@ -1042,49 +1175,72 @@ function emitAqWorkSlotItems(params: {
         head += svZeroTag;
         state.svIsZero = true;
       }
+      if (first && leadSlideTag) {
+        head += leadSlideTag;
+      }
       items.push(`${head}${first ? slot.bodyContent : ''},`);
       first = false;
     }
     return items;
   }
 
-  // Case 2: Fixed-second or non-integer-div slot with front and/or back pulse
+  // Case 2: Fixed-second or non-integer-div slot with front, back, or constant-SV slide pulse
   if (slot.fixedSlotSec !== null || slot.wholeNum === null || slot.wholeDen === null) {
     const totalSec = slot.slotDurationSec;
     const targetPulseSec = 240 / (slot.bpm * maxDiv);
-    const maxSinglePulse = totalSec * (hasFront && hasBack ? 0.25 : 0.5);
+    const hasLead = hasFront || hasSlideNoFunc;
+    const maxSinglePulse = totalSec * (hasLead && hasBack ? 0.25 : 0.5);
     const pulseSec = Math.min(maxSinglePulse, targetPulseSec);
-    const freezeSec = Math.max(1e-6, totalSec - (hasFront ? pulseSec : 0) - (hasBack ? pulseSec : 0));
+    const freezeSec = Math.max(1e-6, totalSec - (hasLead ? pulseSec : 0) - (hasBack ? pulseSec : 0));
 
     let bodyPlaced = false;
-    if (hasFront) {
-      const svStr = recordSv(frontJump / Math.max(1e-9, vEff * pulseSec));
-      items.push(
-        `${inlineBpmPrefix}${emitFixedPrefix(pulseSec)}${buildSvTag(targets, svStr)}${slot.bodyContent},`
-      );
+    let slideOffPending = hasSlideNoFunc;
+    if (hasLead) {
+      let svTag = '';
+      if (hasFront) {
+        const svStr = recordSv(frontJump / Math.max(1e-9, vEff * pulseSec));
+        svTag = buildSvTag(targets, svStr);
+        state.svIsZero = false;
+        state.pulseCount++;
+      } else if (!state.svIsZero) {
+        svTag = svZeroTag;
+        state.svIsZero = true;
+      }
+      const slideOn = hasSlideNoFunc ? '<SV*slide=1>' : leadSlideTag;
+      items.push(`${inlineBpmPrefix}${emitFixedPrefix(pulseSec)}${svTag}${slideOn}${slot.bodyContent},`);
       bodyPlaced = true;
-      state.svIsZero = false;
-      state.pulseCount++;
     }
     if (freezeSec > 1e-6) {
-      const head = `${bodyPlaced ? '' : inlineBpmPrefix}${emitFixedPrefix(freezeSec)}${state.svIsZero ? '' : svZeroTag}`;
+      const slideTag = slideOffPending
+        ? '<SV*slide=0>'
+        : !bodyPlaced
+        ? leadSlideTag
+        : '';
+      slideOffPending = false;
+      const head = `${bodyPlaced ? '' : inlineBpmPrefix}${emitFixedPrefix(freezeSec)}${state.svIsZero ? '' : svZeroTag}${slideTag}`;
       items.push(`${head}${bodyPlaced ? '' : slot.bodyContent},`);
       bodyPlaced = true;
       state.svIsZero = true;
     }
     if (hasBack) {
       const svStr = recordSv(backJump / Math.max(1e-9, vEff * pulseSec));
-      items.push(`${bodyPlaced ? '' : inlineBpmPrefix}${emitFixedPrefix(pulseSec)}${buildSvTag(targets, svStr)},`);
+      const slideTag = slideOffPending
+        ? '<SV*slide=0>'
+        : !bodyPlaced
+        ? leadSlideTag
+        : '';
+      items.push(`${bodyPlaced ? '' : inlineBpmPrefix}${emitFixedPrefix(pulseSec)}${buildSvTag(targets, svStr)}${slideTag}${bodyPlaced ? '' : slot.bodyContent},`);
       state.svIsZero = false;
       state.pulseCount++;
     }
     return items;
   }
 
-  // Case 3: Exact rational `wNum / wDen` with leading and/or trailing binary-subdivision pulse
+  // Case 3: Exact rational `wNum / wDen` with leading, trailing, and/or constant-SV slide pulse
   const wNum = slot.wholeNum;
   const wDen = slot.wholeDen;
-  const minTicksNeeded = hasFront && hasBack ? 3 : 2;
+  const hasLeadTick = hasFront || hasSlideNoFunc;
+  const minTicksNeeded = hasLeadTick && hasBack ? 3 : 2;
   let steps = 0;
   let pow2 = 1;
   while (wDen * pow2 * 2 <= maxDiv && steps < 14) {
@@ -1103,13 +1259,10 @@ function emitAqWorkSlotItems(params: {
   const pulseDt = 240 / (slot.bpm * pulseDiv);
 
   const totalTicks = wNum * pow2;
-  const frontTicks = hasFront ? 1 : 0;
+  const leadTicks = hasLeadTick ? 1 : 0;
   const backTicks = hasBack ? 1 : 0;
-  const midTicks = totalTicks - frontTicks - backTicks;
+  const midTicks = totalTicks - leadTicks - backTicks;
 
-  // Decompose `midTicks / pulseDiv` into exact Simai `{div}` pieces (sum === midTicks / pulseDiv)
-  // Collect all power-of-2 multiples of base unit dividing `pulseDiv`:
-  // unit 2^j corresponds to div = pulseDiv / 2^j (valid integer whenever `pulseDiv % 2^j === 0`).
   const midDivs: number[] = [];
   if (midTicks > 0) {
     const unitList: Array<{ unit: number; div: number }> = [];
@@ -1128,27 +1281,40 @@ function emitAqWorkSlotItems(params: {
         rem -= unitList[idx].unit;
       }
     }
-    // Classic AQ (back-only): descending duration (small div -> large div), e.g. {16},{32},{64},{128}
-    // Front-only (`k=0`): ascending duration (large div -> small div), e.g. {128}<SV*P>1,<SV*0>,{64},{32},{16}
-    // Both front & back (`custom`): descending duration fits smoothly between {pulseDiv} front and {pulseDiv} back
-    if (hasFront && !hasBack) {
+    // Front-only or constant-SV slide-only (no back pulse): ascending duration ({1024},{512},...{8})
+    if (hasLeadTick && !hasBack) {
       midDivs.reverse();
     }
   }
 
   let bodyPlaced = false;
-  if (hasFront) {
-    const svStr = recordSv(frontJump / Math.max(1e-9, vEff * pulseDt));
-    const head = `${inlineBpmPrefix}${emitDivPrefix(pulseDiv)}${buildSvTag(targets, svStr)}`;
+  let slideOffPending = hasSlideNoFunc;
+  if (hasLeadTick) {
+    let svTag = '';
+    if (hasFront) {
+      const svStr = recordSv(frontJump / Math.max(1e-9, vEff * pulseDt));
+      svTag = buildSvTag(targets, svStr);
+      state.svIsZero = false;
+      state.pulseCount++;
+    } else if (!state.svIsZero) {
+      svTag = svZeroTag;
+      state.svIsZero = true;
+    }
+    const slideOn = hasSlideNoFunc ? '<SV*slide=1>' : leadSlideTag;
+    const head = `${inlineBpmPrefix}${emitDivPrefix(pulseDiv)}${svTag}${slideOn}`;
     items.push(`${head}${slot.bodyContent},`);
     bodyPlaced = true;
-    state.svIsZero = false;
-    state.pulseCount++;
   }
 
   for (let m = 0; m < midDivs.length; m++) {
     const d = midDivs[m];
-    const head = `${bodyPlaced ? '' : inlineBpmPrefix}${emitDivPrefix(d)}${state.svIsZero ? '' : svZeroTag}`;
+    const slideTag = slideOffPending
+      ? '<SV*slide=0>'
+      : !bodyPlaced
+      ? leadSlideTag
+      : '';
+    slideOffPending = false;
+    const head = `${bodyPlaced ? '' : inlineBpmPrefix}${emitDivPrefix(d)}${state.svIsZero ? '' : svZeroTag}${slideTag}`;
     items.push(`${head}${bodyPlaced ? '' : slot.bodyContent},`);
     bodyPlaced = true;
     state.svIsZero = true;
@@ -1156,7 +1322,12 @@ function emitAqWorkSlotItems(params: {
 
   if (hasBack) {
     const svStr = recordSv(backJump / Math.max(1e-9, vEff * pulseDt));
-    const head = `${bodyPlaced ? '' : inlineBpmPrefix}${emitDivPrefix(pulseDiv)}${buildSvTag(targets, svStr)}`;
+    const slideTag = slideOffPending
+      ? '<SV*slide=0>'
+      : !bodyPlaced
+      ? leadSlideTag
+      : '';
+    const head = `${bodyPlaced ? '' : inlineBpmPrefix}${emitDivPrefix(pulseDiv)}${buildSvTag(targets, svStr)}${slideTag}`;
     items.push(`${head}${bodyPlaced ? '' : slot.bodyContent},`);
     state.svIsZero = false;
     state.pulseCount++;
@@ -1309,6 +1480,8 @@ export function convertChartToAqSv(
   }
 
   const svZeroTag = buildSvTag(cfg.targets, '0');
+  const slideFuncDurStr = maxDiv % 2 === 0 ? `${maxDiv / 2}:1` : `${maxDiv}:2`;
+  const slideFuncTag = `<SV*slide=(1,0,${slideFuncDurStr},linear)>`;
   const slotGroups: Array<{
     leadingBpmLine: string | null;
     breakBefore: boolean;
@@ -1349,25 +1522,35 @@ export function convertChartToAqSv(
       precision,
       targets: cfg.targets,
       svZeroTag,
+      slideAdvanceNoFunc: cfg.slideAdvanceNoFunc,
+      slideFuncTag,
       state: emitState,
     });
 
     slotGroups.push({ leadingBpmLine, breakBefore, items });
   }
 
-  // Replace the final <SV*...> tag with <SV*1> when restoreSvAtEnd is enabled
+  // Replace the final global/target <SV*...> tag with <SV*1> when restoreSvAtEnd is enabled
+  // (skip slide-only `<SV*slide=...>` tags emitted by slide per-measure advance)
   if (cfg.restoreSvAtEnd) {
     const restoreTag = buildSvTag(cfg.targets, '1');
+    const skipSlideOnly = cfg.slideAdvanceBeatsPerMeasure > 0;
     outer: for (let g = slotGroups.length - 1; g >= 0; g--) {
       const arr = slotGroups[g].items;
       for (let k = arr.length - 1; k >= 0; k--) {
-        const idx = arr[k].lastIndexOf('<SV*');
-        if (idx !== -1) {
+        let searchFrom = arr[k].length;
+        while (searchFrom > 0) {
+          const idx = arr[k].lastIndexOf('<SV*', searchFrom - 1);
+          if (idx === -1) break;
           const closeIdx = arr[k].indexOf('>', idx);
           if (closeIdx !== -1) {
-            arr[k] = arr[k].slice(0, idx) + restoreTag + arr[k].slice(closeIdx + 1);
-            break outer;
+            const tag = arr[k].slice(idx, closeIdx + 1);
+            if (!(skipSlideOnly && tag.startsWith('<SV*slide='))) {
+              arr[k] = arr[k].slice(0, idx) + restoreTag + arr[k].slice(closeIdx + 1);
+              break outer;
+            }
           }
+          searchFrom = idx;
         }
       }
     }

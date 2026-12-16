@@ -26,6 +26,7 @@ import {
   resolveQuickDuration,
 } from '../core/quickGen';
 import { AqConvertConfig } from '../core/aqConverter';
+import { ChartOrganizeConfig, describeOrganizeAction } from '../core/chartOrganizer';
 import { UI_TEXT } from '../config/uiText';
 import { playTap } from '../utils/sound';
 
@@ -44,6 +45,7 @@ export interface HistoryEntry {
   quickSubFeature?: QuickSubFeature;
   quickConfig?: QuickPositionConfig;
   aqConfig?: AqConvertConfig;
+  organizeConfig?: ChartOrganizeConfig;
   baseRingSpeed?: number;
   seedRefreshCount?: number;
 }
@@ -418,7 +420,23 @@ const HistoryCardInner: React.FC<HistoryCardProps> = ({
                   const isPulsing = item.id === pulsingId;
                   const isQuick = item.workspaceMode === 'quick';
                   const isAq = isQuick && item.quickSubFeature === 'aq_sv' && Boolean(item.aqConfig);
-                  const varChips = isAq && item.aqConfig
+                  const isOrganize =
+                    isQuick && item.quickSubFeature === 'chart_organize' && Boolean(item.organizeConfig);
+                  const varChips = isOrganize && item.organizeConfig
+                    ? [
+                        { label: describeOrganizeAction(item.organizeConfig), cls: 'chip-x' },
+                        ...(item.organizeConfig.action === 'clear_effects' &&
+                        item.organizeConfig.clearEffectScope === 'selected' &&
+                        item.organizeConfig.selectedNoteTargets.length > 0
+                          ? [
+                              {
+                                label: `对象: ${item.organizeConfig.selectedNoteTargets.join('+')}`,
+                                cls: 'chip-rgb',
+                              },
+                            ]
+                          : []),
+                      ]
+                    : isAq && item.aqConfig
                     ? [
                         { label: `最大分音 {${item.aqConfig.maxDiv}}`, cls: 'chip-x' },
                         { label: `间距 ${item.aqConfig.noteSpacing} (${item.aqConfig.spacingMode === 'proportional' ? '比例' : '等距'})`, cls: 'chip-y' },
@@ -483,7 +501,13 @@ const HistoryCardInner: React.FC<HistoryCardProps> = ({
                         </div>
                       </div>
 
-                      {isQuick && item.quickSubFeature === 'aq_sv' && item.aqConfig ? (
+                      {isOrganize && item.organizeConfig ? (
+                        <div className="history-detail-stats">
+                          <span>一键整理谱面</span>
+                          <span>{describeOrganizeAction(item.organizeConfig)}</span>
+                          <span>{item.charCount} 字</span>
+                        </div>
+                      ) : isQuick && item.quickSubFeature === 'aq_sv' && item.aqConfig ? (
                         <div className="history-detail-stats">
                           <span>AQ 变速</span>
                           <span>流速 {item.baseRingSpeed ?? 7.5}</span>

@@ -97,6 +97,10 @@ export interface AlphaIssue {
   line?: number;
   /** 1-based slot number in output (populated by analyzeAlphaOutput) */
   slot?: number;
+  /** Exact 0-based character offset start in the analyzed text (for click-to-jump) */
+  charStart?: number;
+  /** Exact 0-based character offset end (exclusive) in the analyzed text */
+  charEnd?: number;
 }
 
 export interface AlphaTokenConstraint {
@@ -2398,7 +2402,10 @@ function validateOutsideChartSlot(
   tokenConstraints: Map<number, AlphaTokenConstraint>,
   hadPriorSlotContent = false
 ): { recognized: boolean; producedNonMarkerContent: boolean } {
-  const text = slotOutside.trim();
+  const text = slotOutside
+    .replace(/@\*|\*@|@(?:NULL|[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?)(?![0-9a-fA-F])/g, ' ')
+    .replace(/^\s*@\s*/, '')
+    .trim();
   if (!text) return { recognized: false, producedNonMarkerContent: false };
 
   const initialErrCount = issues.length;
@@ -2635,10 +2642,11 @@ function validateOutsideChartSlot(
       continue;
     }
 
-    const isTouch = /^(?:[ABDE][1-8]|C[12]?)(?:[fh]|\[[^\]]+\])*$/.test(tok);
+    const isTouch = /^(?:[ABDE][1-8]|C[12]?)(?:[fhm]|\[[^\]]+\])*$/.test(tok);
     const isMultiTap = /^[1-8]{2,8}$/.test(tok);
+    // Modifiers (b/x/h/f/$/!/?/@/m/d) are valid both before and after [duration] on holds & slides
     const isButtonNote =
-      /^[1-8][bxhf$!?@md]*(?:\[[^\]]+\])?(?:(?:pp|qq|[-^v<>pqszVw])[1-8]+d?(?:\[[^\]]+\])?[bxhf$!?@md]*(?:\*(?:pp|qq|[-^v<>pqszVw])[1-8]+d?(?:\[[^\]]+\])?[bxhf$!?@md]*)*)*$/.test(
+      /^[1-8][bxhf$!?@md]*(?:\[[^\]]+\][bxhf$!?@md]*)?(?:(?:(?:pp|qq|[-^v<>pqszVw])[1-8]+[bxhf$!?@md]*(?:\[[^\]]+\][bxhf$!?@md]*)?)+(?:\*(?:(?:pp|qq|[-^v<>pqszVw])[1-8]+[bxhf$!?@md]*(?:\[[^\]]+\][bxhf$!?@md]*)?)+)*)?$/.test(
         tok
       );
 
@@ -2686,11 +2694,42 @@ export function countTopLevelTemplateCommas(parts: GenericTemplatePart[]): numbe
   return commas;
 }
 
+function stripCommentsPreservingOffsets(source: string): string {
+  const chars: string[] = [];
+  let i = 0;
+  const len = source.length;
+  while (i < len) {
+    if (i + 1 < len && source[i] === '|' && source[i + 1] === '*') {
+      const end = source.indexOf('*|', i + 2);
+      const stop = end === -1 ? len : end + 2;
+      for (let k = i; k < stop; k++) {
+        chars.push(source[k] === '\n' ? '\n' : ' ');
+      }
+      i = stop;
+      continue;
+    }
+    if (i + 1 < len && source[i] === '|' && source[i + 1] === '|') {
+      const nl = source.indexOf('\n', i + 2);
+      const stop = nl === -1 ? len : nl;
+      for (let k = i; k < stop; k++) {
+        chars.push(' ');
+      }
+      i = stop;
+      continue;
+    }
+    chars.push(source[i]);
+    i++;
+  }
+  return chars.join('');
+}
+
 function splitTopLevelSlotsWithLocation(
   source: string
-): Array<{ text: string; line: number; slot: number }> {
-  const slots: Array<{ text: string; line: number; slot: number }> = [];
-  const normalized = source.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+): Array<{ text: string; line: number; slot: number; charStart: number; charEnd: number }> {
+  const slots: Array<{ text: string; line: number; slot: number; charStart: number; charEnd: number }> = [];
+  const normalized = stripCommentsPreservingOffsets(
+    source.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
+  );
   let angle = 0;
   let paren = 0;
   let bracket = 0;
@@ -2700,7 +2739,8 @@ function splitTopLevelSlotsWithLocation(
   let slotStartLine = 1;
   let slotIndex = 1;
 
-  const pushSlot = (rawSlice: string, baseLine: number) => {
+  const pushSlot = (rawStart: number, rawEnd: number, baseLine: number) => {
+    const rawSlice = normalized.slice(rawStart, rawEnd);
     let leadIdx = 0;
     let adjustedLine = baseLine;
     while (
@@ -2714,6 +2754,8 @@ function splitTopLevelSlotsWithLocation(
       text: rawSlice.slice(leadIdx),
       line: adjustedLine,
       slot: slotIndex++,
+      charStart: rawStart + leadIdx,
+      charEnd: rawEnd,
     });
   };
 
@@ -2736,12 +2778,12 @@ function splitTopLevelSlotsWithLocation(
     else if (ch === '{') brace++;
     else if (ch === '}' && brace > 0) brace--;
     else if (ch === ',' && angle === 0 && paren === 0 && bracket === 0 && brace === 0) {
-      pushSlot(normalized.slice(start, i), slotStartLine);
+      pushSlot(start, i, slotStartLine);
       start = i + 1;
       slotStartLine = curLine;
     }
   }
-  pushSlot(normalized.slice(start), slotStartLine);
+  pushSlot(start, normalized.length, slotStartLine);
   return slots;
 }
 
@@ -2780,12 +2822,19 @@ function analyzeSerializedChart(
     let slotHadNonMarkerContent = false;
     let curLine = entry.line;
     let outsideLineBuf = '';
+    let outsideStartIdx = -1;
     let i = 0;
 
     const flushOutsideLine = (lineNum: number) => {
-      const trimmed = outsideLineBuf.trim();
+      const rawBuf = outsideLineBuf;
+      const bufStart = outsideStartIdx;
       outsideLineBuf = '';
+      outsideStartIdx = -1;
+      const trimmed = rawBuf.trim();
       if (!trimmed) return;
+      const leadWs = rawBuf.length - rawBuf.trimStart().length;
+      const absStart = entry.charStart + (bufStart >= 0 ? bufStart + leadWs : 0);
+      const absEnd = absStart + trimmed.length;
       const lineIssues: AlphaIssue[] = [];
       const res = validateOutsideChartSlot(
         trimmed,
@@ -2796,7 +2845,7 @@ function analyzeSerializedChart(
       if (res.recognized) outsideRecognized = true;
       if (res.producedNonMarkerContent) slotHadNonMarkerContent = true;
       for (const iss of lineIssues) {
-        slotIssues.push({ ...iss, localLine: lineNum });
+        slotIssues.push({ ...iss, localLine: lineNum, charStart: absStart, charEnd: absEnd });
       }
     };
 
@@ -2826,6 +2875,8 @@ function analyzeSerializedChart(
             code: 'syntax',
             message: `指令被打断：“${snippet(slot.slice(i, nextNl))}”`,
             localLine: curLine,
+            charStart: entry.charStart + i,
+            charEnd: entry.charStart + nextNl,
           });
           curLine++;
           i = nextNl + 1;
@@ -2840,6 +2891,8 @@ function analyzeSerializedChart(
             code: 'syntax',
             message: '存在未闭合的 "<"，请补充 ">"',
             localLine: curLine,
+            charStart: entry.charStart + i,
+            charEnd: entry.charStart + (nextOpen !== -1 ? nextOpen : slot.length),
           });
           if (nextOpen !== -1) {
             i = nextOpen;
@@ -2849,7 +2902,7 @@ function analyzeSerializedChart(
         }
 
         flushOutsideLine(curLine);
-        slotHadNonMarkerContent = true;
+        // Alpha effect tags (<CMD*...>) before {div} or (bpm) are completely valid and do NOT trigger marker_position warnings.
 
         const tagInner = slot.slice(i + 1, close);
         const tagIssues: AlphaIssue[] = [];
@@ -2862,7 +2915,12 @@ function analyzeSerializedChart(
         );
         const tagHadErr = tagIssues.some((x) => x.severity === 'error');
         for (const iss of tagIssues) {
-          slotIssues.push({ ...iss, localLine: curLine });
+          slotIssues.push({
+            ...iss,
+            localLine: curLine,
+            charStart: entry.charStart + i,
+            charEnd: entry.charStart + close + 1,
+          });
         }
         if (scopes.length > 0 && !tagHadErr) {
           slotValidCommands++;
@@ -2875,6 +2933,8 @@ function analyzeSerializedChart(
               code: 'overlap',
               message: `同槽位效果重叠：${sc}（仅最后一个效果会生效）`,
               localLine: curLine,
+              charStart: entry.charStart + i,
+              charEnd: entry.charStart + close + 1,
             });
           }
         }
@@ -2889,9 +2949,12 @@ function analyzeSerializedChart(
           code: 'syntax',
           message: '检测到多余的 ">"',
           localLine: curLine,
+          charStart: entry.charStart + i,
+          charEnd: entry.charStart + i + 1,
         });
         i++;
       } else {
+        if (outsideStartIdx === -1) outsideStartIdx = i;
         outsideLineBuf += ch;
         i++;
       }
@@ -3025,9 +3088,6 @@ export function analyzeAlphaTemplateMarkers(
       }
 
       if (ch === '<' && (angleDepth > 0 || !isSimaiSlideAngle(txt, i))) {
-        if (angleDepth === 0 && bracketDepth === 0) {
-          seenSlotContent = true;
-        }
         angleDepth++;
         continue;
       }

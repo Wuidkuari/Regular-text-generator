@@ -60,6 +60,7 @@ import { NumericInput } from './NumericInput';
 import { QuickConfigSection } from './QuickConfigSection';
 import { AppWorkspaceMode, QuickPositionConfig, QuickSubFeature } from '../core/quickGen';
 import { AqConvertConfig } from '../core/aqConverter';
+import { ChartOrganizeConfig } from '../core/chartOrganizer';
 
 interface ConfigPanelProps {
   workspaceMode: AppWorkspaceMode;
@@ -67,6 +68,7 @@ interface ConfigPanelProps {
   config: GeneratorConfig;
   quickConfig: QuickPositionConfig;
   aqConfig: AqConvertConfig;
+  organizeConfig: ChartOrganizeConfig;
   baseRingSpeed: number;
   formulaErrors: Record<string, string>;
   alphaTemplateReport: AlphaAnalysisReport | null;
@@ -76,6 +78,7 @@ interface ConfigPanelProps {
   onQuickChange: (patch: Partial<QuickPositionConfig>) => void;
   onQuickChannelChange: (patch: Partial<CurveChannelConfig>) => void;
   onAqChange: (patch: Partial<AqConvertConfig>) => void;
+  onOrganizeChange: (patch: Partial<ChartOrganizeConfig>) => void;
   onChange: (patch: Partial<GeneratorConfig>) => void;
   onToggleAlphaMode: (next: boolean) => void;
   onAddVariable: (category: VarCategory) => void;
@@ -221,6 +224,7 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
   config,
   quickConfig,
   aqConfig,
+  organizeConfig,
   baseRingSpeed,
   formulaErrors,
   alphaTemplateReport,
@@ -230,6 +234,7 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
   onQuickChange,
   onQuickChannelChange,
   onAqChange,
+  onOrganizeChange,
   onChange,
   onToggleAlphaMode,
   onAddVariable,
@@ -979,6 +984,7 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
           quickSubFeature={quickSubFeature}
           quickConfig={quickConfig}
           aqConfig={aqConfig}
+          organizeConfig={organizeConfig}
           baseRingSpeed={baseRingSpeed}
           formulaErrors={formulaErrors}
           pulseGenerate={pulseGenerate}
@@ -986,6 +992,7 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
           onQuickChange={onQuickChange}
           onQuickChannelChange={onQuickChannelChange}
           onAqChange={onAqChange}
+          onOrganizeChange={onOrganizeChange}
           onGenerate={onGenerate}
         />
       ) : (

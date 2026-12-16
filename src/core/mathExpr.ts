@@ -27,9 +27,11 @@ export type ExprNode =
       kind: 'rand';
       freq?: ExprNode;
       mode?: ExprNode;
-      rangeStart?: ExprNode;
-      rangeEnd?: ExprNode;
       id?: ExprNode;
+      domainStart?: ExprNode;
+      domainEnd?: ExprNode;
+      valMin?: ExprNode;
+      valMax?: ExprNode;
     };
 
 export interface CompileOptions {
@@ -97,7 +99,7 @@ export const MATH_CONSTANTS = Object.keys(CONSTANTS);
 export const MATH_FUNCTIONS = Object.keys(FUNCTIONS);
 export const RANDOM_FUNCTION_NAME = 'RAND';
 
-export type RandParamKey = 'freq' | 'mode' | 'range' | 'id';
+export type RandParamKey = 'freq' | 'mode' | 'id' | 'domain' | 'range';
 
 export interface RandParamSpec {
   key: RandParamKey;
@@ -136,13 +138,19 @@ export const RAND_PARAM_SPECS: RandParamSpec[] = [
     label: 'mode',
     hint: '过渡方式：0 step / 1 linear / 2 smooth / 3 smoother / 4 cosine / 5 spline / 6 easein / 7 easeout（默认 linear）',
   },
+  { key: 'id', label: 'id', hint: '随机编号（同号同参数结果一致，默认 0）' },
   {
-    key: 'range',
-    label: 'range=[a,b]',
+    key: 'domain',
+    label: 'domain=[a,b]',
     hint: '生效定义域 [起点t, 终点t]（须满足 0 ≤ 起点 < 终点 ≤ 1，默认 [0, 1]）',
     isBracketed: true,
   },
-  { key: 'id', label: 'id', hint: '随机编号（同号同参数结果一致，默认 0）' },
+  {
+    key: 'range',
+    label: 'range=[lo,hi]',
+    hint: '输出取值范围 [下限, 上限]（默认 [0, 1]，支持任意实数）',
+    isBracketed: true,
+  },
 ];
 
 export const RAND_PARAM_KEYS: RandParamKey[] = RAND_PARAM_SPECS.map((s) => s.key);
@@ -202,18 +210,21 @@ function hashToUnitFloat(seed: number, channelId: number, latticeIdx: number): n
 }
 
 /**
- * Evaluate simplified `RAND(freq=, mode=, range=[start, end], id=)` with fixed [0, 1] value range.
+ * Evaluate `RAND(freq=, mode=, id=, domain=[start, end], range=[lo, hi])`:
  * - freq:   sampling segments across active domain (default 8; <=0 per-point)
  * - mode:   0=step, 1=linear (default), 2=smooth, 3=smoother, 4=cosine, 5=spline, 6=easein, 7=easeout
- * - range:  [domStart, domEnd] within [0, 1] with domStart < domEnd (default [0, 1]; returns 0 outside)
  * - id:     channel ID (default 0; same id + same params => identical random curve)
+ * - domain: [domStart, domEnd] within [0, 1] with domStart < domEnd (default [0, 1]; returns 0 outside)
+ * - range:  [valMin, valMax] output value bounds (default [0, 1])
  */
 function evaluateRandValues(
   freq: number,
   interp: number,
+  channelId: number,
   domStart: number,
   domEnd: number,
-  channelId: number,
+  valMin: number,
+  valMax: number,
   t: number,
   seed: number
 ): number {
@@ -222,6 +233,8 @@ function evaluateRandValues(
     !Number.isFinite(interp) ||
     !Number.isFinite(domStart) ||
     !Number.isFinite(domEnd) ||
+    !Number.isFinite(valMin) ||
+    !Number.isFinite(valMax) ||
     !Number.isFinite(channelId)
   ) {
     return 0;
@@ -236,12 +249,13 @@ function evaluateRandValues(
 
   const domSpan = domEnd - domStart;
   const u = domSpan > eps ? Math.max(0, Math.min(1, (t - domStart) / domSpan)) : 0;
+  const mapOut = (unit: number): number => valMin + (valMax - valMin) * unit;
 
   const sampleAtLattice = (k: number): number => hashToUnitFloat(seed, cid, k);
 
   if (freq <= 0) {
     const key = Math.round(t * 1000000);
-    return sampleAtLattice(key);
+    return mapOut(sampleAtLattice(key));
   }
 
   const clampedFreq = Math.min(10000, freq);
@@ -252,14 +266,14 @@ function evaluateRandValues(
   if (mode === 0) {
     // 0: step
     const maxStepIdx = Math.max(0, Math.ceil(clampedFreq) - 1);
-    return sampleAtLattice(Math.min(i0, maxStepIdx));
+    return mapOut(sampleAtLattice(Math.min(i0, maxStepIdx)));
   }
 
   if (mode === 1) {
     // 1: linear
     const v0 = sampleAtLattice(i0);
     const v1 = sampleAtLattice(i0 + 1);
-    return v0 + (v1 - v0) * frac;
+    return mapOut(v0 + (v1 - v0) * frac);
   }
 
   if (mode === 2) {
@@ -267,7 +281,7 @@ function evaluateRandValues(
     const s = frac * frac * (3 - 2 * frac);
     const v0 = sampleAtLattice(i0);
     const v1 = sampleAtLattice(i0 + 1);
-    return v0 + (v1 - v0) * s;
+    return mapOut(v0 + (v1 - v0) * s);
   }
 
   if (mode === 3) {
@@ -275,7 +289,7 @@ function evaluateRandValues(
     const s = frac * frac * frac * (frac * (frac * 6 - 15) + 10);
     const v0 = sampleAtLattice(i0);
     const v1 = sampleAtLattice(i0 + 1);
-    return v0 + (v1 - v0) * s;
+    return mapOut(v0 + (v1 - v0) * s);
   }
 
   if (mode === 4) {
@@ -283,7 +297,7 @@ function evaluateRandValues(
     const s = (1 - Math.cos(Math.PI * frac)) * 0.5;
     const v0 = sampleAtLattice(i0);
     const v1 = sampleAtLattice(i0 + 1);
-    return v0 + (v1 - v0) * s;
+    return mapOut(v0 + (v1 - v0) * s);
   }
 
   if (mode === 5) {
@@ -301,7 +315,7 @@ function evaluateRandValues(
         (-p0 + p2) * f +
         (2 * p0 - 5 * p1 + 4 * p2 - p3) * f2 +
         (-p0 + 3 * p1 - 3 * p2 + p3) * f3);
-    return Math.max(0, Math.min(1, val));
+    return mapOut(Math.max(0, Math.min(1, val)));
   }
 
   if (mode === 6) {
@@ -309,7 +323,7 @@ function evaluateRandValues(
     const s = frac * frac;
     const v0 = sampleAtLattice(i0);
     const v1 = sampleAtLattice(i0 + 1);
-    return v0 + (v1 - v0) * s;
+    return mapOut(v0 + (v1 - v0) * s);
   }
 
   // 7: easeout (quadratic ease-out)
@@ -317,7 +331,7 @@ function evaluateRandValues(
   const s = 1 - inv * inv;
   const v0 = sampleAtLattice(i0);
   const v1 = sampleAtLattice(i0 + 1);
-  return v0 + (v1 - v0) * s;
+  return mapOut(v0 + (v1 - v0) * s);
 }
 
 export interface FormulaQuickItem {
@@ -337,8 +351,8 @@ export const FORMULA_QUICK_ITEMS: FormulaQuickItem[] = [
     label: 'RAND()',
     insert: 'RAND()',
     cursorBack: 1,
-    syntax: 'RAND(freq=, mode=, range=[a,b], id=)',
-    desc: '输出0~1随机数，支持多种模式；括号内按Tab补全关键字，支持位置或关键字参数',
+    syntax: 'RAND(freq=, mode=, id=, domain=[a,b], range=[lo,hi])',
+    desc: '输出随机数（默认 0~1），支持留空逗号省略参数、多种过渡模式与自定义值域；括号内按Tab补全关键字',
     specialKind: 'rand',
   },
   { label: 'pi', insert: 'pi', syntax: 'pi', desc: '圆周率 π ≈ 3.14159' },
@@ -676,43 +690,65 @@ class Parser {
     return { kind: 'number', value: val };
   }
 
-  private parseRangeBracket(): { start: ExprNode; end: ExprNode } {
+  private parseBracketPair(
+    paramName: 'domain' | 'range',
+    enforceUnitDomain: boolean
+  ): { start: ExprNode; end: ExprNode } {
     if (this.peek()?.type !== 'lbracket') {
-      throw new Error('range 参数须使用方括号 [起点, 终点]');
+      throw new Error(`${paramName} 参数须使用方括号 [${enforceUnitDomain ? '起点, 终点' : '下限, 上限'}]`);
     }
     this.consume();
     if (this.peek()?.type === 'rbracket') {
-      throw new Error('range 方括号不能为空，请填写 [起点, 终点]');
+      throw new Error(`${paramName} 方括号不能为空，请填写 [${enforceUnitDomain ? '起点, 终点' : '下限, 上限'}]`);
     }
     const start = this.parseAddSub();
     if (this.peek()?.type !== 'comma') {
-      throw new Error('range 参数格式应为 [起点, 终点]');
+      throw new Error(`${paramName} 参数格式应为 [${enforceUnitDomain ? '起点, 终点' : '下限, 上限'}]`);
     }
     this.consume();
     const end = this.parseAddSub();
     if (this.peek()?.type !== 'rbracket') {
-      throw new Error('range 缺少右方括号 "]"');
+      throw new Error(`${paramName} 缺少右方括号 "]"`);
     }
     this.consume();
 
-    if (!this.isConstantNode(start) || !this.isConstantNode(end)) {
-      throw new Error('RAND 的 range 边界须为 [0, 1] 内的常量数值');
+    if (enforceUnitDomain) {
+      if (!this.isConstantNode(start) || !this.isConstantNode(end)) {
+        throw new Error('RAND 的 domain 边界须为 [0, 1] 内的常量数值');
+      }
+      const sVal = evalNode(start, {}, 0);
+      const eVal = evalNode(end, {}, 0);
+      if (!Number.isFinite(sVal) || !Number.isFinite(eVal)) {
+        throw new Error('RAND 的 domain 边界必须为有效数值');
+      }
+      if (sVal < 0 || sVal > 1 || eVal < 0 || eVal > 1) {
+        throw new Error(`RAND 的 domain 超出范围，最宽为 [0, 1]（当前 [${sVal}, ${eVal}]）`);
+      }
+      if (sVal >= eVal) {
+        throw new Error(`RAND 的 domain 左边界必须小于右边界（当前 [${sVal}, ${eVal}]）`);
+      }
+      return {
+        start: { kind: 'number', value: sVal },
+        end: { kind: 'number', value: eVal },
+      };
     }
-    const sVal = evalNode(start, {}, 0);
-    const eVal = evalNode(end, {}, 0);
-    if (!Number.isFinite(sVal) || !Number.isFinite(eVal)) {
-      throw new Error('RAND 的 range 边界必须为有效数值');
+
+    // Value range=[lo, hi]: allows any real numbers/expressions; check lo <= hi when constant
+    if (this.isConstantNode(start) && this.isConstantNode(end)) {
+      const loVal = evalNode(start, {}, 0);
+      const hiVal = evalNode(end, {}, 0);
+      if (!Number.isFinite(loVal) || !Number.isFinite(hiVal)) {
+        throw new Error('RAND 的 range 边界必须为有效数值');
+      }
+      if (loVal > hiVal) {
+        throw new Error(`RAND 的 range 下限不能大于上限（当前 [${loVal}, ${hiVal}]）`);
+      }
+      return {
+        start: { kind: 'number', value: loVal },
+        end: { kind: 'number', value: hiVal },
+      };
     }
-    if (sVal < 0 || sVal > 1 || eVal < 0 || eVal > 1) {
-      throw new Error(`RAND 的 range 超出范围，最宽为 [0, 1]（当前 [${sVal}, ${eVal}]）`);
-    }
-    if (sVal >= eVal) {
-      throw new Error(`RAND 的 range 左边界必须小于右边界（当前 [${sVal}, ${eVal}]）`);
-    }
-    return {
-      start: { kind: 'number', value: sVal },
-      end: { kind: 'number', value: eVal },
-    };
+    return { start, end };
   }
 
   private parseRandCall(): ExprNode {
@@ -727,10 +763,14 @@ class Parser {
         throw new Error(`RAND 参数 "${key}" 重复`);
       }
       used.add(key);
-      if (key === 'range') {
-        const pair = this.parseRangeBracket();
-        result.rangeStart = pair.start;
-        result.rangeEnd = pair.end;
+      if (key === 'domain') {
+        const pair = this.parseBracketPair('domain', true);
+        result.domainStart = pair.start;
+        result.domainEnd = pair.end;
+      } else if (key === 'range') {
+        const pair = this.parseBracketPair('range', false);
+        result.valMin = pair.start;
+        result.valMax = pair.end;
       } else if (key === 'mode') {
         result.mode = this.parseRandModeArg();
       } else {
@@ -743,6 +783,23 @@ class Parser {
     if (this.peek()?.type !== 'rparen') {
       while (true) {
         const cur = this.peek();
+        if (cur?.type === 'rparen') {
+          // Allow omitted trailing positional argument (e.g. `RAND(8,)`)
+          break;
+        }
+        // Empty comma omits this positional slot and keeps its default value (e.g. `RAND(,linear)`, `RAND(,,,,[-1,1])`)
+        if (cur?.type === 'comma') {
+          if (seenKeyword) {
+            throw new Error('RAND 关键字参数之间不能留空逗号');
+          }
+          if (posIdx >= RAND_PARAM_KEYS.length) {
+            throw new Error('RAND 最多支持 5 个参数（freq, mode, id, domain, range）');
+          }
+          posIdx++;
+          this.consume(); // ','
+          continue;
+        }
+
         const nxt = this.peek(1);
         if (cur?.type === 'ident' && nxt?.type === 'eq') {
           this.consume(); // ident
@@ -750,7 +807,7 @@ class Parser {
           const keyLower = cur.value.toLowerCase();
           if (!RAND_PARAM_KEY_SET.has(keyLower)) {
             throw new Error(
-              `RAND 未知参数 "${cur.value}"（可用: freq / mode / range / id）`
+              `RAND 未知参数 "${cur.value}"（可用: freq / mode / id / domain / range）`
             );
           }
           seenKeyword = true;
@@ -760,11 +817,13 @@ class Parser {
             throw new Error('RAND 关键字参数之后请继续使用关键字参数');
           }
           if (posIdx >= RAND_PARAM_KEYS.length) {
-            throw new Error('RAND 最多支持 4 个参数（freq, mode, range, id）');
+            throw new Error('RAND 最多支持 5 个参数（freq, mode, id, domain, range）');
           }
           const slotKey = RAND_PARAM_KEYS[posIdx];
-          if (slotKey === 'range' && cur?.type !== 'lbracket') {
-            throw new Error('RAND 第 3 个参数 range 须使用方括号 [起点, 终点]');
+          if ((slotKey === 'domain' || slotKey === 'range') && cur?.type !== 'lbracket') {
+            throw new Error(
+              `RAND 第 ${posIdx + 1} 个参数 ${slotKey} 须使用方括号 [${slotKey === 'domain' ? '起点, 终点' : '下限, 上限'}]`
+            );
           }
           assignArg(slotKey);
           posIdx++;
@@ -772,9 +831,6 @@ class Parser {
 
         if (this.peek()?.type === 'comma') {
           this.consume();
-          if (this.peek()?.type === 'rparen') {
-            throw new Error('RAND 参数末尾存在多余逗号');
-          }
           continue;
         }
         break;
@@ -897,10 +953,12 @@ function evalNode(node: ExprNode, vars: Record<string, number>, seed: number): n
     case 'rand': {
       const freq = node.freq ? evalNode(node.freq, vars, seed) : 8;
       const mode = node.mode ? evalNode(node.mode, vars, seed) : 1;
-      const domStart = node.rangeStart ? evalNode(node.rangeStart, vars, seed) : 0;
-      const domEnd = node.rangeEnd ? evalNode(node.rangeEnd, vars, seed) : 1;
       const id = node.id ? evalNode(node.id, vars, seed) : 0;
-      return evaluateRandValues(freq, mode, domStart, domEnd, id, vars['t'] ?? 0, seed);
+      const domStart = node.domainStart ? evalNode(node.domainStart, vars, seed) : 0;
+      const domEnd = node.domainEnd ? evalNode(node.domainEnd, vars, seed) : 1;
+      const valMin = node.valMin ? evalNode(node.valMin, vars, seed) : 0;
+      const valMax = node.valMax ? evalNode(node.valMax, vars, seed) : 1;
+      return evaluateRandValues(freq, mode, id, domStart, domEnd, valMin, valMax, vars['t'] ?? 0, seed);
     }
     case 'call': {
       const evaluated = node.args.map((a) => evalNode(a, vars, seed));

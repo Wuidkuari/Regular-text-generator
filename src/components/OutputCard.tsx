@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertCircle,
@@ -11,10 +11,16 @@ import {
   XCircle,
 } from 'lucide-react';
 import { GenerationResult, HighlightSpanRange } from '../core/generator';
-import { AlphaSyntaxColorKind, analyzeAlphaOutput, computeAlphaCharColors } from '../core/alphaSyntax';
+import { AlphaIssue, AlphaSyntaxColorKind, analyzeAlphaOutput, computeAlphaCharColors } from '../core/alphaSyntax';
 import { UI_TEXT } from '../config/uiText';
 import { copyTextToClipboard, downloadTextFile } from '../utils/platform';
 import { playSuccess, playTap, playToggle } from '../utils/sound';
+import {
+  computeGutterWidthPx,
+  countTextLines,
+  jumpTextareaToIssue,
+  pushSegmentWithLineNumbers,
+} from '../utils/codeEditorHelpers';
 import { ExpandableDiagPill } from './ExpandableDiagPill';
 import { useAlphaTextareaAssist } from './useAlphaTextareaAssist';
 
@@ -76,16 +82,18 @@ function snapWindowToLineBounds(text: string, rawStart: number, rawEnd: number):
   return { start, end };
 }
 
-function renderPlainRangeWithMarks(
+function pushPlainRangeWithMarks(
+  nodes: React.ReactNode[],
   text: string,
   rangeStart: number,
   rangeEnd: number,
   spans: HighlightSpanRange[],
   selectedRange: { start: number; end: number } | null,
   activeSlotRange: { start: number; end: number } | null,
-  keyPrefix: string
-): React.ReactNode[] {
-  if (rangeEnd <= rangeStart) return [];
+  keyPrefix: string,
+  lineState: { num: number }
+): void {
+  if (rangeEnd <= rangeStart) return;
   const relevantSpans = spans.filter((sp) => sp.end > rangeStart && sp.start < rangeEnd);
   const hasSel = Boolean(
     selectedRange && selectedRange.end > rangeStart && selectedRange.start < rangeEnd
@@ -94,7 +102,8 @@ function renderPlainRangeWithMarks(
     activeSlotRange && activeSlotRange.end > rangeStart && activeSlotRange.start < rangeEnd
   );
   if (relevantSpans.length === 0 && !hasSel && !hasSlot) {
-    return [text.slice(rangeStart, rangeEnd)];
+    pushSegmentWithLineNumbers(nodes, text.slice(rangeStart, rangeEnd), lineState, keyPrefix);
+    return;
   }
   const pts = new Set<number>([rangeStart, rangeEnd]);
   for (const sp of relevantSpans) {
@@ -110,7 +119,6 @@ function renderPlainRangeWithMarks(
     pts.add(Math.max(rangeStart, Math.min(rangeEnd, activeSlotRange.end)));
   }
   const sorted = Array.from(pts).sort((a, b) => a - b);
-  const nodes: React.ReactNode[] = [];
   for (let k = 0; k < sorted.length - 1; k++) {
     const s = sorted[k];
     const e = sorted[k + 1];
@@ -127,16 +135,15 @@ function renderPlainRangeWithMarks(
       ]
         .filter(Boolean)
         .join(' ');
-      nodes.push(
-        <mark key={`${keyPrefix}-${s}`} className={cls}>
-          {slice}
+      pushSegmentWithLineNumbers(nodes, slice, lineState, `${keyPrefix}-${s}`, (chunk, ck) => (
+        <mark key={ck} className={cls}>
+          {chunk}
         </mark>
-      );
+      ));
     } else {
-      nodes.push(slice);
+      pushSegmentWithLineNumbers(nodes, slice, lineState, `${keyPrefix}-p-${s}`);
     }
   }
-  return nodes;
 }
 
 function renderHighlightedSegments(
@@ -147,23 +154,29 @@ function renderHighlightedSegments(
   selectedRange: { start: number; end: number } | null,
   activeSlotRange: { start: number; end: number } | null
 ): React.ReactNode {
+  const lineState = { num: 1 };
+  const nodes: React.ReactNode[] = [
+    <span key="ln-1" className="code-ln" data-ln={1} />,
+  ];
+  const len = text.length;
+  if (len === 0) return nodes;
+
   const hasSel = Boolean(alphaMode && selectedRange && selectedRange.end > selectedRange.start);
   const hasSlot = Boolean(
     alphaMode && activeSlotRange && activeSlotRange.end > activeSlotRange.start
   );
-  if (!alphaMode && !spans.length) return text;
-  const len = text.length;
-  if (len === 0) return null;
 
-  if (!windowColors || windowColors.end <= windowColors.start) {
-    const nodes = renderPlainRangeWithMarks(
+  if (!alphaMode || !windowColors || windowColors.end <= windowColors.start) {
+    pushPlainRangeWithMarks(
+      nodes,
       text,
       0,
       len,
       spans,
       hasSel ? selectedRange : null,
       hasSlot ? activeSlotRange : null,
-      'plain'
+      'plain',
+      lineState
     );
     if (text.endsWith('\n')) nodes.push('\n');
     return nodes;
@@ -174,18 +187,17 @@ function renderHighlightedSegments(
   const wLen = wEnd - wStart;
   const colors = windowColors.colors;
 
-  const nodes: React.ReactNode[] = [];
   if (wStart > 0) {
-    nodes.push(
-      ...renderPlainRangeWithMarks(
-        text,
-        0,
-        wStart,
-        spans,
-        hasSel ? selectedRange : null,
-        hasSlot ? activeSlotRange : null,
-        'pre'
-      )
+    pushPlainRangeWithMarks(
+      nodes,
+      text,
+      0,
+      wStart,
+      spans,
+      hasSel ? selectedRange : null,
+      hasSlot ? activeSlotRange : null,
+      'pre',
+      lineState
     );
   }
 
@@ -236,11 +248,11 @@ function renderHighlightedSegments(
       ]
         .filter(Boolean)
         .join(' ');
-      nodes.push(
-        <mark key={`oob-${absStart}`} className={cls}>
-          {slice}
+      pushSegmentWithLineNumbers(nodes, slice, lineState, `oob-${absStart}`, (chunk, ck) => (
+        <mark key={ck} className={cls}>
+          {chunk}
         </mark>
-      );
+      ));
     } else if (isSel || isSlot) {
       const cls = [
         isSlot ? 'output-active-slot-mark' : '',
@@ -249,34 +261,34 @@ function renderHighlightedSegments(
       ]
         .filter(Boolean)
         .join(' ');
-      nodes.push(
-        <mark key={`hl-${absStart}`} className={cls}>
-          {slice}
+      pushSegmentWithLineNumbers(nodes, slice, lineState, `hl-${absStart}`, (chunk, ck) => (
+        <mark key={ck} className={cls}>
+          {chunk}
         </mark>
-      );
+      ));
     } else if (kind === 'plain') {
-      nodes.push(slice);
+      pushSegmentWithLineNumbers(nodes, slice, lineState, `pl-${absStart}`);
     } else {
-      nodes.push(
-        <span key={`syn-${absStart}`} className={`alpha-syn-${kind}`}>
-          {slice}
+      pushSegmentWithLineNumbers(nodes, slice, lineState, `syn-${absStart}`, (chunk, ck) => (
+        <span key={ck} className={`alpha-syn-${kind}`}>
+          {chunk}
         </span>
-      );
+      ));
     }
     i = end;
   }
 
   if (wEnd < len) {
-    nodes.push(
-      ...renderPlainRangeWithMarks(
-        text,
-        wEnd,
-        len,
-        spans,
-        hasSel ? selectedRange : null,
-        hasSlot ? activeSlotRange : null,
-        'post'
-      )
+    pushPlainRangeWithMarks(
+      nodes,
+      text,
+      wEnd,
+      len,
+      spans,
+      hasSel ? selectedRange : null,
+      hasSlot ? activeSlotRange : null,
+      'post',
+      lineState
     );
   }
 
@@ -361,8 +373,13 @@ const OutputCardInner: React.FC<OutputCardProps> = ({
     return result.oobSpans;
   }, [result.hasOutOfBounds, result.outputText, result.oobSpans, outputText]);
 
-  const hasRedHighlights = activeOobSpans.length > 0;
-  const showBackdrop = alphaMode || hasRedHighlights;
+  const showBackdrop = true;
+  const lineCount = useMemo(() => countTextLines(outputText), [outputText]);
+  const gutterWidthPx = useMemo(() => computeGutterWidthPx(lineCount), [lineCount]);
+  const gutterStyle = useMemo(
+    () => ({ ['--editor-gutter-w' as string]: `${gutterWidthPx}px` }) as React.CSSProperties,
+    [gutterWidthPx]
+  );
 
   const isLargeOutput = alphaMode && outputText.length > FULL_COLOR_THRESHOLD;
   const [colorWindow, setColorWindow] = useState<{ start: number; end: number }>(() =>
@@ -479,14 +496,26 @@ const OutputCardInner: React.FC<OutputCardProps> = ({
     onTextSelectionChange(ta.selectionStart ?? 0, ta.selectionEnd ?? 0);
   };
 
-  useEffect(() => {
-    if (showBackdrop) {
-      syncScroll(textareaRef.current, backdropRef.current);
-      if (isFullscreen) {
-        syncScroll(fsTextareaRef.current, fsBackdropRef.current);
-      }
+  useLayoutEffect(() => {
+    syncScroll(textareaRef.current, backdropRef.current);
+    if (isFullscreen) {
+      syncScroll(fsTextareaRef.current, fsBackdropRef.current);
     }
-  }, [showBackdrop, isFullscreen]);
+  }, [outputText, isFullscreen, gutterWidthPx]);
+
+  const handleJumpToIssue = useCallback(
+    (issue: AlphaIssue) => {
+      const ta = isFullscreen ? fsTextareaRef.current : textareaRef.current;
+      const bd = isFullscreen ? fsBackdropRef.current : backdropRef.current;
+      jumpTextareaToIssue(ta, bd, outputText, issue, (activeTa) => {
+        updateColorWindowForTextarea(activeTa, true);
+        if (alphaMode && onTextSelectionChange) {
+          onTextSelectionChange(activeTa.selectionStart ?? 0, activeTa.selectionEnd ?? 0);
+        }
+      });
+    },
+    [isFullscreen, outputText, alphaMode, onTextSelectionChange, updateColorWindowForTextarea]
+  );
 
   const syncScroll = (
     ta: HTMLTextAreaElement | null,
@@ -650,6 +679,7 @@ const OutputCardInner: React.FC<OutputCardProps> = ({
                     : `存在 ${outputAlphaWarnings.length} 处警告：${outputAlphaWarnings[0].message}`
                 }
                 items={outputAlphaWarnings}
+                onSelectIssue={handleJumpToIssue}
               />
             )}
 
@@ -663,6 +693,7 @@ const OutputCardInner: React.FC<OutputCardProps> = ({
                     : `存在 ${outputAlphaErrors.length} 处语法错误：${outputAlphaErrors[0].message}`
                 }
                 items={outputAlphaErrors}
+                onSelectIssue={handleJumpToIssue}
               />
             )}
           </>
@@ -694,8 +725,8 @@ const OutputCardInner: React.FC<OutputCardProps> = ({
           </div>
         )}
 
-        {/* Editable Output Textarea with MajdataAlpha Syntax + Red OOB Highlight Backdrop */}
-        <div className="output-box-wrap">
+        {/* Editable Output Textarea with Line Numbers + MajdataAlpha Syntax + Red OOB Highlight Backdrop */}
+        <div className="output-box-wrap with-line-numbers" style={gutterStyle}>
           {showBackdrop && (
             <div
               ref={backdropRef}
@@ -806,7 +837,7 @@ const OutputCardInner: React.FC<OutputCardProps> = ({
               </div>
             </div>
 
-            <div className="output-box-wrap fullscreen-box-wrap">
+            <div className="output-box-wrap fullscreen-box-wrap with-line-numbers" style={gutterStyle}>
               {showBackdrop && (
                 <div
                   ref={fsBackdropRef}
