@@ -15,8 +15,8 @@ export function countTextLines(text: string): number {
 }
 
 export function computeGutterWidthPx(lineCount: number): number {
-  const digits = Math.max(2, String(Math.max(1, lineCount)).length);
-  return digits * 8 + 16;
+  const digits = String(Math.max(1, lineCount)).length;
+  return digits * 7 + 12;
 }
 
 /**

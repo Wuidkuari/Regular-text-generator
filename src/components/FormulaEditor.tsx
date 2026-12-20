@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronDown, ChevronUp } from 'lucide-react';
 import {
   FORMULA_EXTRA_ITEMS,
@@ -412,10 +412,15 @@ export const FormulaEditor: React.FC<FormulaEditorProps> = ({
     }
   };
 
+  useLayoutEffect(() => {
+    syncScroll();
+  }, [value]);
+
   const syncCaret = () => {
     const input = inputRef.current;
     if (!input) return;
     setCaretPos(input.selectionStart ?? value.length);
+    syncScroll();
   };
 
   const insertRaw = (insert: string, cursorBack = 0) => {

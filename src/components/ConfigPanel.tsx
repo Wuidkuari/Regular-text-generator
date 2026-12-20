@@ -61,6 +61,8 @@ import { QuickConfigSection } from './QuickConfigSection';
 import { AppWorkspaceMode, QuickPositionConfig, QuickSubFeature } from '../core/quickGen';
 import { AqConvertConfig } from '../core/aqConverter';
 import { ChartOrganizeConfig } from '../core/chartOrganizer';
+import { DecodedAudioState, HoldSpectrumConfig } from '../core/holdSpectrum';
+import { SpectrumAudioSyncEvent } from './HoldSpectrumSection';
 
 interface ConfigPanelProps {
   workspaceMode: AppWorkspaceMode;
@@ -68,6 +70,8 @@ interface ConfigPanelProps {
   config: GeneratorConfig;
   quickConfig: QuickPositionConfig;
   aqConfig: AqConvertConfig;
+  spectrumConfig: HoldSpectrumConfig;
+  audioData: DecodedAudioState | null;
   organizeConfig: ChartOrganizeConfig;
   baseRingSpeed: number;
   formulaErrors: Record<string, string>;
@@ -78,6 +82,9 @@ interface ConfigPanelProps {
   onQuickChange: (patch: Partial<QuickPositionConfig>) => void;
   onQuickChannelChange: (patch: Partial<CurveChannelConfig>) => void;
   onAqChange: (patch: Partial<AqConvertConfig>) => void;
+  onSpectrumChange: (patch: Partial<HoldSpectrumConfig>) => void;
+  onAudioDataChange: (next: DecodedAudioState | null) => void;
+  onSpectrumAudioSync?: (event: SpectrumAudioSyncEvent) => void;
   onOrganizeChange: (patch: Partial<ChartOrganizeConfig>) => void;
   onChange: (patch: Partial<GeneratorConfig>) => void;
   onToggleAlphaMode: (next: boolean) => void;
@@ -224,6 +231,8 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
   config,
   quickConfig,
   aqConfig,
+  spectrumConfig,
+  audioData,
   organizeConfig,
   baseRingSpeed,
   formulaErrors,
@@ -234,6 +243,9 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
   onQuickChange,
   onQuickChannelChange,
   onAqChange,
+  onSpectrumChange,
+  onAudioDataChange,
+  onSpectrumAudioSync,
   onOrganizeChange,
   onChange,
   onToggleAlphaMode,
@@ -984,6 +996,8 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
           quickSubFeature={quickSubFeature}
           quickConfig={quickConfig}
           aqConfig={aqConfig}
+          spectrumConfig={spectrumConfig}
+          audioData={audioData}
           organizeConfig={organizeConfig}
           baseRingSpeed={baseRingSpeed}
           formulaErrors={formulaErrors}
@@ -992,6 +1006,9 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
           onQuickChange={onQuickChange}
           onQuickChannelChange={onQuickChannelChange}
           onAqChange={onAqChange}
+          onSpectrumChange={onSpectrumChange}
+          onAudioDataChange={onAudioDataChange}
+          onSpectrumAudioSync={onSpectrumAudioSync}
           onOrganizeChange={onOrganizeChange}
           onGenerate={onGenerate}
         />

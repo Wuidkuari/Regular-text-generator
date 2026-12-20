@@ -37,6 +37,12 @@ import {
   ChartOrganizeConfig,
   createDefaultChartOrganizeConfig,
 } from './chartOrganizer';
+import {
+  HoldSpectrumConfig,
+  SPECTRUM_RING_LANES,
+  SpectrumLaneId,
+  createDefaultHoldSpectrumConfig,
+} from './holdSpectrum';
 
 export interface AppExportState {
   config: GeneratorConfig;
@@ -44,6 +50,7 @@ export interface AppExportState {
   quickSubFeature: QuickSubFeature;
   quickConfig: QuickPositionConfig;
   aqConfig: AqConvertConfig;
+  spectrumConfig: HoldSpectrumConfig;
   organizeConfig: ChartOrganizeConfig;
   playbackBpm: number;
   playbackDiv: number;
@@ -86,8 +93,11 @@ type CompactRgbVar =
   | [CompactRgbAxis, CompactRgbAxis, CompactRgbAxis, 0 | 1, CompactRgbGradient, 1 | 2 | 3];
 
 interface CompactQuickDelta {
+  pm?: 1;
   b?: number;
   d?: number;
+  uf?: 1;
+  mfd?: number;
   u?: string;
   sp?: number;
   ds?: number;
@@ -118,6 +128,7 @@ interface CompactAqDelta {
   hb?: number;
   ss?: 1;
   sb?: number;
+  son?: 1;
   snf?: 1;
   sne?: 0;
   p?: number;
@@ -134,7 +145,35 @@ interface CompactOrganizeDelta {
   sc?: 'all' | 'selected';
   cmds?: string[];
   tg?: string[];
+  ks?: 'selected';
+  rc?: string[];
+  ra?: string[];
   md?: 0;
+  ad?: number;
+  wm?: 1;
+  w?: number;
+  wc?: number;
+  wp?: 0;
+}
+
+interface CompactSpectrumDelta {
+  b?: number;
+  d?: number;
+  p?: number;
+  lm?: number;
+  fs?: number;
+  fe?: number;
+  sl?: string;
+  rv?: 1;
+  ss?: number;
+  se?: number;
+  of?: number;
+  mh?: number;
+  fi?: string;
+  fo?: string;
+  da?: number;
+  fk?: 0;
+  fx?: string;
   wm?: 1;
   w?: number;
   wc?: number;
@@ -149,8 +188,8 @@ interface CompactPayloadV2 {
   al?: 1;
   /** Workspace mode: 1 = quick ("写谱妙妙工具") */
   m?: 1;
-  /** Quick sub-feature: 1 = aq_sv, 2 = chart_organize */
-  qs?: 1 | 2;
+  /** Quick sub-feature: 1 = aq_sv, 2 = chart_organize, 3 = hold_spectrum */
+  qs?: 1 | 2 | 3;
   cl?: 0;
   n?: number;
   p?: number;
@@ -168,6 +207,8 @@ interface CompactPayloadV2 {
   q?: CompactQuickDelta;
   /** AQ SV Converter ("一键转换成aq变速") non-default diff */
   aq?: CompactAqDelta;
+  /** Hold Audio Spectrum ("hold模拟频谱") non-default diff */
+  sp?: CompactSpectrumDelta;
   /** Chart Organizer ("一键整理谱面") non-default diff */
   org?: CompactOrganizeDelta;
   /** Scattered page parameters (omitted when default) */
@@ -387,8 +428,11 @@ function encodeRgbVar(rv: RgbVariableConfig): CompactRgbVar {
 function encodeQuickDelta(q: QuickPositionConfig): CompactQuickDelta | undefined {
   const def = createDefaultQuickPositionConfig();
   const d: CompactQuickDelta = {};
+  if (q.positionMode === 'hold_tail') d.pm = 1;
   if (Math.abs(q.bpm - def.bpm) > 1e-6) d.b = round4(q.bpm);
   if (Math.round(q.div) !== def.div) d.d = Math.round(q.div);
+  if (q.useSvFunction) d.uf = 1;
+  if (Math.round(q.maxFuncDiv) !== def.maxFuncDiv) d.mfd = Math.round(q.maxFuncDiv);
   const normDur = q.durationExpr.trim().replace(/：/g, ':');
   if (normDur !== def.durationExpr) d.u = normDur;
   if (Math.abs(q.spawnRadius - def.spawnRadius) > 1e-6) d.sp = round4(q.spawnRadius);
@@ -430,8 +474,14 @@ function decodeQuickDelta(raw: unknown): QuickPositionConfig {
       : base.destroyRadius;
   const decodedCh = d.ch ? decodeChannel(d.ch, base.channel) : base.channel;
   return {
+    positionMode: d.pm === 1 ? 'hold_tail' : 'tap',
     bpm,
     div,
+    useSvFunction: d.uf === 1,
+    maxFuncDiv:
+      typeof d.mfd === 'number' && Number.isFinite(d.mfd) && d.mfd >= 8
+        ? Math.max(8, Math.min(8192, Math.round(d.mfd)))
+        : base.maxFuncDiv,
     durationExpr,
     spawnRadius,
     destroyRadius,
@@ -480,6 +530,7 @@ function encodeAqDelta(aq: AqConvertConfig): CompactAqDelta | undefined {
   if (aq.holdAdvanceBeatsPerMeasure > 0) d.hb = round4(aq.holdAdvanceBeatsPerMeasure);
   if (aq.applySvAtSlideStart) d.ss = 1;
   if (aq.slideAdvanceBeatsPerMeasure > 0) d.sb = round4(aq.slideAdvanceBeatsPerMeasure);
+  if (aq.slideAdvanceOnOtherNotes) d.son = 1;
   if (aq.slideAdvanceNoFunc) d.snf = 1;
   if (!aq.slideNoStayAtEnd) d.sne = 0;
   if (Math.round(aq.precision) !== def.precision) d.p = Math.round(aq.precision);
@@ -522,6 +573,7 @@ function decodeAqDelta(raw: unknown): AqConvertConfig {
     applySvAtSlideStart: d.ss === 1,
     slideAdvanceBeatsPerMeasure:
       typeof d.sb === 'number' && Number.isFinite(d.sb) && d.sb > 0 ? d.sb : 0,
+    slideAdvanceOnOtherNotes: d.son === 1,
     slideAdvanceNoFunc: d.snf === 1,
     slideNoStayAtEnd: d.sne !== 0,
     precision:
@@ -549,7 +601,11 @@ function encodeOrganizeDelta(org: ChartOrganizeConfig): CompactOrganizeDelta | u
   if (!sameJson(org.selectedNoteTargets, def.selectedNoteTargets)) {
     d.tg = [...org.selectedNoteTargets];
   }
+  if (org.keepEffectsScope === 'selected') d.ks = 'selected';
+  if (org.removeNoteCategories.length > 0) d.rc = [...org.removeNoteCategories];
+  if (org.removeNoteAttrs.length > 0) d.ra = [...org.removeNoteAttrs];
   if (!org.moveDivToLineStart) d.md = 0;
+  if (org.maxApproxDiv > 0) d.ad = Math.round(org.maxApproxDiv);
   if (org.wrapMode === 'chars') d.wm = 1;
   if (org.wrapEvery > 0) d.w = Math.round(org.wrapEvery);
   if (org.wrapChars > 0) d.wc = Math.round(org.wrapChars);
@@ -577,11 +633,118 @@ function decodeOrganizeDelta(raw: unknown): ChartOrganizeConfig {
     selectedNoteTargets: Array.isArray(d.tg)
       ? d.tg.filter((x): x is string => typeof x === 'string')
       : base.selectedNoteTargets,
+    keepEffectsScope: d.ks === 'selected' ? 'selected' : 'all',
+    removeNoteCategories: Array.isArray(d.rc)
+      ? (d.rc.filter((x): x is string => typeof x === 'string') as ChartOrganizeConfig['removeNoteCategories'])
+      : [],
+    removeNoteAttrs: Array.isArray(d.ra)
+      ? (d.ra.filter((x): x is string => typeof x === 'string') as ChartOrganizeConfig['removeNoteAttrs'])
+      : [],
     moveDivToLineStart: d.md !== 0,
+    maxApproxDiv:
+      typeof d.ad === 'number' && Number.isFinite(d.ad) ? Math.max(0, Math.round(d.ad)) : 0,
     wrapMode: d.wm === 1 ? 'chars' : 'items',
     wrapEvery:
       typeof d.w === 'number' && Number.isFinite(d.w) ? Math.max(0, Math.round(d.w)) : 0,
     wrapChars:
+      typeof d.wc === 'number' && Number.isFinite(d.wc) ? Math.max(0, Math.round(d.wc)) : 0,
+    wrapPreserveItems: d.wp !== 0,
+  };
+}
+
+function encodeSpectrumLanesMask(lanes: SpectrumLaneId[]): number {
+  let mask = 0;
+  SPECTRUM_RING_LANES.forEach((lane, idx) => {
+    if (lanes.includes(lane)) mask |= 1 << idx;
+  });
+  return mask;
+}
+
+function decodeSpectrumLanesMask(mask: number): SpectrumLaneId[] {
+  const out: SpectrumLaneId[] = [];
+  SPECTRUM_RING_LANES.forEach((lane, idx) => {
+    if ((mask & (1 << idx)) !== 0) out.push(lane);
+  });
+  return out;
+}
+
+function encodeSpectrumDelta(sp: HoldSpectrumConfig): CompactSpectrumDelta | undefined {
+  const def = createDefaultHoldSpectrumConfig();
+  const d: CompactSpectrumDelta = {};
+  if (Math.abs(sp.bpm - def.bpm) > 1e-6) d.b = round4(sp.bpm);
+  if (Math.round(sp.div) !== def.div) d.d = Math.round(sp.div);
+  if (Math.round(sp.precision) !== def.precision) d.p = Math.round(sp.precision);
+  const mask = encodeSpectrumLanesMask(sp.enabledLanes);
+  if (mask !== encodeSpectrumLanesMask(def.enabledLanes)) d.lm = mask;
+  if (Math.round(sp.startFreqHz) !== def.startFreqHz) d.fs = Math.round(sp.startFreqHz);
+  if (Math.round(sp.endFreqHz) !== def.endFreqHz) d.fe = Math.round(sp.endFreqHz);
+  if (sp.startLane !== def.startLane) d.sl = sp.startLane;
+  if (sp.reverseDirection) d.rv = 1;
+  if (Math.abs(sp.segmentStartSec - def.segmentStartSec) > 1e-4) d.ss = round4(sp.segmentStartSec);
+  if (Math.abs(sp.segmentEndSec - def.segmentEndSec) > 1e-4) d.se = round4(sp.segmentEndSec);
+  if (Math.abs(sp.audioOffsetSec - def.audioOffsetSec) > 1e-4) d.of = round4(sp.audioOffsetSec);
+  if (Math.abs(sp.maxHeight - def.maxHeight) > 1e-4) d.mh = round4(sp.maxHeight);
+  if (sp.fadeInExpr.trim() !== def.fadeInExpr) d.fi = sp.fadeInExpr;
+  if (sp.fadeOutExpr.trim() !== def.fadeOutExpr) d.fo = sp.fadeOutExpr;
+  if (Math.abs(sp.durationAvgMs - def.durationAvgMs) > 1e-4) d.da = round4(sp.durationAvgMs);
+  if (sp.initialEffects !== def.initialEffects) d.fx = sp.initialEffects;
+  if (sp.wrapMode === 'chars') d.wm = 1;
+  if (sp.wrapItemsPerLine > 0) d.w = Math.round(sp.wrapItemsPerLine);
+  if (sp.wrapMaxCharsPerLine > 0) d.wc = Math.round(sp.wrapMaxCharsPerLine);
+  if (!sp.wrapPreserveItems) d.wp = 0;
+  return Object.keys(d).length > 0 ? d : undefined;
+}
+
+function decodeSpectrumDelta(raw: unknown): HoldSpectrumConfig {
+  const base = createDefaultHoldSpectrumConfig();
+  if (!raw || typeof raw !== 'object') return base;
+  const d = raw as CompactSpectrumDelta;
+  const validStart =
+    typeof d.sl === 'string' && (SPECTRUM_RING_LANES as readonly string[]).includes(d.sl)
+      ? (d.sl as SpectrumLaneId)
+      : base.startLane;
+  let initialEffects = typeof d.fx === 'string' ? d.fx : base.initialEffects;
+  // Backward compatibility with earlier codes that stored fk=0 separately
+  if (d.fk === 0 && typeof d.fx !== 'string') {
+    initialEffects = '';
+  }
+  return {
+    bpm: typeof d.b === 'number' && Number.isFinite(d.b) && d.b >= 1 ? d.b : base.bpm,
+    div:
+      typeof d.d === 'number' && Number.isFinite(d.d) && d.d >= 1
+        ? Math.max(1, Math.min(1024, Math.round(d.d)))
+        : base.div,
+    precision:
+      typeof d.p === 'number' && Number.isFinite(d.p)
+        ? Math.max(0, Math.min(6, Math.round(d.p)))
+        : base.precision,
+    enabledLanes: typeof d.lm === 'number' ? decodeSpectrumLanesMask(d.lm) : base.enabledLanes,
+    startFreqHz:
+      typeof d.fs === 'number' && Number.isFinite(d.fs)
+        ? Math.max(10, Math.min(20000, Math.round(d.fs)))
+        : base.startFreqHz,
+    endFreqHz:
+      typeof d.fe === 'number' && Number.isFinite(d.fe)
+        ? Math.max(20, Math.min(22050, Math.round(d.fe)))
+        : base.endFreqHz,
+    startLane: validStart,
+    reverseDirection: d.rv === 1,
+    segmentStartSec:
+      typeof d.ss === 'number' && Number.isFinite(d.ss) && d.ss >= 0 ? d.ss : base.segmentStartSec,
+    segmentEndSec:
+      typeof d.se === 'number' && Number.isFinite(d.se) && d.se >= 0 ? d.se : base.segmentEndSec,
+    audioOffsetSec:
+      typeof d.of === 'number' && Number.isFinite(d.of) ? d.of : base.audioOffsetSec,
+    maxHeight: typeof d.mh === 'number' && Number.isFinite(d.mh) ? d.mh : base.maxHeight,
+    fadeInExpr: typeof d.fi === 'string' ? d.fi : base.fadeInExpr,
+    fadeOutExpr: typeof d.fo === 'string' ? d.fo : base.fadeOutExpr,
+    durationAvgMs:
+      typeof d.da === 'number' && Number.isFinite(d.da) && d.da >= 0 ? d.da : base.durationAvgMs,
+    initialEffects,
+    wrapMode: d.wm === 1 ? 'chars' : 'items',
+    wrapItemsPerLine:
+      typeof d.w === 'number' && Number.isFinite(d.w) ? Math.max(0, Math.round(d.w)) : 0,
+    wrapMaxCharsPerLine:
       typeof d.wc === 'number' && Number.isFinite(d.wc) ? Math.max(0, Math.round(d.wc)) : 0,
     wrapPreserveItems: d.wp !== 0,
   };
@@ -627,6 +790,7 @@ export function exportAppStateCode(state: AppExportState): string {
   if (config.alphaMode && state.workspaceMode === 'quick') payload.m = 1;
   if (state.quickSubFeature === 'aq_sv') payload.qs = 1;
   else if (state.quickSubFeature === 'chart_organize') payload.qs = 2;
+  else if (state.quickSubFeature === 'hold_spectrum') payload.qs = 3;
   if (!config.alphaClampBounds) payload.cl = 0;
   if (config.sampleCount !== defCfg.sampleCount) payload.n = config.sampleCount;
   if (config.precision !== defCfg.precision) payload.p = config.precision;
@@ -647,6 +811,8 @@ export function exportAppStateCode(state: AppExportState): string {
   if (qDelta) payload.q = qDelta;
   const aqDelta = encodeAqDelta(state.aqConfig);
   if (aqDelta) payload.aq = aqDelta;
+  const spDelta = encodeSpectrumDelta(state.spectrumConfig);
+  if (spDelta) payload.sp = spDelta;
   const orgDelta = encodeOrganizeDelta(state.organizeConfig);
   if (orgDelta) payload.org = orgDelta;
 
@@ -666,6 +832,7 @@ export function exportConfigCode(config: GeneratorConfig): string {
     quickSubFeature: 'note_position',
     quickConfig: createDefaultQuickPositionConfig(),
     aqConfig: createDefaultAqConvertConfig(),
+    spectrumConfig: createDefaultHoldSpectrumConfig(),
     organizeConfig: createDefaultChartOrganizeConfig(),
     playbackBpm: 120,
     playbackDiv: 16,
@@ -689,6 +856,7 @@ export function importAppStateCode(
     quickSubFeature: 'note_position',
     quickConfig: createDefaultQuickPositionConfig(),
     aqConfig: createDefaultAqConvertConfig(),
+    spectrumConfig: createDefaultHoldSpectrumConfig(),
     organizeConfig: createDefaultChartOrganizeConfig(),
     playbackBpm: 120,
     playbackDiv: 16,
@@ -943,13 +1111,16 @@ export function importAppStateCode(
     const workspaceMode: AppWorkspaceMode =
       isV3 && alphaMode && data.m === 1 ? 'quick' : 'template';
     const quickSubFeature: QuickSubFeature =
-      isV3 && data.qs === 2
+      isV3 && data.qs === 3
+        ? 'hold_spectrum'
+        : isV3 && data.qs === 2
         ? 'chart_organize'
         : isV3 && data.qs === 1
         ? 'aq_sv'
         : 'note_position';
     const quickConfig = isV3 ? decodeQuickDelta(data.q) : createDefaultQuickPositionConfig();
     const aqConfig = isV3 ? decodeAqDelta(data.aq) : createDefaultAqConvertConfig();
+    const spectrumConfig = isV3 ? decodeSpectrumDelta(data.sp) : createDefaultHoldSpectrumConfig();
     const organizeConfig = isV3 ? decodeOrganizeDelta(data.org) : createDefaultChartOrganizeConfig();
     const playbackBpm =
       isV3 && typeof data.pb === 'number' && Number.isFinite(data.pb) && data.pb >= 1
@@ -977,6 +1148,7 @@ export function importAppStateCode(
         quickSubFeature,
         quickConfig,
         aqConfig,
+        spectrumConfig,
         organizeConfig,
         playbackBpm,
         playbackDiv,

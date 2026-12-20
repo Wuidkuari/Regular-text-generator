@@ -27,6 +27,7 @@ import {
 } from '../core/quickGen';
 import { AqConvertConfig } from '../core/aqConverter';
 import { ChartOrganizeConfig, describeOrganizeAction } from '../core/chartOrganizer';
+import { HoldSpectrumConfig, getEndLaneForStart } from '../core/holdSpectrum';
 import { UI_TEXT } from '../config/uiText';
 import { playTap } from '../utils/sound';
 
@@ -45,6 +46,7 @@ export interface HistoryEntry {
   quickSubFeature?: QuickSubFeature;
   quickConfig?: QuickPositionConfig;
   aqConfig?: AqConvertConfig;
+  spectrumConfig?: HoldSpectrumConfig;
   organizeConfig?: ChartOrganizeConfig;
   baseRingSpeed?: number;
   seedRefreshCount?: number;
@@ -66,9 +68,19 @@ interface HistoryCardProps {
 
 function describeQuickChips(q: QuickPositionConfig): Array<{ label: string; cls: string }> {
   const chips: Array<{ label: string; cls: string }> = [];
-  const dur = resolveQuickDuration(q.durationExpr, q.bpm, q.div);
+  const dur = resolveQuickDuration(
+    q.durationExpr,
+    q.bpm,
+    q.useSvFunction ? q.maxFuncDiv : q.div,
+    q.useSvFunction ? 65536 : 500
+  );
+  if (q.positionMode === 'hold_tail') {
+    chips.push({ label: 'Hold 尾判', cls: 'hist-var-rgb' });
+  }
   chips.push({
-    label: `BPM ${q.bpm} · {${q.div}} · ${dur.ok ? dur.actualBeatLabel : q.durationExpr}`,
+    label: q.useSvFunction
+      ? `BPM ${q.bpm} · SV函数≤{${q.maxFuncDiv}} · ${dur.ok ? dur.actualBeatLabel : q.durationExpr}`
+      : `BPM ${q.bpm} · {${q.div}} · ${dur.ok ? dur.actualBeatLabel : q.durationExpr}`,
     cls: 'hist-var-x',
   });
   chips.push({
@@ -420,6 +432,8 @@ const HistoryCardInner: React.FC<HistoryCardProps> = ({
                   const isPulsing = item.id === pulsingId;
                   const isQuick = item.workspaceMode === 'quick';
                   const isAq = isQuick && item.quickSubFeature === 'aq_sv' && Boolean(item.aqConfig);
+                  const isSpectrum =
+                    isQuick && item.quickSubFeature === 'hold_spectrum' && Boolean(item.spectrumConfig);
                   const isOrganize =
                     isQuick && item.quickSubFeature === 'chart_organize' && Boolean(item.organizeConfig);
                   const varChips = isOrganize && item.organizeConfig
@@ -435,6 +449,24 @@ const HistoryCardInner: React.FC<HistoryCardProps> = ({
                               },
                             ]
                           : []),
+                      ]
+                    : isSpectrum && item.spectrumConfig
+                    ? [
+                        {
+                          label: `BPM ${item.spectrumConfig.bpm} · {${item.spectrumConfig.div}}`,
+                          cls: 'chip-x',
+                        },
+                        {
+                          label: `${item.spectrumConfig.startFreqHz}~${item.spectrumConfig.endFreqHz}Hz`,
+                          cls: 'chip-y',
+                        },
+                        {
+                          label: `${item.spectrumConfig.startLane}→${getEndLaneForStart(
+                            item.spectrumConfig.startLane,
+                            item.spectrumConfig.reverseDirection
+                          )} · ${item.spectrumConfig.enabledLanes.length}轨`,
+                          cls: 'chip-rgb',
+                        },
                       ]
                     : isAq && item.aqConfig
                     ? [
@@ -505,6 +537,13 @@ const HistoryCardInner: React.FC<HistoryCardProps> = ({
                         <div className="history-detail-stats">
                           <span>一键整理谱面</span>
                           <span>{describeOrganizeAction(item.organizeConfig)}</span>
+                          <span>{item.charCount} 字</span>
+                        </div>
+                      ) : isSpectrum && item.spectrumConfig ? (
+                        <div className="history-detail-stats">
+                          <span>Hold 模拟频谱</span>
+                          <span>流速 {item.baseRingSpeed ?? 7.5}</span>
+                          <span>最大高度 {item.spectrumConfig.maxHeight}</span>
                           <span>{item.charCount} 字</span>
                         </div>
                       ) : isQuick && item.quickSubFeature === 'aq_sv' && item.aqConfig ? (

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AlertCircle, AlertTriangle, CheckCircle2, Trash2 } from 'lucide-react';
 import {
@@ -264,6 +264,10 @@ export const TemplateEditor: React.FC<TemplateEditorProps> = ({
       backdropRef.current.scrollLeft = editorRef.current.scrollLeft;
     }
   };
+
+  useLayoutEffect(() => {
+    if (alphaMode) syncBackdropScroll();
+  }, [value, alphaMode]);
 
   // MajdataViewAlpha SimaiColorizer mirror backdrop when alphaMode is ON
   const alphaBackdropNodes = useMemo<React.ReactNode>(() => {

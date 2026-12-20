@@ -1,12 +1,19 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Check,
+  ClipboardPaste,
   Copy,
+  Grid,
   Link2,
+  Maximize2,
+  Minimize2,
   Pause,
   Play,
   RotateCcw,
+  Slash,
   Trash2,
+  Undo2,
   Unlink2,
 } from 'lucide-react';
 import {
@@ -17,6 +24,7 @@ import {
   evaluatePiecewiseBezier,
   findClosestPointOnPiecewiseBezier,
   formatPiecewiseBezierCss,
+  nextAnchorId,
   splitPiecewiseBezierAt,
 } from '../easings/easings';
 import {
@@ -87,14 +95,60 @@ type DragTarget =
   | { kind: 'inHandle'; anchorId: string }
   | { kind: 'outHandle'; anchorId: string };
 
+interface MarqueeBox {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+interface CurveNodeContextMenu {
+  x: number;
+  y: number;
+  targetIds: string[];
+}
+
+/** Shared clipboard so users can copy control nodes across different curves/channels */
+let sharedCopiedAnchors: BezierAnchor[] = [];
+
+function cloneAnchorsList(list: BezierAnchor[]): BezierAnchor[] {
+  return list.map((a) => ({
+    ...a,
+    inHandle: { ...a.inHandle },
+    outHandle: { ...a.outHandle },
+  }));
+}
+
+function alignAnchorHandlesSmooth(anchor: BezierAnchor): BezierAnchor {
+  const inLen = Math.hypot(anchor.inHandle.dx, anchor.inHandle.dy);
+  const outLen = Math.hypot(anchor.outHandle.dx, anchor.outHandle.dy);
+  // Compute average tangent direction pointing left->right
+  let tx = anchor.outHandle.dx - anchor.inHandle.dx;
+  let ty = anchor.outHandle.dy - anchor.inHandle.dy;
+  const tLen = Math.hypot(tx, ty);
+  if (tLen < 1e-4) {
+    tx = 1;
+    ty = 0;
+  } else {
+    tx /= tLen;
+    ty /= tLen;
+  }
+  const effIn = inLen > 1e-4 ? inLen : 0.08;
+  const effOut = outLen > 1e-4 ? outLen : 0.08;
+  return {
+    ...anchor,
+    handleMode: 'aligned',
+    inHandle: { dx: -tx * effIn, dy: -ty * effIn },
+    outHandle: { dx: tx * effOut, dy: ty * effOut },
+  };
+}
+
 const VIEW_W = 680;
 const VIEW_H = 244;
 const PAD_L = 48;
 const PAD_R = 54;
 const PAD_T = 36;
 const PAD_B = 28;
-const PLOT_W = VIEW_W - PAD_L - PAD_R;
-const PLOT_H = VIEW_H - PAD_T - PAD_B;
 
 const CURVE_GRAD_STOPS: Array<{ t: number; rgb: [number, number, number] }> = [
   { t: 0.0, rgb: [56, 232, 255] },
@@ -128,8 +182,50 @@ function sampleCurveGradientColor(tRaw: number): string {
 
 function formatAxisTick(v: number): string {
   if (!Number.isFinite(v) || Math.abs(v) < 1e-7) return '0';
-  const rounded = Number(v.toFixed(2));
+  const rounded = Number(v.toFixed(3));
   return String(rounded);
+}
+
+/** Pick a clean human-readable axis grid step (1, 2, 2.5, 5 × 10^k) so labels never crowd. */
+function computeNiceStep(span: number, maxTicks: number): number {
+  const safeSpan = Math.max(1e-6, Math.abs(span));
+  const target = Math.max(2, maxTicks);
+  const rawStep = safeSpan / target;
+  const exp = Math.floor(Math.log10(rawStep));
+  const pow = Math.pow(10, exp);
+  const frac = rawStep / pow;
+  let niceFrac = 1;
+  if (frac <= 1) niceFrac = 1;
+  else if (frac <= 2) niceFrac = 2;
+  else if (frac <= 2.5) niceFrac = 2.5;
+  else if (frac <= 5) niceFrac = 5;
+  else niceFrac = 10;
+  return niceFrac * pow;
+}
+
+function buildNiceTicks(minVal: number, maxVal: number, maxTicks: number): { ticks: number[]; step: number } {
+  const step = computeNiceStep(maxVal - minVal, maxTicks);
+  const first = Math.ceil((minVal - 1e-9) / step) * step;
+  const ticks: number[] = [];
+  for (let v = first; v <= maxVal + step * 1e-4 && ticks.length < 80; v += step) {
+    ticks.push(Math.abs(v) < 1e-9 ? 0 : Number(v.toFixed(6)));
+  }
+  return { ticks, step };
+}
+
+/**
+ * Filter out any interior anchors temporarily dragged outside [0, 1] so curve preview
+ * accurately reflects deletion-on-release while keeping the dragged node interactive.
+ */
+function getEvaluatableAnchors(anchors: BezierAnchor[]): BezierAnchor[] {
+  if (anchors.length <= 2) return anchors;
+  const start = anchors[0];
+  const end = anchors[anchors.length - 1];
+  const middle = anchors
+    .slice(1, -1)
+    .filter((a) => a.x >= 0 && a.x <= 1)
+    .sort((a, b) => a.x - b.x);
+  return [start, ...middle, end];
 }
 
 function applyDragToAnchors(
@@ -138,7 +234,8 @@ function applyDragToAnchors(
   dataX: number,
   dataY: number,
   altKey: boolean,
-  lockEndAnchor = false
+  lockEndAnchor = false,
+  snapStep?: { x: number; y: number } | null
 ): BezierAnchor[] {
   const idx = anchors.findIndex((a) => a.id === target.anchorId);
   if (idx === -1) return anchors;
@@ -156,14 +253,23 @@ function applyDragToAnchors(
   };
   nextAnchors[idx] = updated;
 
+  const snapX = (v: number) =>
+    snapStep && snapStep.x > 0 && v >= 0 && v <= 1
+      ? Math.round(v / snapStep.x) * snapStep.x
+      : v;
+  const snapY = (v: number) =>
+    snapStep && snapStep.y > 0 ? Math.round(v / snapStep.y) * snapStep.y : v;
+
   if (target.kind === 'anchor') {
     if (lockEndAnchor && !hasNext) {
       updated.y = 1;
       return nextAnchors;
     }
-    updated.y = dataY;
+    updated.y = snapY(dataY);
     if (isInterior) {
-      updated.x = Math.max(0.005, Math.min(0.995, dataX));
+      // Allow crossing past left (x < 0) or right (x > 1) boundary; deleted only on pointerup!
+      const rawX = Math.max(-0.4, Math.min(1.4, dataX));
+      updated.x = rawX >= 0 && rawX <= 1 ? snapX(rawX) : rawX;
       const start = nextAnchors[0];
       const end = nextAnchors[nextAnchors.length - 1];
       const middle = nextAnchors.slice(1, -1).sort((a, b) => a.x - b.x);
@@ -172,8 +278,10 @@ function applyDragToAnchors(
   } else if (target.kind === 'outHandle') {
     if (!hasNext) return anchors;
     const minDx = !hasPrev ? 0 : -1.5;
-    const dx = Math.max(minDx, Math.min(1.5, dataX - anchor.x));
-    const dy = dataY - anchor.y;
+    const targetX = snapStep && snapStep.x > 0 ? Math.round(dataX / snapStep.x) * snapStep.x : dataX;
+    const targetY = snapY(dataY);
+    const dx = Math.max(minDx, Math.min(1.5, targetX - anchor.x));
+    const dy = targetY - anchor.y;
     updated.outHandle = { dx, dy };
 
     if (isInterior) {
@@ -193,8 +301,10 @@ function applyDragToAnchors(
   } else if (target.kind === 'inHandle') {
     if (!hasPrev) return anchors;
     const maxDx = !hasNext ? 0 : 1.5;
-    const dx = Math.max(-1.5, Math.min(maxDx, dataX - anchor.x));
-    const dy = dataY - anchor.y;
+    const targetX = snapStep && snapStep.x > 0 ? Math.round(dataX / snapStep.x) * snapStep.x : dataX;
+    const targetY = snapY(dataY);
+    const dx = Math.max(-1.5, Math.min(maxDx, targetX - anchor.x));
+    const dy = targetY - anchor.y;
     updated.inHandle = { dx, dy };
 
     if (isInterior) {
@@ -287,7 +397,256 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
   const [playT, setPlayT] = useState(0);
   const [copiedCss, setCopiedCss] = useState(false);
   const [hover, setHover] = useState<HoverState | null>(null);
-  const [selectedAnchorId, setSelectedAnchorId] = useState<string | null>(null);
+  const [selectedAnchorIds, setSelectedAnchorIds] = useState<string[]>([]);
+  const [marquee, setMarquee] = useState<MarqueeBox | null>(null);
+  const [nodeCtxMenu, setNodeCtxMenu] = useState<CurveNodeContextMenu | null>(null);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [snapToGrid, setSnapToGrid] = useState(false);
+  const [fsStageSize, setFsStageSize] = useState<{ w: number; h: number }>({ w: 1080, h: 500 });
+  const [clipboardTick, setClipboardTick] = useState(0);
+
+  const stageRef = useRef<HTMLDivElement>(null);
+  const fsStageRef = useRef<HTMLDivElement>(null);
+  const fsShellRef = useRef<HTMLDivElement>(null);
+  const undoMapRef = useRef<Map<string, BezierAnchor[][]>>(new Map());
+  const redoMapRef = useRef<Map<string, BezierAnchor[][]>>(new Map());
+  const suppressNextStageClickRef = useRef(false);
+  const lastAddedNodeRef = useRef<{ id: string; at: number }>({ id: '', at: 0 });
+  const lastDragMovedRef = useRef<boolean>(false);
+  const channelHistoryKey = `${activeMeta.id}:${activeRgbAxis ?? ''}:${isRgbGradient ? 'g' : 'c'}`;
+
+  const evalBezierAnchors = useMemo(
+    () => getEvaluatableAnchors(bezierAnchors),
+    [bezierAnchors]
+  );
+
+  // Auto-close fullscreen if user disables free bezier edit mode
+  useEffect(() => {
+    if (!useBezierEdit && isFullscreen) {
+      setIsFullscreen(false);
+    }
+  }, [useBezierEdit, isFullscreen]);
+
+  // Measure true CSS pixel dimensions of fullscreen curve stage so SVG renders 1:1 without stretching!
+  useEffect(() => {
+    if (!isFullscreen) return;
+    const el = fsStageRef.current;
+    if (!el) return;
+    const measure = () => {
+      const rect = el.getBoundingClientRect();
+      const w = Math.max(520, Math.round(rect.width));
+      const h = Math.max(300, Math.round(rect.height));
+      setFsStageSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [isFullscreen]);
+
+  const selectedAnchorId = selectedAnchorIds.length === 1 ? selectedAnchorIds[0] : null;
+  const selectedIdSet = useMemo(() => new Set(selectedAnchorIds), [selectedAnchorIds]);
+
+  const commitAnchorsWithUndo = useCallback(
+    (nextAnchors: BezierAnchor[], baseBeforeChange?: BezierAnchor[]) => {
+      const prevSnapshot = baseBeforeChange ?? channelCfg?.bezierAnchors ?? [];
+      const uStack = undoMapRef.current.get(channelHistoryKey) ?? [];
+      undoMapRef.current.set(channelHistoryKey, [
+        ...uStack.slice(-59),
+        cloneAnchorsList(prevSnapshot),
+      ]);
+      redoMapRef.current.set(channelHistoryKey, []);
+      onAnchorsChangeRef.current(
+        activeVarIdRef.current,
+        nextAnchors,
+        activeRgbAxisRef.current
+      );
+    },
+    [channelCfg?.bezierAnchors, channelHistoryKey]
+  );
+
+  const handleCurveUndo = useCallback(() => {
+    if (!useBezierEdit || !channelCfg) return;
+    const uStack = undoMapRef.current.get(channelHistoryKey) ?? [];
+    if (uStack.length === 0) return;
+    const prev = uStack[uStack.length - 1];
+    undoMapRef.current.set(channelHistoryKey, uStack.slice(0, -1));
+    const rStack = redoMapRef.current.get(channelHistoryKey) ?? [];
+    redoMapRef.current.set(channelHistoryKey, [
+      ...rStack.slice(-59),
+      cloneAnchorsList(channelCfg.bezierAnchors),
+    ]);
+    playTap();
+    onAnchorsChangeRef.current(activeVarIdRef.current, prev, activeRgbAxisRef.current);
+  }, [useBezierEdit, channelCfg, channelHistoryKey]);
+
+  const handleCurveRedo = useCallback(() => {
+    if (!useBezierEdit || !channelCfg) return;
+    const rStack = redoMapRef.current.get(channelHistoryKey) ?? [];
+    if (rStack.length === 0) return;
+    const next = rStack[rStack.length - 1];
+    redoMapRef.current.set(channelHistoryKey, rStack.slice(0, -1));
+    const uStack = undoMapRef.current.get(channelHistoryKey) ?? [];
+    undoMapRef.current.set(channelHistoryKey, [
+      ...uStack.slice(-59),
+      cloneAnchorsList(channelCfg.bezierAnchors),
+    ]);
+    playTap();
+    onAnchorsChangeRef.current(activeVarIdRef.current, next, activeRgbAxisRef.current);
+  }, [useBezierEdit, channelCfg, channelHistoryKey]);
+
+  const handleCopyNodes = useCallback(
+    (overrideIds?: string[]) => {
+      const ids = overrideIds ?? selectedAnchorIds;
+      if (ids.length === 0) return;
+      const picked: BezierAnchor[] = [];
+      const lastIdx = bezierAnchors.length - 1;
+      bezierAnchors.forEach((a, idx) => {
+        if (!ids.includes(a.id)) return;
+        const copy: BezierAnchor = {
+          ...a,
+          inHandle: { ...a.inHandle },
+          outHandle: { ...a.outHandle },
+        };
+        // Copying start or end endpoint treats it as an ordinary continuous Bezier node
+        // by symmetrically mirroring its active handle across the anchor center.
+        if (idx === 0) {
+          const hasOut = Math.hypot(copy.outHandle.dx, copy.outHandle.dy) > 1e-4;
+          const outH = hasOut ? copy.outHandle : { dx: 0.08, dy: 0 };
+          copy.outHandle = { ...outH };
+          copy.inHandle = { dx: -outH.dx, dy: -outH.dy };
+          copy.handleMode = 'aligned';
+        } else if (idx === lastIdx) {
+          const hasIn = Math.hypot(copy.inHandle.dx, copy.inHandle.dy) > 1e-4;
+          const inH = hasIn ? copy.inHandle : { dx: -0.08, dy: 0 };
+          copy.inHandle = { ...inH };
+          copy.outHandle = { dx: -inH.dx, dy: -inH.dy };
+          copy.handleMode = 'aligned';
+        }
+        picked.push(copy);
+      });
+      if (picked.length === 0) return;
+      sharedCopiedAnchors = picked;
+      setClipboardTick((t) => t + 1);
+      playSuccess();
+    },
+    [selectedAnchorIds, bezierAnchors]
+  );
+
+  const handlePasteNodes = useCallback(() => {
+    if (!useBezierEdit || sharedCopiedAnchors.length === 0 || bezierAnchors.length < 2) return;
+    const cloned = cloneAnchorsList(bezierAnchors);
+    const start = cloned[0];
+    const end = cloned[cloned.length - 1];
+    const middle = cloned.slice(1, -1);
+    const newlySelected: string[] = [];
+
+    // Compute a clean shift so pasted nodes always land strictly inside (0.02, 0.98)
+    // and never overwrite or get pinned to the start/end boundary endpoints.
+    const srcXs = sharedCopiedAnchors.map((s) => s.x);
+    const minSrcX = Math.min(...srcXs);
+    const maxSrcX = Math.max(...srcXs);
+    const spanX = maxSrcX - minSrcX;
+    const existingXs = new Set(middle.map((a) => Math.round(a.x * 1000)));
+
+    let shiftX = 0.03;
+    if (sharedCopiedAnchors.length === 1) {
+      const sx = sharedCopiedAnchors[0].x;
+      if (sx <= 0.02) shiftX = 0.15 - sx;
+      else if (sx >= 0.98) shiftX = 0.85 - sx;
+      else if (sx + shiftX > 0.96) shiftX = -0.03;
+    } else if (spanX >= 0.92) {
+      // Compress slightly if copying full-width [0..1] span so endpoints become interior nodes
+      shiftX = 0;
+    } else {
+      if (minSrcX + shiftX < 0.03) shiftX = 0.04 - minSrcX;
+      if (maxSrcX + shiftX > 0.97) shiftX = 0.96 - maxSrcX;
+    }
+
+    for (let i = 0; i < sharedCopiedAnchors.length; i++) {
+      const src = sharedCopiedAnchors[i];
+      let targetX: number;
+      if (sharedCopiedAnchors.length > 1 && spanX >= 0.92) {
+        const u = (src.x - minSrcX) / Math.max(1e-6, spanX);
+        targetX = 0.06 + u * 0.88;
+      } else {
+        targetX = Math.max(0.025, Math.min(0.975, src.x + shiftX));
+      }
+      // Avoid exact overlap with existing interior nodes
+      let attempts = 0;
+      while (
+        (existingXs.has(Math.round(targetX * 1000)) ||
+          middle.some((a) => Math.abs(a.x - targetX) < 0.008)) &&
+        attempts < 16
+      ) {
+        targetX = targetX + 0.016 <= 0.975 ? targetX + 0.016 : Math.max(0.025, targetX - 0.016);
+        attempts++;
+      }
+      existingXs.add(Math.round(targetX * 1000));
+      const id = nextAnchorId();
+      middle.push({
+        id,
+        x: targetX,
+        y: src.y,
+        inHandle: { ...src.inHandle },
+        outHandle: { ...src.outHandle },
+        handleMode: src.handleMode,
+      });
+      newlySelected.push(id);
+    }
+
+    middle.sort((a, b) => a.x - b.x);
+    const next = [start, ...middle, end];
+    playNodeAdd();
+    commitAnchorsWithUndo(next);
+    setSelectedAnchorIds(newlySelected);
+  }, [useBezierEdit, bezierAnchors, commitAnchorsWithUndo]);
+
+  const handleBatchSetNodeMode = useCallback(
+    (mode: 'aligned' | 'broken' | 'linear', overrideIds?: string[]) => {
+      const ids = new Set(overrideIds ?? selectedAnchorIds);
+      if (ids.size === 0 || bezierAnchors.length < 2) return;
+      const next = bezierAnchors.map((a, idx) => {
+        if (!ids.has(a.id)) return a;
+        const isInterior = idx > 0 && idx < bezierAnchors.length - 1;
+        if (mode === 'linear') {
+          return {
+            ...a,
+            handleMode: 'broken' as const,
+            inHandle: idx > 0 ? { dx: 0, dy: 0 } : a.inHandle,
+            outHandle: idx < bezierAnchors.length - 1 ? { dx: 0, dy: 0 } : a.outHandle,
+          };
+        }
+        if (!isInterior) return a;
+        if (mode === 'aligned') {
+          return alignAnchorHandlesSmooth(a);
+        }
+        return { ...a, handleMode: 'broken' as const };
+      });
+      playToggle(mode === 'aligned');
+      commitAnchorsWithUndo(next);
+    },
+    [selectedAnchorIds, bezierAnchors, commitAnchorsWithUndo]
+  );
+
+  const handleDeleteNodes = useCallback(
+    (overrideIds?: string[]) => {
+      const ids = new Set(overrideIds ?? selectedAnchorIds);
+      if (ids.size === 0 || bezierAnchors.length <= 2) return;
+      const deletable = new Set<string>();
+      bezierAnchors.forEach((a, idx) => {
+        if (idx > 0 && idx < bezierAnchors.length - 1 && ids.has(a.id)) {
+          deletable.add(a.id);
+        }
+      });
+      if (deletable.size === 0) return;
+      playSoftDelete();
+      commitAnchorsWithUndo(bezierAnchors.filter((a) => !deletable.has(a.id)));
+      setSelectedAnchorIds((prev) => prev.filter((id) => !deletable.has(id)));
+    },
+    [selectedAnchorIds, bezierAnchors, commitAnchorsWithUndo]
+  );
 
   const playbackDurationMs = useMemo(() => {
     if (
@@ -369,10 +728,33 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
   }, [activeMeta.id, activeRgb?.rgbMode, activeRgbAxis, useBezierEdit]);
 
   useEffect(() => {
-    if (selectedAnchorId && !bezierAnchors.some((a) => a.id === selectedAnchorId)) {
-      setSelectedAnchorId(null);
-    }
-  }, [bezierAnchors, selectedAnchorId]);
+    setSelectedAnchorIds((prev) => {
+      const valid = prev.filter((id) => bezierAnchors.some((a) => a.id === id));
+      return valid.length === prev.length ? prev : valid;
+    });
+  }, [bezierAnchors]);
+
+  useEffect(() => {
+    if (!nodeCtxMenu) return;
+    const close = () => setNodeCtxMenu(null);
+    window.addEventListener('pointerdown', close);
+    window.addEventListener('scroll', close, true);
+    return () => {
+      window.removeEventListener('pointerdown', close);
+      window.removeEventListener('scroll', close, true);
+    };
+  }, [nodeCtxMenu]);
+
+  useEffect(() => {
+    if (!isFullscreen) return;
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsFullscreen(false);
+      }
+    };
+    window.addEventListener('keydown', onEsc);
+    return () => window.removeEventListener('keydown', onEsc);
+  }, [isFullscreen]);
 
   useEffect(() => {
     if (!isPlaying) return;
@@ -410,42 +792,57 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
     }
   };
 
-  useEffect(() => {
-    if (!useBezierEdit || !selectedAnchorId) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.isContentEditable)
-      ) {
-        return;
-      }
-      if (e.key === 'Delete' || e.key === 'Backspace') {
-        const idx = bezierAnchors.findIndex((a) => a.id === selectedAnchorId);
-        if (idx > 0 && idx < bezierAnchors.length - 1) {
-          e.preventDefault();
-          playSoftDelete();
-          onAnchorsChange(
-            activeMeta.id,
-            bezierAnchors.filter((a) => a.id !== selectedAnchorId),
-            activeRgbAxis
-          );
-          setSelectedAnchorId(null);
-        }
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [
-    useBezierEdit,
-    selectedAnchorId,
-    bezierAnchors,
-    activeMeta.id,
-    activeRgbAxis,
-    onAnchorsChange,
-  ]);
+  /** Focus-scoped keyboard shortcuts (ONLY active when focus is inside the curve editor / fullscreen modal) */
+  const handleCurveKeyDown = (e: React.KeyboardEvent) => {
+    const target = e.target as HTMLElement | null;
+    if (
+      target &&
+      (target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.isContentEditable)
+    ) {
+      return;
+    }
+    if (!useBezierEdit) return;
+    const mod = e.ctrlKey || e.metaKey;
+    const key = e.key.toLowerCase();
+    if (mod && key === 'z') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.shiftKey) handleCurveRedo();
+      else handleCurveUndo();
+      return;
+    }
+    if (mod && key === 'y') {
+      e.preventDefault();
+      e.stopPropagation();
+      handleCurveRedo();
+      return;
+    }
+    if (mod && key === 'c' && selectedAnchorIds.length > 0) {
+      e.preventDefault();
+      e.stopPropagation();
+      handleCopyNodes();
+      return;
+    }
+    if (mod && key === 'v' && sharedCopiedAnchors.length > 0) {
+      e.preventDefault();
+      e.stopPropagation();
+      handlePasteNodes();
+      return;
+    }
+    if (mod && key === 'a') {
+      e.preventDefault();
+      e.stopPropagation();
+      setSelectedAnchorIds(bezierAnchors.map((a) => a.id));
+      return;
+    }
+    if ((e.key === 'Delete' || e.key === 'Backspace') && selectedAnchorIds.length > 0) {
+      e.preventDefault();
+      e.stopPropagation();
+      handleDeleteNodes();
+    }
+  };
 
   const evalDisplayAt = useCallback(
     (t: number): { raw: number; mapped: number; rgbHex?: string } => {
@@ -469,7 +866,7 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
             easing,
             t,
             useBezierEdit,
-            bezierAnchors,
+            evalBezierAnchors,
             channelCfg.power
           );
           const mapped =
@@ -496,7 +893,7 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
               easing,
               t,
               useBezierEdit,
-              bezierAnchors,
+              evalBezierAnchors,
               channelCfg.power
             );
             const mapped =
@@ -520,7 +917,7 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
           easing,
           t,
           useBezierEdit,
-          bezierAnchors,
+          evalBezierAnchors,
           channelCfg.power
         );
         const mapped =
@@ -545,13 +942,23 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
       channelCfg,
       easing,
       useBezierEdit,
-      bezierAnchors,
+      evalBezierAnchors,
     ]
   );
 
-  // Dense curve points & Y-axis domain
-  const { densePoints, yMin, yMax, yTicks } = useMemo(() => {
-    const steps = isDragging ? 96 : 150;
+  // Active SVG canvas pixel dimensions: 1:1 true CSS pixels in fullscreen so strokes, nodes & fonts never stretch!
+  const svgW = isFullscreen ? fsStageSize.w : VIEW_W;
+  const svgH = isFullscreen ? fsStageSize.h : VIEW_H;
+  const padL = isFullscreen ? 58 : PAD_L;
+  const padR = isFullscreen ? 64 : PAD_R;
+  const padT = isFullscreen ? 34 : PAD_T;
+  const padB = isFullscreen ? 32 : PAD_B;
+  const plotW = Math.max(120, svgW - padL - padR);
+  const plotH = Math.max(100, svgH - padT - padB);
+
+  // Dense curve points & Y-axis domain + dynamic fine grid ticks (never crowds even when Y range is large)
+  const { densePoints, yMin, yMax, yTicks, yGridStep, xTicks, xGridStep } = useMemo(() => {
+    const steps = isDragging ? 96 : isFullscreen ? 240 : 150;
     const pts: Array<{ t: number; y: number }> = [];
     const usesDirectValueAxis = isFormulaView;
 
@@ -572,7 +979,7 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
     }
 
     if (useBezierEdit) {
-      for (const a of bezierAnchors) {
+      for (const a of evalBezierAnchors) {
         minVal = Math.min(minVal, a.y, a.y + a.inHandle.dy, a.y + a.outHandle.dy);
         maxVal = Math.max(maxVal, a.y, a.y + a.inHandle.dy, a.y + a.outHandle.dy);
       }
@@ -610,23 +1017,68 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
     }
 
     let ticks: number[];
-    if (usesDirectValueAxis) {
+    let yStep = 0.25;
+    if (isFullscreen) {
+      // Dynamic fine Y grid: maintain at least ~34px spacing between labels so ticks never overlap
+      const maxYTicks = Math.max(4, Math.min(28, Math.floor(plotH / 34)));
+      const nice = buildNiceTicks(paddedMin, paddedMax, maxYTicks);
+      ticks = nice.ticks;
+      yStep = nice.step;
+    } else if (usesDirectValueAxis) {
       ticks = [0, 0.25, 0.5, 0.75, 1].map((r) => paddedMin + (paddedMax - paddedMin) * r);
+      yStep = (paddedMax - paddedMin) / 4;
     } else {
       const set = new Set<number>([0, 0.25, 0.5, 0.75, 1]);
       if (paddedMax > 1.04) set.add(Number(paddedMax.toFixed(1)));
       if (paddedMin < -0.04) set.add(Number(paddedMin.toFixed(1)));
       ticks = Array.from(set).sort((a, b) => a - b);
+      yStep = 0.25;
     }
 
-    return { densePoints: pts, yMin: paddedMin, yMax: paddedMax, yTicks: ticks };
-  }, [isDragging, isFormulaView, activeRgbAxis, activeHighlightRange, channelCfg, evalDisplayAt, useBezierEdit, bezierAnchors]);
+    // Dynamic X grid ticks (fine in fullscreen, clean 0/0.25/0.5/0.75/1 in normal mode)
+    let xTickList: number[];
+    let xStep = 0.25;
+    if (isFullscreen) {
+      const xCandidates = [0.025, 0.05, 0.1, 0.125, 0.2, 0.25];
+      xStep = xCandidates.find((s) => plotW * s >= 44) ?? 0.25;
+      xTickList = [];
+      const count = Math.round(1 / xStep);
+      for (let i = 0; i <= count; i++) {
+        xTickList.push(Number((i * xStep).toFixed(4)));
+      }
+    } else {
+      xTickList = [0, 0.25, 0.5, 0.75, 1];
+      xStep = 0.05;
+    }
 
-  const toX = (t: number) => PAD_L + t * PLOT_W;
+    return {
+      densePoints: pts,
+      yMin: paddedMin,
+      yMax: paddedMax,
+      yTicks: ticks,
+      yGridStep: yStep,
+      xTicks: xTickList,
+      xGridStep: xStep,
+    };
+  }, [
+    isDragging,
+    isFullscreen,
+    plotW,
+    plotH,
+    isFormulaView,
+    activeRgbAxis,
+    activeHighlightRange,
+    channelCfg,
+    evalDisplayAt,
+    useBezierEdit,
+    evalBezierAnchors,
+  ]);
+
+  const toX = (t: number) => padL + t * plotW;
   const toY = (y: number) => {
     const span = yMax - yMin || 1;
     const norm = (y - yMin) / span;
-    return invertYAxis ? PAD_T + norm * PLOT_H : PAD_T + PLOT_H - norm * PLOT_H;
+    return invertYAxis ? padT + norm * plotH : padT + plotH - norm * plotH;
   };
 
   // Compute SVG clip rectangle for RGB single-channel valid [0, 255] zone (outside becomes ghosted/faded!)
@@ -643,8 +1095,8 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
         // Constant value: either entirely inside or entirely outside [0, 255]
         const inside = channelCfg.leftValue >= 0 && channelCfg.leftValue <= 255;
         return {
-          yTop: inside ? 0 : VIEW_H,
-          yBottom: inside ? VIEW_H : VIEW_H,
+          yTop: inside ? 0 : svgH,
+          yBottom: inside ? svgH : svgH,
           rawAt0: null as number | null,
           rawAt255: null as number | null,
         };
@@ -659,11 +1111,11 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
     const y255 = toY(rawAt255);
     return {
       yTop: Math.max(0, Math.min(y0, y255)),
-      yBottom: Math.min(VIEW_H, Math.max(y0, y255)),
+      yBottom: Math.min(svgH, Math.max(y0, y255)),
       rawAt0,
       rawAt255,
     };
-  }, [activeRgbAxis, activeRgbAxisCfg?.mode, channelCfg, yMin, yMax, invertYAxis]);
+  }, [activeRgbAxis, activeRgbAxisCfg?.mode, channelCfg, yMin, yMax, invertYAxis, svgH, padT, plotH]);
 
   // Highlight bands & reference lines for JLINE (±4.8), APPEAR, SPAWN, and DESTROY in Note Position mode
   const positionBandClip = useMemo(() => {
@@ -690,8 +1142,8 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
       if (!isFormulaView && channelCfg) {
         const inside = channelCfg.leftValue >= loVal - 1e-4 && channelCfg.leftValue <= hiVal + 1e-4;
         return {
-          yTop: inside ? PAD_T : 0,
-          yBottom: inside ? VIEW_H - PAD_B : 0,
+          yTop: inside ? padT : 0,
+          yBottom: inside ? svgH - padB : 0,
           ySpawn: null as number | null,
           yDestroy: null as number | null,
           yAppear: null as number | null,
@@ -706,7 +1158,7 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
 
     return {
       yTop: Math.max(0, Math.min(ySpawn, yDestroy)),
-      yBottom: Math.min(VIEW_H, Math.max(ySpawn, yDestroy)),
+      yBottom: Math.min(svgH, Math.max(ySpawn, yDestroy)),
       ySpawn,
       yDestroy,
       yAppear,
@@ -715,7 +1167,7 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
       loVal,
       hiVal,
     };
-  }, [activeHighlightRange, isFormulaView, channelCfg, yMin, yMax, invertYAxis]);
+  }, [activeHighlightRange, isFormulaView, channelCfg, yMin, yMax, invertYAxis, svgH, padT, padB, plotH]);
 
   const activeValidClip = rgbValidClip ?? positionBandClip;
 
@@ -739,7 +1191,7 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
             easing,
             t,
             useBezierEdit,
-            bezierAnchors,
+            evalBezierAnchors,
             channelCfg.power
           );
           progress =
@@ -802,13 +1254,13 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
     rect: DOMRect,
     range: { yMin: number; yMax: number }
   ) => {
-    const svgX = ((clientX - rect.left) / rect.width) * VIEW_W;
-    const svgY = ((clientY - rect.top) / rect.height) * VIEW_H;
-    const x = (svgX - PAD_L) / PLOT_W;
+    const svgX = ((clientX - rect.left) / Math.max(1, rect.width)) * svgW;
+    const svgY = ((clientY - rect.top) / Math.max(1, rect.height)) * svgH;
+    const x = (svgX - padL) / plotW;
     const span = range.yMax - range.yMin || 1;
     const y = invertYAxis
-      ? range.yMin + ((svgY - PAD_T) / PLOT_H) * span
-      : range.yMin + ((PAD_T + PLOT_H - svgY) / PLOT_H) * span;
+      ? range.yMin + ((svgY - padT) / plotH) * span
+      : range.yMin + ((padT + plotH - svgY) / plotH) * span;
     return { x, y };
   };
 
@@ -821,22 +1273,47 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
   }, []);
 
   const startDrag = (e: React.PointerEvent, target: DragTarget) => {
+    if (e.button !== 0) return;
     e.stopPropagation();
     e.preventDefault();
     const svg = svgRef.current;
     if (!svg || !channelCfg) return;
+    try {
+      (isFullscreen ? fsShellRef.current : stageRef.current)?.focus({ preventScroll: true });
+    } catch {
+      /* ignore */
+    }
+    setNodeCtxMenu(null);
+
+    if (target.kind === 'anchor' && e.shiftKey) {
+      setSelectedAnchorIds((prev) =>
+        prev.includes(target.anchorId)
+          ? prev.filter((id) => id !== target.anchorId)
+          : [...prev, target.anchorId]
+      );
+      return;
+    }
 
     const rect = svg.getBoundingClientRect();
     const lockedRange = { yMin, yMax };
+    const initialAnchors = cloneAnchorsList(channelCfg.bezierAnchors);
+    const isMultiDrag =
+      target.kind === 'anchor' &&
+      selectedIdSet.has(target.anchorId) &&
+      selectedAnchorIds.length > 1;
+    const multiIds = isMultiDrag ? new Set(selectedAnchorIds) : null;
+    const startPointerData = clientToDataWithRect(e.clientX, e.clientY, rect, lockedRange);
+    const startClientX = e.clientX;
+    const startClientY = e.clientY;
+    const snapStep = snapToGrid ? { x: xGridStep, y: yGridStep } : null;
+    let movedAny = false;
+    lastDragMovedRef.current = false;
+
     dragRectRef.current = rect;
     lockedYRangeRef.current = lockedRange;
     dragTargetRef.current = target;
-    dragAnchorsRef.current = channelCfg.bezierAnchors;
+    dragAnchorsRef.current = initialAnchors;
 
-    // Mode-specific attenuation threshold in Raw Y units:
-    // - x / y: ±100
-    // - RGB single channels (R/G/B): 0~255 in Mapped units
-    // - RGB gradient progress: ±10
     const mappedSpan = Math.abs(channelCfg.rightValue - channelCfg.leftValue);
     const dragThresholdSpan = isRgbGradient
       ? 10
@@ -847,8 +1324,10 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
       : 100;
 
     setHover(null);
-    setSelectedAnchorId(target.anchorId);
-    setDraftAnchors(channelCfg.bezierAnchors);
+    if (!isMultiDrag) {
+      setSelectedAnchorIds([target.anchorId]);
+    }
+    setDraftAnchors(initialAnchors);
 
     const flushFrame = () => {
       dragRafRef.current = 0;
@@ -866,11 +1345,9 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
       );
       const x = mapped.x;
 
-      // Exact 1:1 visual mouse tracking inside the visible chart [yMin, yMax].
-      // Beyond top or bottom edges, cap rate symmetrically using mode-specific thresholdSpan.
       const span = Math.max(1e-6, activeRange.yMax - activeRange.yMin);
-      const plotTopPx = activeRect.top + (PAD_T / VIEW_H) * activeRect.height;
-      const plotBottomPx = activeRect.top + ((PAD_T + PLOT_H) / VIEW_H) * activeRect.height;
+      const plotTopPx = activeRect.top + (padT / svgH) * activeRect.height;
+      const plotBottomPx = activeRect.top + ((padT + plotH) / svgH) * activeRect.height;
       const plotHeightPx = Math.max(1, plotBottomPx - plotTopPx);
       const edgeRate = Math.min(span / plotHeightPx, dragThresholdSpan / plotHeightPx);
 
@@ -885,14 +1362,47 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
           : activeRange.yMin - (ptr.clientY - plotBottomPx) * edgeRate;
       }
 
-      const next = applyDragToAnchors(
-        dragAnchorsRef.current,
-        activeTarget,
-        x,
-        y,
-        ptr.altKey,
-        lockEndAnchor
-      );
+      if (Math.hypot(ptr.clientX - startClientX, ptr.clientY - startClientY) > 3) {
+        lastDragMovedRef.current = true;
+      }
+      movedAny = true;
+      let next: BezierAnchor[];
+      if (multiIds) {
+        const deltaX = x - startPointerData.x;
+        const deltaY = y - startPointerData.y;
+        const shifted = initialAnchors.map((a, idx) => {
+          if (!multiIds.has(a.id)) return a;
+          const isStart = idx === 0;
+          const isEnd = idx === initialAnchors.length - 1;
+          if (isEnd && lockEndAnchor) return a;
+          const rawNextX = isStart ? 0 : isEnd ? 1 : Math.max(-0.4, Math.min(1.4, a.x + deltaX));
+          const snappedX =
+            !isStart && !isEnd && snapStep && rawNextX >= 0 && rawNextX <= 1
+              ? Math.round(rawNextX / snapStep.x) * snapStep.x
+              : rawNextX;
+          const rawNextY = a.y + deltaY;
+          const snappedY = snapStep ? Math.round(rawNextY / snapStep.y) * snapStep.y : rawNextY;
+          return {
+            ...a,
+            x: snappedX,
+            y: snappedY,
+          };
+        });
+        const start = shifted[0];
+        const end = shifted[shifted.length - 1];
+        const middle = shifted.slice(1, -1).sort((a, b) => a.x - b.x);
+        next = [start, ...middle, end];
+      } else {
+        next = applyDragToAnchors(
+          dragAnchorsRef.current,
+          activeTarget,
+          x,
+          y,
+          ptr.altKey,
+          lockEndAnchor,
+          snapStep
+        );
+      }
       dragAnchorsRef.current = next;
       setDraftAnchors(next);
     };
@@ -921,17 +1431,30 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
         flushFrame();
       }
       cleanup();
-      const committed = dragAnchorsRef.current;
+      const rawCommitted = dragAnchorsRef.current;
       dragTargetRef.current = null;
       dragRectRef.current = null;
       lockedYRangeRef.current = null;
       pendingPointerRef.current = null;
       setDraftAnchors(null);
-      onAnchorsChangeRef.current(
-        activeVarIdRef.current,
-        committed,
-        activeRgbAxisRef.current
-      );
+      if (movedAny) {
+        // Delete any interior anchors dropped outside the left/right boundaries (x < 0 or x > 1)
+        const start = rawCommitted[0];
+        const end = rawCommitted[rawCommitted.length - 1];
+        const rawMiddle = rawCommitted.slice(1, -1);
+        const keptMiddle = rawMiddle
+          .filter((a) => a.x >= 0 && a.x <= 1)
+          .map((a) => ({ ...a, x: Math.max(0.002, Math.min(0.998, a.x)) }));
+        const removedCount = rawMiddle.length - keptMiddle.length;
+        const finalAnchors = [start, ...keptMiddle.sort((a, b) => a.x - b.x), end];
+        if (removedCount > 0) {
+          playSoftDelete();
+          const keptIds = new Set(finalAnchors.map((a) => a.id));
+          setSelectedAnchorIds((prev) => prev.filter((id) => keptIds.has(id)));
+        }
+        suppressNextStageClickRef.current = true;
+        commitAnchorsWithUndo(finalAnchors, initialAnchors);
+      }
     };
 
     finishDragRef.current = cleanup;
@@ -940,8 +1463,73 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
     window.addEventListener('pointercancel', onPointerUp);
   };
 
+  const startMarquee = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (!useBezierEdit || e.button !== 0) return;
+    // Focus curve editor so Ctrl+Z/C/V/Del scope cleanly to it
+    try {
+      (isFullscreen ? fsShellRef.current : stageRef.current)?.focus({ preventScroll: true });
+    } catch {
+      /* ignore */
+    }
+    setNodeCtxMenu(null);
+    const svg = svgRef.current;
+    if (!svg) return;
+    const rect = svg.getBoundingClientRect();
+    const toSvg = (cx: number, cy: number) => ({
+      sx: ((cx - rect.left) / Math.max(1, rect.width)) * svgW,
+      sy: ((cy - rect.top) / Math.max(1, rect.height)) * svgH,
+    });
+    const startPt = toSvg(e.clientX, e.clientY);
+    const startClientX = e.clientX;
+    const startClientY = e.clientY;
+    const baseSelection = e.shiftKey ? new Set(selectedAnchorIds) : new Set<string>();
+    let activeBox = false;
+
+    const onMove = (ev: PointerEvent) => {
+      if (!activeBox && Math.hypot(ev.clientX - startClientX, ev.clientY - startClientY) < 4) {
+        return;
+      }
+      activeBox = true;
+      const cur = toSvg(ev.clientX, ev.clientY);
+      const box: MarqueeBox = {
+        x1: Math.min(startPt.sx, cur.sx),
+        y1: Math.min(startPt.sy, cur.sy),
+        x2: Math.max(startPt.sx, cur.sx),
+        y2: Math.max(startPt.sy, cur.sy),
+      };
+      setMarquee(box);
+      const hits = new Set(baseSelection);
+      for (const a of bezierAnchors) {
+        const ax = toX(a.x);
+        const ay = toY(a.y);
+        if (ax >= box.x1 && ax <= box.x2 && ay >= box.y1 && ay <= box.y2) {
+          hits.add(a.id);
+        }
+      }
+      setSelectedAnchorIds(Array.from(hits));
+    };
+
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      setMarquee(null);
+      if (activeBox) {
+        suppressNextStageClickRef.current = true;
+      }
+    };
+
+    window.addEventListener('pointermove', onMove, { passive: true });
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  };
+
   const handleCurveClickToAddNode = (e: React.MouseEvent<SVGPathElement>) => {
     if (!useBezierEdit || isDragging) return;
+    if (suppressNextStageClickRef.current) {
+      suppressNextStageClickRef.current = false;
+      return;
+    }
     e.stopPropagation();
     const svg = svgRef.current;
     if (!svg) return;
@@ -955,14 +1543,26 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
     const tooClose = bezierAnchors.some((a) => Math.abs(a.x - closest.x) < 0.03);
     if (tooClose) return;
 
-    const { anchors: next, insertedId } = splitPiecewiseBezierAt(
+    const { anchors: splitRes, insertedId } = splitPiecewiseBezierAt(
       bezierAnchors,
       closest.segIdx,
       closest.u
     );
+    const next = snapToGrid
+      ? splitRes.map((a) =>
+          a.id === insertedId
+            ? {
+                ...a,
+                x: Math.max(0.005, Math.min(0.995, Math.round(a.x / xGridStep) * xGridStep)),
+                y: Math.round(a.y / yGridStep) * yGridStep,
+              }
+            : a
+        )
+      : splitRes;
+    lastAddedNodeRef.current = { id: insertedId, at: performance.now() };
     playNodeAdd();
-    onAnchorsChange(activeMeta.id, next, activeRgbAxis);
-    setSelectedAnchorId(insertedId);
+    commitAnchorsWithUndo(next);
+    setSelectedAnchorIds([insertedId]);
   };
 
   const selectedAnchorIndex = selectedAnchorId
@@ -972,27 +1572,21 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
     selectedAnchorIndex > 0 && selectedAnchorIndex < bezierAnchors.length - 1;
   const selectedAnchor =
     selectedAnchorIndex >= 0 ? bezierAnchors[selectedAnchorIndex] : null;
+  const selectedInteriorCount = bezierAnchors.filter(
+    (a, idx) => idx > 0 && idx < bezierAnchors.length - 1 && selectedIdSet.has(a.id)
+  ).length;
+  const canUndoCurve = (undoMapRef.current.get(channelHistoryKey)?.length ?? 0) > 0;
+  const hasCopiedNodes = clipboardTick >= 0 && sharedCopiedAnchors.length > 0;
 
   const handleDeleteSelectedNode = () => {
-    if (!selectedIsInterior || !selectedAnchorId) return;
-    playSoftDelete();
-    onAnchorsChange(
-      activeMeta.id,
-      bezierAnchors.filter((a) => a.id !== selectedAnchorId),
-      activeRgbAxis
-    );
-    setSelectedAnchorId(null);
+    handleDeleteNodes();
   };
 
   const handleToggleHandleMode = () => {
     if (!selectedIsInterior || !selectedAnchor) return;
     const nextMode: BezierAnchor['handleMode'] =
       selectedAnchor.handleMode === 'aligned' ? 'broken' : 'aligned';
-    playToggle(nextMode === 'aligned');
-    const nextAnchors = bezierAnchors.map((a) =>
-      a.id === selectedAnchor.id ? { ...a, handleMode: nextMode } : a
-    );
-    onAnchorsChange(activeMeta.id, nextAnchors, activeRgbAxis);
+    handleBatchSetNodeMode(nextMode, [selectedAnchor.id]);
   };
 
   const curvePath = useMemo(() => {
@@ -1002,7 +1596,7 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
           `${idx === 0 ? 'M' : 'L'} ${toX(pt.t).toFixed(2)} ${toY(pt.y).toFixed(2)}`
       )
       .join(' ');
-  }, [densePoints, yMin, yMax, invertYAxis]);
+  }, [densePoints, yMin, yMax, invertYAxis, padL, padT, plotW, plotH]);
 
   const strokePaint = activeRgbAxis
     ? RGB_AXIS_COLORS[activeRgbAxis].main
@@ -1055,7 +1649,7 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
         } else if (activeRgbAxis) {
           color = RGB_AXIS_COLORS[activeRgbAxis].main;
           if (isDragging && useBezierEdit && channelCfg) {
-            rawVal = evaluatePiecewiseBezier(bezierAnchors, s.t);
+            rawVal = evaluatePiecewiseBezier(evalBezierAnchors, s.t);
             const mapped =
               channelCfg.leftValue +
               (channelCfg.rightValue - channelCfg.leftValue) * rawVal;
@@ -1074,7 +1668,7 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
       } else {
         rawVal =
           isDragging && useBezierEdit
-            ? evaluatePiecewiseBezier(bezierAnchors, s.t)
+            ? evaluatePiecewiseBezier(evalBezierAnchors, s.t)
             : s.rawMap[activeMeta.id] ?? 0;
         if (positionBandClip) {
           const mappedVal = isFormulaView
@@ -1102,7 +1696,7 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
     activeRgbAxisCfg?.mode,
     isDragging,
     useBezierEdit,
-    bezierAnchors,
+    evalBezierAnchors,
     channelCfg,
     easing,
     activeMeta.id,
@@ -1111,7 +1705,45 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
     yMin,
     yMax,
     invertYAxis,
+    padL,
+    padT,
+    plotW,
+    plotH,
   ]);
+
+  const handleSvgPointerMove = useCallback(
+    (e: React.PointerEvent<SVGSVGElement>) => {
+      if (isDragging || marquee || dotCoords.length === 0) {
+        if (hover !== null) setHover(null);
+        return;
+      }
+      const svg = svgRef.current;
+      if (!svg) return;
+      const rect = svg.getBoundingClientRect();
+      const sx = ((e.clientX - rect.left) / Math.max(1, rect.width)) * svgW;
+      const sy = ((e.clientY - rect.top) / Math.max(1, rect.height)) * svgH;
+      const hitRadius = 12;
+      let best: { sample: SamplePoint; px: number; py: number; dist: number } | null = null;
+      for (let idx = 0; idx < dotCoords.length; idx++) {
+        if (useBezierEdit && (idx === 0 || idx === dotCoords.length - 1)) continue;
+        const d = dotCoords[idx];
+        const dist = Math.hypot(sx - d.cx, sy - d.cy);
+        if (dist <= hitRadius && (!best || dist < best.dist)) {
+          best = { sample: d.sample, px: d.cx, py: d.cy, dist };
+        }
+      }
+      if (best) {
+        setHover((prev) =>
+          prev && prev.sample.index === best!.sample.index
+            ? prev
+            : { sample: best!.sample, px: best!.px, py: best!.py }
+        );
+      } else if (hover !== null) {
+        setHover(null);
+      }
+    },
+    [isDragging, marquee, dotCoords, svgW, svgH, useBezierEdit, hover]
+  );
 
   const currentEval = evalDisplayAt(playT);
   const linearPercent = Math.max(0, Math.min(100, playT * 100));
@@ -1143,7 +1775,6 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
     }
   };
 
-  const xTicks = [0, 0.25, 0.5, 0.75, 1];
   const sampleCount = samples.length;
 
   const rightAxisAccent = activeRgbAxis
@@ -1167,8 +1798,8 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
     ? `${activeRgbAxis} =`
     : `${activeMeta.name} =`;
 
-  return (
-    <section className="panel-card curve-card" aria-label={UI_TEXT.curve.title}>
+  const headerBlock = (
+    <>
       {/* Header */}
       <div className="panel-header">
         <div>
@@ -1318,54 +1949,123 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
           </button>
         )}
       </div>
+    </>
+  );
 
-      {/* Compact Bezier Edit Toolbar */}
+  const ctxHasInterior = Boolean(
+    nodeCtxMenu &&
+      bezierAnchors.some(
+        (a, idx) => idx > 0 && idx < bezierAnchors.length - 1 && nodeCtxMenu.targetIds.includes(a.id)
+      )
+  );
+  const ctxCount = nodeCtxMenu?.targetIds.length ?? 0;
+
+  const renderCurveCore = (fullscreenView: boolean) => (
+    <>
       {useBezierEdit && channelCfg && (
         <div className="bezier-toolbar">
           <span className="bezier-node-stat">
-            {selectedAnchor
+            {selectedAnchorIds.length > 1
+              ? `已框选 ${selectedAnchorIds.length} 个节点（可拖动 / 右键 / Ctrl+C）`
+              : selectedAnchor
               ? `t=${selectedAnchor.x.toFixed(2)}  ${UI_TEXT.curve.leftAxisName}=${selectedAnchor.y.toFixed(2)}  ${UI_TEXT.curve.rightAxisName}=${formatAxisTick(
                   channelCfg.leftValue +
                     (channelCfg.rightValue - channelCfg.leftValue) * selectedAnchor.y
                 )}`
-              : `${bezierAnchors.length} 节点`}
+              : `${bezierAnchors.length} 节点 · 空白拖拽框选 · 右键节点配置`}
           </span>
           <div className="bezier-toolbar-actions">
+            {canUndoCurve && (
+              <button
+                type="button"
+                className="mini-tool-btn"
+                title="撤回上一步曲线修改 (聚焦曲线区按 Ctrl+Z)"
+                onClick={handleCurveUndo}
+              >
+                <Undo2 size={12} />
+                <span>撤回</span>
+              </button>
+            )}
+            {selectedAnchorIds.length > 0 && (
+              <button
+                type="button"
+                className="mini-tool-btn"
+                title="复制所选节点 (Ctrl+C)"
+                onClick={() => handleCopyNodes()}
+              >
+                <Copy size={12} />
+                <span>复制</span>
+              </button>
+            )}
+            {hasCopiedNodes && (
+              <button
+                type="button"
+                className="mini-tool-btn"
+                title="粘贴已复制的节点 (Ctrl+V)"
+                onClick={handlePasteNodes}
+              >
+                <ClipboardPaste size={12} />
+                <span>粘贴</span>
+              </button>
+            )}
             {selectedIsInterior && selectedAnchor && (
-              <>
-                <button
-                  type="button"
-                  className="mini-tool-btn"
-                  onClick={handleToggleHandleMode}
-                >
-                  {selectedAnchor.handleMode === 'aligned' ? (
-                    <>
-                      <Link2 size={12} />
-                      <span>{UI_TEXT.curve.btnAlign}</span>
-                    </>
-                  ) : (
-                    <>
-                      <Unlink2 size={12} />
-                      <span>{UI_TEXT.curve.btnBreak}</span>
-                    </>
-                  )}
-                </button>
-                <button
-                  type="button"
-                  className="mini-tool-btn danger"
-                  onClick={handleDeleteSelectedNode}
-                >
-                  <Trash2 size={12} />
-                  <span>{UI_TEXT.curve.btnDeleteNode}</span>
-                </button>
-              </>
+              <button
+                type="button"
+                className="mini-tool-btn"
+                onClick={handleToggleHandleMode}
+              >
+                {selectedAnchor.handleMode === 'aligned' ? (
+                  <>
+                    <Link2 size={12} />
+                    <span>{UI_TEXT.curve.btnAlign}</span>
+                  </>
+                ) : (
+                  <>
+                    <Unlink2 size={12} />
+                    <span>{UI_TEXT.curve.btnBreak}</span>
+                  </>
+                )}
+              </button>
+            )}
+            {selectedInteriorCount > 0 && (
+              <button
+                type="button"
+                className="mini-tool-btn danger"
+                onClick={handleDeleteSelectedNode}
+              >
+                <Trash2 size={12} />
+                <span>
+                  {selectedInteriorCount > 1
+                    ? `删除(${selectedInteriorCount})`
+                    : UI_TEXT.curve.btnDeleteNode}
+                </span>
+              </button>
+            )}
+            {fullscreenView && (
+              <button
+                type="button"
+                className={`mini-tool-btn ${snapToGrid ? 'active' : ''}`}
+                title="开启后拖动、添加节点将自动吸附到网格交点"
+                onClick={() => {
+                  const next = !snapToGrid;
+                  playToggle(next);
+                  setSnapToGrid(next);
+                }}
+              >
+                <Grid size={12} />
+                <span>{snapToGrid ? '网格吸附：开' : '吸附网格'}</span>
+              </button>
             )}
             <button
               type="button"
               className="mini-tool-btn"
               onClick={() => {
                 playTap();
-                setSelectedAnchorId(null);
+                const prev = cloneAnchorsList(bezierAnchors);
+                const uStack = undoMapRef.current.get(channelHistoryKey) ?? [];
+                undoMapRef.current.set(channelHistoryKey, [...uStack.slice(-59), prev]);
+                redoMapRef.current.set(channelHistoryKey, []);
+                setSelectedAnchorIds([]);
                 onResetAnchors(activeMeta.id, activeRgbAxis);
               }}
             >
@@ -1376,31 +2076,54 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
         </div>
       )}
 
-      {/* High-FPS Interactive SVG Curve Chart */}
       <div
-        className={`chart-stage ${useBezierEdit ? 'edit-mode' : ''}`}
+        ref={fullscreenView ? fsStageRef : stageRef}
+        tabIndex={0}
+        className={`chart-stage ${useBezierEdit ? 'edit-mode' : ''} ${
+          fullscreenView ? 'fullscreen-chart-stage' : ''
+        }`}
+        onKeyDown={handleCurveKeyDown}
         onMouseLeave={() => setHover(null)}
         onClick={() => {
+          if (suppressNextStageClickRef.current) {
+            suppressNextStageClickRef.current = false;
+            return;
+          }
           if (useBezierEdit && !isDragging) {
-            setSelectedAnchorId(null);
+            setSelectedAnchorIds([]);
+          }
+        }}
+        onContextMenu={(e) => {
+          if (!useBezierEdit) return;
+          e.preventDefault();
+          e.stopPropagation();
+          if (sharedCopiedAnchors.length > 0 || selectedAnchorIds.length > 0) {
+            setNodeCtxMenu({
+              x: e.clientX,
+              y: e.clientY,
+              targetIds: selectedAnchorIds,
+            });
           }
         }}
       >
         <svg
           ref={svgRef}
-          className="chart-svg"
-          viewBox={`0 0 ${VIEW_W} ${VIEW_H}`}
-          preserveAspectRatio="none"
+          className={`chart-svg ${fullscreenView ? 'fullscreen-chart-svg' : ''}`}
+          viewBox={`0 0 ${svgW} ${svgH}`}
+          preserveAspectRatio={fullscreenView ? 'xMidYMid meet' : 'none'}
           role="img"
           aria-label={UI_TEXT.curve.title}
+          onPointerDown={startMarquee}
+          onPointerMove={handleSvgPointerMove}
+          onPointerLeave={() => setHover(null)}
         >
           <defs>
             <linearGradient
               id="curveStrokeGrad"
               gradientUnits="userSpaceOnUse"
-              x1={PAD_L}
+              x1={padL}
               y1={0}
-              x2={VIEW_W - PAD_R}
+              x2={svgW - padR}
               y2={0}
             >
               <stop offset="0%" stopColor="#38e8ff" />
@@ -1413,9 +2136,9 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
               <linearGradient
                 id="rgbMergedGrad"
                 gradientUnits="userSpaceOnUse"
-                x1={PAD_L}
+                x1={padL}
                 y1={0}
-                x2={VIEW_W - PAD_R}
+                x2={svgW - padR}
                 y2={0}
               >
                 {mergedRgbStops.map((st, i) => (
@@ -1437,17 +2160,17 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                   <rect
                     x={0}
                     y={activeValidClip.yTop}
-                    width={VIEW_W}
+                    width={svgW}
                     height={Math.max(0, activeValidClip.yBottom - activeValidClip.yTop)}
                   />
                 </clipPath>
                 <clipPath id="rgbOutBoundsClip">
-                  <rect x={0} y={0} width={VIEW_W} height={Math.max(0, activeValidClip.yTop)} />
+                  <rect x={0} y={0} width={svgW} height={Math.max(0, activeValidClip.yTop)} />
                   <rect
                     x={0}
                     y={activeValidClip.yBottom}
-                    width={VIEW_W}
-                    height={Math.max(0, VIEW_H - activeValidClip.yBottom)}
+                    width={svgW}
+                    height={Math.max(0, svgH - activeValidClip.yBottom)}
                   />
                 </clipPath>
               </>
@@ -1456,7 +2179,7 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
 
           {/* English Dual Axis Titles */}
           <text
-            x={PAD_L - 8}
+            x={padL - 8}
             y={15}
             textAnchor="end"
             fill="#94a3b8"
@@ -1468,7 +2191,7 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
             {isRgbMerged ? 'Lum' : UI_TEXT.curve.leftAxisName}
           </text>
           <text
-            x={isRgbGradient ? VIEW_W - 4 : VIEW_W - PAD_R + 8}
+            x={isRgbGradient ? svgW - 4 : svgW - padR + 8}
             y={15}
             textAnchor={isRgbGradient ? 'end' : 'start'}
             fill={rightAxisAccent}
@@ -1482,9 +2205,9 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
 
           {/* Layered Region Highlights in Note Position mode: JLINE (±4.8) -> [APPEAR, SPAWN] -> prominent [SPAWN, DESTROY] */}
           {positionBandClip && (() => {
-            const clampPlotY = (y: number) => Math.max(PAD_T, Math.min(VIEW_H - PAD_B, y));
+            const clampPlotY = (y: number) => Math.max(padT, Math.min(svgH - padB, y));
             const inPlot = (y: number | null): y is number =>
-              y !== null && y >= PAD_T - 2 && y <= VIEW_H - PAD_B + 2;
+              y !== null && y >= padT - 2 && y <= svgH - padB + 2;
 
             const jTop =
               positionBandClip.yJlineNeg !== null && positionBandClip.yJlinePos !== null
@@ -1520,9 +2243,9 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                 {/* 1. JLINE [-4.8, +4.8] subtle base zone */}
                 {jTop !== null && jBot !== null && jBot > jTop && (
                   <rect
-                    x={PAD_L}
+                    x={padL}
                     y={jTop}
-                    width={PLOT_W}
+                    width={plotW}
                     height={jBot - jTop}
                     fill="rgba(251, 191, 36, 0.045)"
                   />
@@ -1530,9 +2253,9 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                 {/* 2. [APPEAR, SPAWN] fade-in zone */}
                 {appTop !== null && appBot !== null && appBot > appTop && (
                   <rect
-                    x={PAD_L}
+                    x={padL}
                     y={appTop}
-                    width={PLOT_W}
+                    width={plotW}
                     height={appBot - appTop}
                     fill="rgba(129, 140, 248, 0.11)"
                   />
@@ -1540,9 +2263,9 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                 {/* 3. [SPAWN, DESTROY] strongest primary highlight zone */}
                 {bandBot > bandTop && (
                   <rect
-                    x={PAD_L}
+                    x={padL}
                     y={bandTop}
-                    width={PLOT_W}
+                    width={plotW}
                     height={bandBot - bandTop}
                     fill="url(#curveSpawnBandGrad)"
                   />
@@ -1551,16 +2274,16 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                 {inPlot(positionBandClip.yJlineNeg) && (
                   <>
                     <line
-                      x1={PAD_L}
+                      x1={padL}
                       y1={positionBandClip.yJlineNeg}
-                      x2={VIEW_W - PAD_R}
+                      x2={svgW - padR}
                       y2={positionBandClip.yJlineNeg}
                       stroke="rgba(251, 191, 36, 0.52)"
                       strokeWidth={1}
                       strokeDasharray="5 3"
                     />
                     <text
-                      x={PAD_L + 4}
+                      x={padL + 4}
                       y={positionBandClip.yJlineNeg - 3}
                       fill="rgba(252, 211, 77, 0.82)"
                       fontSize="8.5"
@@ -1574,9 +2297,9 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                 {inPlot(positionBandClip.yJlinePos) && (
                   <>
                     <line
-                      x1={PAD_L}
+                      x1={padL}
                       y1={positionBandClip.yJlinePos}
-                      x2={VIEW_W - PAD_R}
+                      x2={svgW - padR}
                       y2={positionBandClip.yJlinePos}
                       stroke="rgba(251, 191, 36, 0.52)"
                       strokeWidth={1}
@@ -1584,7 +2307,7 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                     />
                     {!destroyMatchesPosJl && (
                       <text
-                        x={PAD_L + 4}
+                        x={padL + 4}
                         y={positionBandClip.yJlinePos - 3}
                         fill="rgba(252, 211, 77, 0.82)"
                         fontSize="8.5"
@@ -1600,16 +2323,16 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                 {inPlot(positionBandClip.yAppear) && (
                   <>
                     <line
-                      x1={PAD_L}
+                      x1={padL}
                       y1={positionBandClip.yAppear}
-                      x2={VIEW_W - PAD_R}
+                      x2={svgW - padR}
                       y2={positionBandClip.yAppear}
                       stroke="rgba(129, 140, 248, 0.58)"
                       strokeWidth={1}
                       strokeDasharray="2 3"
                     />
                     <text
-                      x={PAD_L + 4}
+                      x={padL + 4}
                       y={positionBandClip.yAppear - 3}
                       fill="rgba(165, 180, 252, 0.88)"
                       fontSize="8.5"
@@ -1624,16 +2347,16 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                 {inPlot(positionBandClip.ySpawn) && (
                   <>
                     <line
-                      x1={PAD_L}
+                      x1={padL}
                       y1={positionBandClip.ySpawn}
-                      x2={VIEW_W - PAD_R}
+                      x2={svgW - padR}
                       y2={positionBandClip.ySpawn}
                       stroke="rgba(52, 211, 153, 0.78)"
                       strokeWidth={1.3}
                       strokeDasharray="4 3"
                     />
                     <text
-                      x={PAD_L + 4}
+                      x={padL + 4}
                       y={positionBandClip.ySpawn - 3}
                       fill="rgba(110, 231, 183, 0.92)"
                       fontSize="8.5"
@@ -1648,16 +2371,16 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                 {inPlot(positionBandClip.yDestroy) && (
                   <>
                     <line
-                      x1={PAD_L}
+                      x1={padL}
                       y1={positionBandClip.yDestroy}
-                      x2={VIEW_W - PAD_R}
+                      x2={svgW - padR}
                       y2={positionBandClip.yDestroy}
                       stroke="rgba(244, 114, 182, 0.82)"
                       strokeWidth={1.4}
                       strokeDasharray="4 3"
                     />
                     <text
-                      x={PAD_L + 4}
+                      x={padL + 4}
                       y={
                         destroyMatchesPosJl || destroyMatchesNegJl
                           ? positionBandClip.yDestroy + 10
@@ -1679,7 +2402,7 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
           {/* Horizontal Grid + Dual Y Ticks */}
           {yTicks.map((tick, tIdx) => {
             const yPos = toY(tick);
-            const isPrimary = !isFormulaView && (tick === 0 || tick === 1);
+            const isPrimary = !isFormulaView && (Math.abs(tick) < 1e-6 || Math.abs(tick - 1) < 1e-6);
             const mappedTick = isRgbMerged
               ? tick * 255
               : isFormulaView
@@ -1690,19 +2413,21 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
             return (
               <g key={`y-${tIdx}-${tick}`}>
                 <line
-                  x1={PAD_L}
+                  x1={padL}
                   y1={yPos}
-                  x2={VIEW_W - PAD_R}
+                  x2={svgW - padR}
                   y2={yPos}
                   stroke={
                     isPrimary
-                      ? 'rgba(148, 163, 184, 0.17)'
-                      : 'rgba(148, 163, 184, 0.08)'
+                      ? 'rgba(148, 163, 184, 0.22)'
+                      : snapToGrid && fullscreenView
+                      ? 'rgba(56, 232, 255, 0.13)'
+                      : 'rgba(148, 163, 184, 0.09)'
                   }
                   strokeWidth={1}
                 />
                 <text
-                  x={PAD_L - 8}
+                  x={padL - 8}
                   y={yPos + 3.5}
                   textAnchor="end"
                   fill="#64748b"
@@ -1712,7 +2437,7 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                   {formatAxisTick(tick)}
                 </text>
                 <text
-                  x={VIEW_W - PAD_R + 8}
+                  x={svgW - padR + 8}
                   y={yPos + 3.5}
                   textAnchor="start"
                   fill={rightAxisAccent}
@@ -1733,13 +2458,13 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
               <>
                 {[rgbValidClip.rawAt0, rgbValidClip.rawAt255].map((limRaw, idx) => {
                   const ly = toY(limRaw);
-                  if (ly < PAD_T - 4 || ly > VIEW_H - PAD_B + 4) return null;
+                  if (ly < padT - 4 || ly > svgH - padB + 4) return null;
                   return (
                     <line
                       key={`lim-${idx}`}
-                      x1={PAD_L}
+                      x1={padL}
                       y1={ly}
-                      x2={VIEW_W - PAD_R}
+                      x2={svgW - padR}
                       y2={ly}
                       stroke="rgba(251, 113, 133, 0.35)"
                       strokeWidth={1}
@@ -1753,29 +2478,32 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
           {/* Vertical Grid & X Labels */}
           {xTicks.map((tick) => {
             const xPos = toX(tick);
+            const isEdge = Math.abs(tick) < 1e-6 || Math.abs(tick - 1) < 1e-6;
             return (
               <g key={`x-${tick}`}>
                 <line
                   x1={xPos}
-                  y1={PAD_T}
+                  y1={padT}
                   x2={xPos}
-                  y2={VIEW_H - PAD_B}
+                  y2={svgH - padB}
                   stroke={
-                    tick === 0 || tick === 1
-                      ? 'rgba(148, 163, 184, 0.14)'
-                      : 'rgba(148, 163, 184, 0.07)'
+                    isEdge
+                      ? 'rgba(148, 163, 184, 0.2)'
+                      : snapToGrid && fullscreenView
+                      ? 'rgba(56, 232, 255, 0.12)'
+                      : 'rgba(148, 163, 184, 0.08)'
                   }
                   strokeWidth={1}
                 />
                 <text
                   x={xPos}
-                  y={VIEW_H - 9}
+                  y={svgH - 10}
                   textAnchor="middle"
                   fill="#64748b"
                   fontSize="10"
                   fontFamily="var(--font-mono)"
                 >
-                  {tick}
+                  {formatAxisTick(tick)}
                 </text>
               </g>
             );
@@ -1784,9 +2512,9 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
           {/* Linear playhead guide line */}
           <line
             x1={toX(playT)}
-            y1={PAD_T}
+            y1={padT}
             x2={toX(playT)}
-            y2={VIEW_H - PAD_B}
+            y2={svgH - padB}
             stroke="rgba(56, 232, 255, 0.25)"
             strokeWidth={1}
             strokeDasharray="3 3"
@@ -1893,19 +2621,15 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
             />
           )}
 
-          {/* Sample Dots */}
+          {/* Sample Dots (hover driven strictly by SVG proximity hit-test so tooltip clears immediately on leave) */}
           {dotCoords.map(({ sample: s, cx, cy, color, isOob }, idx) => {
             const isEdge = idx === 0 || idx === dotCoords.length - 1;
             if (useBezierEdit && isEdge) return null;
             return (
               <g
                 key={s.index}
-                style={{ cursor: useBezierEdit ? 'crosshair' : 'pointer' }}
-                onMouseEnter={() => {
-                  if (!isDragging) setHover({ sample: s, px: cx, py: cy });
-                }}
+                style={{ pointerEvents: 'none' }}
               >
-                {!useBezierEdit && <circle cx={cx} cy={cy} r={7} fill="transparent" />}
                 {isEdge ? (
                   <>
                     <circle cx={cx} cy={cy} r={5.5} fill={color} opacity={isOob ? 0.14 : 0.26} />
@@ -1957,7 +2681,8 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
               const hasIn = idx > 0;
               const hasOut = idx < bezierAnchors.length - 1;
               const isInterior = hasIn && hasOut;
-              const isSelected = anchor.id === selectedAnchorId;
+              const isSelected = selectedIdSet.has(anchor.id);
+              const isOutOfBoundsDrag = isInterior && (anchor.x < 0 || anchor.x > 1);
 
               const inX = toX(anchor.x + anchor.inHandle.dx);
               const inY = toY(anchor.y + anchor.inHandle.dy);
@@ -2034,19 +2759,29 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                     style={{ cursor: isInterior ? 'move' : 'ns-resize' }}
                     onClick={(e) => {
                       e.stopPropagation();
-                      setSelectedAnchorId(anchor.id);
+                      if (!e.shiftKey) {
+                        setSelectedAnchorIds([anchor.id]);
+                      }
                     }}
                     onDoubleClick={(e) => {
                       e.stopPropagation();
+                      // Prevent fast click-then-drag immediately after creating a node from triggering delete
+                      const justAdded = performance.now() - lastAddedNodeRef.current.at < 750;
+                      if (justAdded || lastDragMovedRef.current) return;
                       if (isInterior) {
-                        playSoftDelete();
-                        onAnchorsChange(
-                          activeMeta.id,
-                          bezierAnchors.filter((a) => a.id !== anchor.id),
-                          activeRgbAxis
-                        );
-                        setSelectedAnchorId(null);
+                        handleDeleteNodes([anchor.id]);
                       }
+                    }}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const nextTargets = selectedIdSet.has(anchor.id)
+                        ? selectedAnchorIds
+                        : [anchor.id];
+                      if (!selectedIdSet.has(anchor.id)) {
+                        setSelectedAnchorIds([anchor.id]);
+                      }
+                      setNodeCtxMenu({ x: e.clientX, y: e.clientY, targetIds: nextTargets });
                     }}
                     onPointerDown={(e) =>
                       startDrag(e, { kind: 'anchor', anchorId: anchor.id })
@@ -2061,8 +2796,21 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                         height={10}
                         rx={1.5}
                         transform={`rotate(45 ${ax} ${ay})`}
-                        fill={isSelected ? '#38e8ff' : '#0b1020'}
-                        stroke={anchor.handleMode === 'broken' ? '#fbbf24' : '#38e8ff'}
+                        fill={
+                          isOutOfBoundsDrag
+                            ? 'rgba(248, 113, 113, 0.25)'
+                            : isSelected
+                            ? '#38e8ff'
+                            : '#0b1020'
+                        }
+                        stroke={
+                          isOutOfBoundsDrag
+                            ? '#f87171'
+                            : anchor.handleMode === 'broken'
+                            ? '#fbbf24'
+                            : '#38e8ff'
+                        }
+                        strokeDasharray={isOutOfBoundsDrag ? '2 2' : undefined}
                         strokeWidth={2}
                       />
                     ) : (
@@ -2079,14 +2827,46 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                 </g>
               );
             })}
+
+          {/* PR-style Marquee Selection Rectangle */}
+          {useBezierEdit && marquee && (
+            <rect
+              className="curve-marquee-rect"
+              x={marquee.x1}
+              y={marquee.y1}
+              width={Math.max(1, marquee.x2 - marquee.x1)}
+              height={Math.max(1, marquee.y2 - marquee.y1)}
+              fill="rgba(56, 232, 255, 0.14)"
+              stroke="#38e8ff"
+              strokeWidth={1.2}
+              strokeDasharray="4 3"
+              pointerEvents="none"
+            />
+          )}
         </svg>
+
+        {!fullscreenView && useBezierEdit && channelCfg && (
+          <button
+            type="button"
+            className="curve-expand-btn"
+            title="全屏编辑曲线"
+            aria-label="全屏编辑曲线"
+            onClick={(e) => {
+              e.stopPropagation();
+              playTap();
+              setIsFullscreen(true);
+            }}
+          >
+            <Maximize2 size={12} />
+          </button>
+        )}
 
         {hover && !isDragging && (
           <div
             className="chart-tooltip"
             style={{
-              left: `${Math.min(70, Math.max(6, (hover.px / VIEW_W) * 100))}%`,
-              top: `${Math.max(8, (hover.py / VIEW_H) * 100 - 18)}%`,
+              left: `${Math.min(70, Math.max(6, (hover.px / svgW) * 100))}%`,
+              top: `${Math.max(8, (hover.py / svgH) * 100 - 18)}%`,
             }}
           >
             #{hover.sample.index} · t {hover.sample.t.toFixed(3)} ·{' '}
@@ -2222,7 +3002,195 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
           </div>
         </div>
       </div>
-    </section>
+    </>
+  );
+
+  return (
+    <>
+      <section
+        className="panel-card curve-card"
+        aria-label={UI_TEXT.curve.title}
+        onKeyDown={handleCurveKeyDown}
+      >
+        {headerBlock}
+        {!isFullscreen ? (
+          renderCurveCore(false)
+        ) : (
+          <div className="curve-fs-placeholder">
+            <span>曲线编辑器已在全屏窗口中打开</span>
+            <button
+              type="button"
+              className="ghost-btn compact-btn"
+              onClick={() => {
+                playTap();
+                setIsFullscreen(false);
+              }}
+            >
+              <Minimize2 size={12} />
+              <span>返回窗口</span>
+            </button>
+          </div>
+        )}
+      </section>
+
+      {/* Fullscreen Curve Editor Modal (portaled to document.body) */}
+      {isFullscreen &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="fullscreen-overlay"
+            role="dialog"
+            aria-modal="true"
+            aria-label="全屏曲线编辑器"
+            onClick={() => setIsFullscreen(false)}
+          >
+            <div
+              ref={fsShellRef}
+              tabIndex={0}
+              className="fullscreen-shell curve-fullscreen-shell"
+              onKeyDown={handleCurveKeyDown}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="fullscreen-header">
+                <div className="fullscreen-title-group">
+                  <h2 className="panel-title">
+                    {UI_TEXT.curve.title} · {activeRgbAxis ? `${activeMeta.name}.${activeRgbAxis}` : activeMeta.name}
+                  </h2>
+                  <span className="pill pill-neutral">
+                    {useBezierEdit ? `自由贝塞尔 · ${bezierAnchors.length} 节点` : easing.name}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  onClick={() => {
+                    playTap();
+                    setIsFullscreen(false);
+                  }}
+                >
+                  <Minimize2 size={13} />
+                  <span>退出全屏</span>
+                </button>
+              </div>
+              {renderCurveCore(true)}
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {/* Right-Click Context Menu for Single / Batch Selected Bezier Nodes */}
+      {nodeCtxMenu &&
+        useBezierEdit &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="var-context-menu curve-node-ctx-menu"
+            role="menu"
+            style={{
+              left: `${Math.min(window.innerWidth - 190, Math.max(8, nodeCtxMenu.x))}px`,
+              top: `${Math.min(window.innerHeight - 210, Math.max(8, nodeCtxMenu.y))}px`,
+            }}
+            onPointerDown={(e) => e.stopPropagation()}
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            {ctxCount > 0 && (
+              <div className="curve-ctx-title">
+                {ctxCount > 1 ? `已选 ${ctxCount} 个节点` : '节点设置'}
+              </div>
+            )}
+            {ctxHasInterior && (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="var-context-menu-item"
+                  onClick={() => {
+                    const targets = nodeCtxMenu.targetIds;
+                    setNodeCtxMenu(null);
+                    handleBatchSetNodeMode('aligned', targets);
+                  }}
+                >
+                  <Link2 size={12} />
+                  <span>连续贝塞尔（平滑）</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="var-context-menu-item"
+                  onClick={() => {
+                    const targets = nodeCtxMenu.targetIds;
+                    setNodeCtxMenu(null);
+                    handleBatchSetNodeMode('broken', targets);
+                  }}
+                >
+                  <Unlink2 size={12} />
+                  <span>断开贝塞尔（独立手柄）</span>
+                </button>
+              </>
+            )}
+            {ctxCount > 0 && (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="var-context-menu-item"
+                  onClick={() => {
+                    const targets = nodeCtxMenu.targetIds;
+                    setNodeCtxMenu(null);
+                    handleBatchSetNodeMode('linear', targets);
+                  }}
+                >
+                  <Slash size={12} />
+                  <span>设为线性角点（折线）</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="var-context-menu-item"
+                  onClick={() => {
+                    const targets = nodeCtxMenu.targetIds;
+                    setNodeCtxMenu(null);
+                    handleCopyNodes(targets);
+                  }}
+                >
+                  <Copy size={12} />
+                  <span>复制节点 (Ctrl+C)</span>
+                </button>
+              </>
+            )}
+            {hasCopiedNodes && (
+              <button
+                type="button"
+                role="menuitem"
+                className="var-context-menu-item"
+                onClick={() => {
+                  setNodeCtxMenu(null);
+                  handlePasteNodes();
+                }}
+              >
+                <ClipboardPaste size={12} />
+                <span>粘贴节点 (Ctrl+V)</span>
+              </button>
+            )}
+            {ctxHasInterior && (
+              <button
+                type="button"
+                role="menuitem"
+                className="var-context-menu-item danger"
+                onClick={() => {
+                  const targets = nodeCtxMenu.targetIds;
+                  setNodeCtxMenu(null);
+                  handleDeleteNodes(targets);
+                }}
+              >
+                <Trash2 size={12} />
+                <span>删除节点 (Del)</span>
+              </button>
+            )}
+          </div>,
+          document.body
+        )}
+    </>
   );
 };
 

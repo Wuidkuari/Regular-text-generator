@@ -19,6 +19,20 @@ import {
   findKnownAlphaTagEnd,
 } from './alphaSyntax';
 import { GenerationResult, WrapMode } from './generator';
+import {
+  ORGANIZE_NOTE_ATTR_OPTIONS,
+  ORGANIZE_NOTE_CATEGORY_OPTIONS,
+  OrganizeNoteAttr,
+  OrganizeNoteCategory,
+  filterChartNotesSelective,
+} from './chartNoteFilter';
+import { approximateHighDivisionsInChart } from './chartDivApprox';
+
+export {
+  ORGANIZE_NOTE_ATTR_OPTIONS,
+  ORGANIZE_NOTE_CATEGORY_OPTIONS,
+};
+export type { OrganizeNoteAttr, OrganizeNoteCategory };
 
 export type ChartOrganizeAction =
   | 'clear_all'
@@ -52,8 +66,16 @@ export interface ChartOrganizeConfig {
   selectedCommands: string[];
   /** Empty = all targets (including global); non-empty = strip ONLY matching note targets / 'global' */
   selectedNoteTargets: string[];
+  /** In 'keep_effects_only' mode: remove ALL notes or selectively remove chosen note categories/attributes */
+  keepEffectsScope: 'all' | 'selected';
+  /** Selected note categories to remove when keepEffectsScope === 'selected' */
+  removeNoteCategories: OrganizeNoteCategory[];
+  /** Selected note attributes to match (AND combination) when keepEffectsScope === 'selected' */
+  removeNoteAttrs: OrganizeNoteAttr[];
   /** In 'format_chart' mode: move mid-line {div} to line start and merge non-{div} lines */
   moveDivToLineStart: boolean;
+  /** In 'format_chart' mode: approximate subdivisions exceeding this value (0 = disabled) */
+  maxApproxDiv: number;
   /** In 'format_chart' mode: per-line wrap mode ('items' = slots per line, 'chars' = chars per line) */
   wrapMode: WrapMode;
   /** In 'format_chart' mode: slots per line when wrapMode === 'items' (0 = disabled) */
@@ -74,7 +96,11 @@ export function createDefaultChartOrganizeConfig(): ChartOrganizeConfig {
     clearEffectScope: 'all',
     selectedCommands: ['SV'],
     selectedNoteTargets: [],
+    keepEffectsScope: 'all',
+    removeNoteCategories: [],
+    removeNoteAttrs: [],
     moveDivToLineStart: true,
+    maxApproxDiv: 0,
     wrapMode: 'items',
     wrapEvery: 0,
     wrapChars: 0,
@@ -87,6 +113,8 @@ export function cloneChartOrganizeConfig(cfg: ChartOrganizeConfig): ChartOrganiz
     ...cfg,
     selectedCommands: [...cfg.selectedCommands],
     selectedNoteTargets: [...cfg.selectedNoteTargets],
+    removeNoteCategories: [...cfg.removeNoteCategories],
+    removeNoteAttrs: [...cfg.removeNoteAttrs],
   };
 }
 
@@ -705,8 +733,25 @@ export function runChartOrganize(cfg: ChartOrganizeConfig): GenerationResult {
     outputText = stripNotesAndOptionallyEffects(cfg.sourceChart, false);
     validations.push({ label: '操作: 一键清空谱面', passed: true });
   } else if (cfg.action === 'keep_effects_only') {
-    outputText = stripNotesAndOptionallyEffects(cfg.sourceChart, true);
-    validations.push({ label: '操作: 仅保留特效', passed: true });
+    if (cfg.keepEffectsScope === 'all') {
+      outputText = stripNotesAndOptionallyEffects(cfg.sourceChart, true);
+      validations.push({ label: '操作: 仅保留特效（清除全部音符）', passed: true });
+    } else {
+      if (cfg.removeNoteCategories.length === 0 && cfg.removeNoteAttrs.length === 0) {
+        return {
+          ...makeErr('请至少选择一个要清除的音符类型或属性'),
+          alphaTemplateReport: sourceReport,
+        };
+      }
+      const { output, affectedCount } = filterChartNotesSelective(
+        cfg.sourceChart,
+        cfg.removeNoteCategories,
+        cfg.removeNoteAttrs
+      );
+      outputText = output;
+      validations.push({ label: '操作: 仅保留特效（指定清除）', passed: true });
+      validations.push({ label: `已处理 ${affectedCount} 处音符`, passed: true });
+    }
   } else if (cfg.action === 'clear_effects') {
     if (cfg.clearEffectScope === 'selected' && cfg.selectedCommands.length === 0) {
       return {
@@ -728,13 +773,24 @@ export function runChartOrganize(cfg: ChartOrganizeConfig): GenerationResult {
     validations.push({ label: `操作: 清空${scopeText}`, passed: true });
     validations.push({ label: `已处理 ${removedCount} 处标签`, passed: true });
   } else {
-    let formatted = cfg.moveDivToLineStart
-      ? formatMoveDivToLineStart(cfg.sourceChart)
-      : cfg.sourceChart;
+    let formatted = cfg.sourceChart;
+    const parts: string[] = [];
+    let approxInfo: { maxNoteOffsetMs: number; runsSimplified: number } | null = null;
+    if (cfg.maxApproxDiv > 0) {
+      const approx = approximateHighDivisionsInChart(formatted, cfg.maxApproxDiv);
+      formatted = approx.output;
+      approxInfo = {
+        maxNoteOffsetMs: approx.maxNoteOffsetMs,
+        runsSimplified: approx.runsSimplified,
+      };
+      parts.push(`分音≤{${Math.round(cfg.maxApproxDiv)}}`);
+    }
+    if (cfg.moveDivToLineStart) {
+      formatted = formatMoveDivToLineStart(formatted);
+      parts.push('分音至段首');
+    }
     formatted = applyPerLineWrap(formatted, cfg);
     outputText = formatted;
-    const parts: string[] = [];
-    if (cfg.moveDivToLineStart) parts.push('分音至段首');
     if (cfg.wrapMode === 'items' && cfg.wrapEvery > 0) parts.push(`每 ${cfg.wrapEvery} 槽换行`);
     else if (cfg.wrapMode === 'chars' && cfg.wrapChars > 0) {
       parts.push(`每 ${cfg.wrapChars} 字换行${cfg.wrapPreserveItems ? '·保项' : ''}`);
@@ -743,6 +799,15 @@ export function runChartOrganize(cfg: ChartOrganizeConfig): GenerationResult {
       label: parts.length > 0 ? `整理: ${parts.join(' · ')}` : '整理: 未启用整理项',
       passed: true,
     });
+    if (approxInfo) {
+      const offsetLabel =
+        approxInfo.runsSimplified === 0
+          ? '未检测到超限分音'
+          : approxInfo.maxNoteOffsetMs < 0.005
+          ? `最大音符偏移 0.00 ms（无损合并）`
+          : `最大音符偏移 ${approxInfo.maxNoteOffsetMs.toFixed(2)} ms`;
+      validations.push({ label: offsetLabel, passed: true });
+    }
   }
 
   const alphaOutputReport = analyzeAlphaOutput(outputText);

@@ -49,9 +49,11 @@ export interface AqConvertConfig {
   applySvAtSlideStart: boolean;
   /** Optional Slide beat-advance subdivision N (beats per measure, 0 = disabled) */
   slideAdvanceBeatsPerMeasure: number;
-  /** When Slide beat-advance is enabled, emit constant SV pulses `{maxDiv}<SV*slide=1>,<SV*slide=0>` instead of `<SV*slide=(1,0,...,linear)>` */
+  /** Insert Slide `<SV*slide=...>` advance pulses whenever another note is hit during an active Slide */
+  slideAdvanceOnOtherNotes: boolean;
+  /** When Slide advance is enabled, emit constant SV pulses `{maxDiv}<SV*slide=1>,<SV*slide=0>` instead of `<SV*slide=(1,0,...,linear)>` */
   slideAdvanceNoFunc: boolean;
-  /** When Slide beat-advance is enabled, add an extra slide pulse at `maxDiv/2` before Slide end so star does not linger at endpoint (default ON) */
+  /** When Slide advance is enabled, add an extra slide pulse at `maxDiv/2` before Slide end so star does not linger at endpoint (default ON) */
   slideNoStayAtEnd: boolean;
   /** Decimal digits for generated SV values */
   precision: number;
@@ -84,6 +86,7 @@ export function createDefaultAqConvertConfig(): AqConvertConfig {
     holdAdvanceBeatsPerMeasure: 0,
     applySvAtSlideStart: false,
     slideAdvanceBeatsPerMeasure: 0,
+    slideAdvanceOnOtherNotes: false,
     slideAdvanceNoFunc: false,
     slideNoStayAtEnd: true,
     precision: 2,
@@ -780,8 +783,13 @@ function buildAqWorkSlots(
     Number.isFinite(cfg.slideAdvanceBeatsPerMeasure) && cfg.slideAdvanceBeatsPerMeasure > 0
       ? cfg.slideAdvanceBeatsPerMeasure
       : 0;
+  const slideOnOtherNotes = Boolean(cfg.slideAdvanceOnOtherNotes);
+  const slideAdvanceActive = slideBeatN > 0 || slideOnOtherNotes;
+  const noteHitTimes = slideOnOtherNotes
+    ? slots.filter((s) => s.hasNote).map((s) => s.startTime)
+    : [];
 
-  if (cfg.applySvAtHoldTail || beatN > 0 || cfg.applySvAtSlideStart || slideBeatN > 0) {
+  if (cfg.applySvAtHoldTail || beatN > 0 || cfg.applySvAtSlideStart || slideAdvanceActive) {
     for (let i = 0; i < slots.length; i++) {
       const slot = slots[i];
       const tHead = slot.startTime;
@@ -803,21 +811,30 @@ function buildAqWorkSlots(
           }
         }
       }
-      if ((cfg.applySvAtSlideStart || slideBeatN > 0) && slot.slideSpansSec.length > 0) {
+      if ((cfg.applySvAtSlideStart || slideAdvanceActive) && slot.slideSpansSec.length > 0) {
         for (const span of slot.slideSpansSec) {
           const tLaunch = tHead + span.waitSec;
           if (cfg.applySvAtSlideStart && span.waitSec > 1e-6 && tLaunch <= chartEndTime + EPS) {
             rawPoints.push({ time: tLaunch, isGlobal: true, isSlide: false });
           }
-          if (slideBeatN > 0 && span.shootSec > 1e-6) {
+          if (slideAdvanceActive && span.shootSec > 1e-6) {
             const tEnd = tLaunch + span.shootSec;
             const launchBpm = findBpmAtTime(tLaunch, slot.bpm);
-            const stepSec = 240 / (launchBpm * slideBeatN);
-            if (stepSec > 1e-5) {
-              for (let m = 0; m <= 512; m++) {
-                const tPulse = tLaunch + m * stepSec;
-                if (tPulse >= tEnd - EPS || tPulse >= chartEndTime - EPS) break;
-                rawPoints.push({ time: tPulse, isGlobal: false, isSlide: true });
+            if (slideBeatN > 0) {
+              const stepSec = 240 / (launchBpm * slideBeatN);
+              if (stepSec > 1e-5) {
+                for (let m = 0; m <= 512; m++) {
+                  const tPulse = tLaunch + m * stepSec;
+                  if (tPulse >= tEnd - EPS || tPulse >= chartEndTime - EPS) break;
+                  rawPoints.push({ time: tPulse, isGlobal: false, isSlide: true });
+                }
+              }
+            }
+            if (slideOnOtherNotes) {
+              for (const tNote of noteHitTimes) {
+                if (tNote < tLaunch - EPS) continue;
+                if (tNote >= tEnd - EPS || tNote >= chartEndTime - EPS) break;
+                rawPoints.push({ time: tNote, isGlobal: false, isSlide: true });
               }
             }
             if (cfg.slideNoStayAtEnd && tEnd <= chartEndTime + EPS) {
@@ -1336,7 +1353,256 @@ function emitAqWorkSlotItems(params: {
   return items;
 }
 
+const AQ_SECTION_COLOR_RE = /^@(?:NULL|[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?)(?![0-9a-fA-F])/;
+
+interface AqStreamSegment {
+  kind: 'main' | 'single_stream' | 'multi_stream' | 'literal';
+  text: string;
+}
+
+function splitAqSourceByNoteStreams(source: string): AqStreamSegment[] | null {
+  const normalized = source.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  if (!normalized.includes('@')) return null;
+
+  const lines = normalized.split('\n');
+  const segments: AqStreamSegment[] = [];
+  let mainBuf: string[] = [];
+  let inMultiStream = false;
+  let multiBuf: string[] = [];
+  let inBlockComment = false;
+  let foundAnyStreamOrMarker = false;
+
+  const flushMain = () => {
+    if (mainBuf.length > 0) {
+      const joined = mainBuf.join('\n');
+      if (joined.trim()) segments.push({ kind: 'main', text: joined });
+      mainBuf = [];
+    }
+  };
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (inBlockComment) {
+      (inMultiStream ? multiBuf : mainBuf).push(rawLine);
+      if (rawLine.includes('*|')) inBlockComment = false;
+      continue;
+    }
+    if (trimmed.startsWith('|*') && !rawLine.includes('*|', rawLine.indexOf('|*') + 2)) {
+      inBlockComment = true;
+      (inMultiStream ? multiBuf : mainBuf).push(rawLine);
+      continue;
+    }
+
+    if (inMultiStream) {
+      if (trimmed === '*@') {
+        segments.push({ kind: 'multi_stream', text: multiBuf.join('\n') });
+        multiBuf = [];
+        inMultiStream = false;
+        continue;
+      }
+      multiBuf.push(rawLine);
+      continue;
+    }
+
+    if (trimmed === '@*') {
+      foundAnyStreamOrMarker = true;
+      flushMain();
+      inMultiStream = true;
+      multiBuf = [];
+      continue;
+    }
+
+    const secMatch = trimmed.match(AQ_SECTION_COLOR_RE);
+    if (secMatch && secMatch[0].length === trimmed.length) {
+      foundAnyStreamOrMarker = true;
+      flushMain();
+      segments.push({ kind: 'literal', text: trimmed });
+      continue;
+    }
+
+    if (trimmed.startsWith('@') && !secMatch) {
+      foundAnyStreamOrMarker = true;
+      flushMain();
+      segments.push({ kind: 'single_stream', text: trimmed.slice(1).trimStart() });
+      continue;
+    }
+
+    mainBuf.push(rawLine);
+  }
+
+  if (inMultiStream && multiBuf.length > 0) {
+    segments.push({ kind: 'multi_stream', text: multiBuf.join('\n') });
+  }
+  flushMain();
+
+  return foundAnyStreamOrMarker ? segments : null;
+}
+
+function trackLastBpmDiv(text: string, curBpm: number, curDiv: number): { bpm: number; div: number } {
+  let bpm = curBpm;
+  let div = curDiv;
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '|' && text[i + 1] === '*') {
+      const end = text.indexOf('*|', i + 2);
+      i = end === -1 ? text.length : end + 2;
+      continue;
+    }
+    if (ch === '|' && text[i + 1] === '|') {
+      const nl = text.indexOf('\n', i + 2);
+      i = nl === -1 ? text.length : nl + 1;
+      continue;
+    }
+    if (ch === '<') {
+      const close = findKnownAlphaTagEnd(text, i);
+      if (close !== -1) {
+        i = close + 1;
+        continue;
+      }
+    }
+    if (ch === '(') {
+      const close = text.indexOf(')', i + 1);
+      if (close !== -1) {
+        const v = Number(text.slice(i + 1, close).trim());
+        if (Number.isFinite(v) && v > 0) bpm = v;
+        i = close + 1;
+        continue;
+      }
+    }
+    if (ch === '{') {
+      const close = text.indexOf('}', i + 1);
+      if (close !== -1) {
+        const inner = text.slice(i + 1, close).trim();
+        if (!inner.startsWith('#')) {
+          const d = Number(inner);
+          if (Number.isFinite(d) && d > 0) div = d;
+        }
+        i = close + 1;
+        continue;
+      }
+    }
+    i++;
+  }
+  return { bpm, div };
+}
+
 export function convertChartToAqSv(
+  cfg: AqConvertConfig,
+  baseRingSpeed = 7.5
+): GenerationResult {
+  const streamSegments = splitAqSourceByNoteStreams(cfg.sourceChart);
+  if (streamSegments) {
+    const fallbackBpm = Math.max(1, Number(cfg.fallbackBpm) || 120);
+    const fallbackDiv = Math.max(1, Math.round(Number(cfg.fallbackDiv) || 8));
+    const precision = Math.max(0, Math.min(6, Math.round(cfg.precision)));
+    const sourceReport = analyzeAlphaOutput(cfg.sourceChart);
+    if (sourceReport.hasErrors) {
+      const firstErr = sourceReport.issues.find((it) => it.severity === 'error')?.message;
+      return {
+        ok: false,
+        allValid: false,
+        errorMessage: firstErr ? `待转换谱面存在语法错误：${firstErr}` : '待转换谱面存在语法错误',
+        formulaErrors: {},
+        outputText: '',
+        renderedChunks: [],
+        samples: [],
+        sampleCount: 0,
+        precision,
+        charCount: 0,
+        validations: [],
+        hasOutOfBounds: false,
+        oobSpans: [],
+        alphaTemplateReport: sourceReport,
+        alphaOutputReport: null,
+        hoistedBpm: fallbackBpm,
+        hoistedDiv: fallbackDiv,
+      };
+    }
+
+    let runningBpm = fallbackBpm;
+    let runningDiv = fallbackDiv;
+    const outBlocks: string[] = [];
+    let totalSamples = 0;
+    let firstBpm: number | null = null;
+    let firstDiv: number | null = null;
+
+    for (const seg of streamSegments) {
+      if (seg.kind === 'literal') {
+        outBlocks.push(seg.text);
+        continue;
+      }
+      if (!seg.text.trim()) continue;
+      const subRes = convertSingleStreamToAqSv(
+        { ...cfg, sourceChart: seg.text, fallbackBpm: runningBpm, fallbackDiv: runningDiv },
+        baseRingSpeed
+      );
+      if (!subRes.ok) {
+        if (seg.kind === 'main') {
+          const next = trackLastBpmDiv(seg.text, runningBpm, runningDiv);
+          runningBpm = next.bpm;
+          runningDiv = next.div;
+        }
+        outBlocks.push(
+          seg.kind === 'single_stream'
+            ? `@${seg.text}`
+            : seg.kind === 'multi_stream'
+            ? `@*\n${seg.text}\n*@`
+            : seg.text
+        );
+        continue;
+      }
+      totalSamples += subRes.sampleCount;
+      if (firstBpm === null && subRes.hoistedBpm !== null) firstBpm = subRes.hoistedBpm;
+      if (firstDiv === null && subRes.hoistedDiv !== null) firstDiv = subRes.hoistedDiv;
+
+      if (seg.kind === 'main') {
+        const next = trackLastBpmDiv(seg.text, runningBpm, runningDiv);
+        runningBpm = next.bpm;
+        runningDiv = next.div;
+        outBlocks.push(subRes.outputText);
+      } else if (seg.kind === 'single_stream') {
+        const out = subRes.outputText;
+        if (out.includes('\n')) {
+          outBlocks.push(`@*\n${out}\n*@`);
+        } else {
+          outBlocks.push(`@${out}`);
+        }
+      } else {
+        outBlocks.push(`@*\n${subRes.outputText}\n*@`);
+      }
+    }
+
+    const outputText = outBlocks.join('\n');
+    const alphaOutputReport = analyzeAlphaOutput(outputText);
+    return {
+      ok: true,
+      allValid: true,
+      formulaErrors: {},
+      outputText,
+      renderedChunks: outBlocks,
+      samples: [],
+      sampleCount: totalSamples,
+      precision,
+      charCount: outputText.length,
+      validations: [
+        { label: `音符流分段: ${streamSegments.length} 段`, passed: true },
+        { label: `最大分音 ≤{${Math.max(8, Math.min(8192, Math.round(Number(cfg.maxDiv) || 512)))}}`, passed: true },
+        { label: `间距 ${formatCleanNum(Math.max(0.05, Math.min(8, Number(cfg.noteSpacing) || 0.9)))}`, passed: true },
+      ],
+      hasOutOfBounds: false,
+      oobSpans: [],
+      alphaTemplateReport: sourceReport,
+      alphaOutputReport,
+      hoistedBpm: firstBpm ?? fallbackBpm,
+      hoistedDiv: firstDiv ?? fallbackDiv,
+    };
+  }
+
+  return convertSingleStreamToAqSv(cfg, baseRingSpeed);
+}
+
+function convertSingleStreamToAqSv(
   cfg: AqConvertConfig,
   baseRingSpeed = 7.5
 ): GenerationResult {
@@ -1534,7 +1800,7 @@ export function convertChartToAqSv(
   // (skip slide-only `<SV*slide=...>` tags emitted by slide per-measure advance)
   if (cfg.restoreSvAtEnd) {
     const restoreTag = buildSvTag(cfg.targets, '1');
-    const skipSlideOnly = cfg.slideAdvanceBeatsPerMeasure > 0;
+    const skipSlideOnly = cfg.slideAdvanceBeatsPerMeasure > 0 || cfg.slideAdvanceOnOtherNotes;
     outer: for (let g = slotGroups.length - 1; g >= 0; g--) {
       const arr = slotGroups[g].items;
       for (let k = arr.length - 1; k >= 0; k--) {

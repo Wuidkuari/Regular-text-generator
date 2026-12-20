@@ -20,7 +20,11 @@ import {
   ChartOrganizeAction,
   ChartOrganizeConfig,
   ORGANIZE_COMMAND_GROUPS,
+  ORGANIZE_NOTE_ATTR_OPTIONS,
+  ORGANIZE_NOTE_CATEGORY_OPTIONS,
   ORGANIZE_NOTE_TARGET_OPTIONS,
+  OrganizeNoteAttr,
+  OrganizeNoteCategory,
 } from '../core/chartOrganizer';
 import {
   computeGutterWidthPx,
@@ -180,6 +184,28 @@ export const ChartOrganizeSection: React.FC<ChartOrganizeSectionProps> = ({
     else next.add(id);
     onOrganizeChange({
       selectedNoteTargets: ORGANIZE_NOTE_TARGET_OPTIONS.map((o) => o.id).filter((k) => next.has(k)),
+    });
+  };
+
+  const toggleRemoveNoteCat = (id: OrganizeNoteCategory) => {
+    playTap();
+    const next = new Set(organizeConfig.removeNoteCategories);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    onOrganizeChange({
+      removeNoteCategories: ORGANIZE_NOTE_CATEGORY_OPTIONS.map((o) => o.id).filter((k) =>
+        next.has(k)
+      ),
+    });
+  };
+
+  const toggleRemoveNoteAttr = (id: OrganizeNoteAttr) => {
+    playTap();
+    const next = new Set(organizeConfig.removeNoteAttrs);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    onOrganizeChange({
+      removeNoteAttrs: ORGANIZE_NOTE_ATTR_OPTIONS.map((o) => o.id).filter((k) => next.has(k)),
     });
   };
 
@@ -440,6 +466,99 @@ export const ChartOrganizeSection: React.FC<ChartOrganizeSectionProps> = ({
         </div>
       )}
 
+      {/* Contextual Options for Keep Effects Only (Selective Note & Attribute Removal) */}
+      {organizeConfig.action === 'keep_effects_only' && (
+        <div className="org-subpanel">
+          <div className="field-label-row">
+            <span className="field-label">
+              <Filter size={12} />
+              <span>清除范围</span>
+            </span>
+            <div className="mini-segment" role="group">
+              <button
+                type="button"
+                className={`mini-seg-btn seg-cyan ${
+                  organizeConfig.keepEffectsScope === 'all' ? 'active' : ''
+                }`}
+                onClick={() => {
+                  if (organizeConfig.keepEffectsScope !== 'all') playTap();
+                  onOrganizeChange({ keepEffectsScope: 'all' });
+                }}
+              >
+                全部音符
+              </button>
+              <button
+                type="button"
+                className={`mini-seg-btn seg-cyan ${
+                  organizeConfig.keepEffectsScope === 'selected' ? 'active' : ''
+                }`}
+                onClick={() => {
+                  if (organizeConfig.keepEffectsScope !== 'selected') playTap();
+                  onOrganizeChange({ keepEffectsScope: 'selected' });
+                }}
+              >
+                指定清除
+              </button>
+            </div>
+          </div>
+
+          {organizeConfig.keepEffectsScope === 'selected' && (
+            <>
+              <div className="field-group">
+                <div className="field-label-row">
+                  <span className="field-label">音符类型</span>
+                </div>
+                <div className="org-target-grid">
+                  {ORGANIZE_NOTE_CATEGORY_OPTIONS.map((opt) => {
+                    const active = organizeConfig.removeNoteCategories.includes(opt.id);
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        className={`quick-target-btn ${active ? 'active' : ''}`}
+                        aria-pressed={active}
+                        title={
+                          opt.id === 'star'
+                            ? '单选 Star 时将完整星星 1-5[1:1] 转为无头星星 1?-5[1:1]，并清除独立星星头 1$/1$$'
+                            : opt.id === 'slide'
+                            ? '单选 Slide 时将完整星星 1-5[1:1] 转为旋转星星头 1$$，并直接清除无头星星'
+                            : undefined
+                        }
+                        onClick={() => toggleRemoveNoteCat(opt.id)}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="field-group org-target-sub">
+                <div className="field-label-row">
+                  <span className="field-label">属性组合筛选</span>
+                </div>
+                <div className="org-target-grid">
+                  {ORGANIZE_NOTE_ATTR_OPTIONS.map((opt) => {
+                    const active = organizeConfig.removeNoteAttrs.includes(opt.id);
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        className={`quick-target-btn ${active ? 'active' : ''}`}
+                        aria-pressed={active}
+                        onClick={() => toggleRemoveNoteAttr(opt.id)}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
       {/* Contextual Options for Format Chart */}
       {organizeConfig.action === 'format_chart' && (
         <div className="org-subpanel">
@@ -461,6 +580,27 @@ export const ChartOrganizeSection: React.FC<ChartOrganizeSectionProps> = ({
             </span>
             <span className="preserve-check-label">移动分音符号至段首</span>
           </label>
+
+          {/* High-Division Approximation */}
+          <div
+            className="wrap-inline-input org-approx-row"
+            title={'寻找谱面中超过所填分音的片段并自动合并或近似至该分音以下，\n尽量保持音符落点并统计最大偏移；留空则不启用。'}
+          >
+            <span className="wrap-affix">过高分音近似至</span>
+            <NumericInput
+              id="input-org-approx-div"
+              className="dark-input wrap-num-input aq-hold-beat-input"
+              value={organizeConfig.maxApproxDiv}
+              mode="integer"
+              allowNegative={false}
+              min={0}
+              max={8192}
+              emptyAsZero
+              placeholder="—"
+              onCommit={(maxApproxDiv) => onOrganizeChange({ maxApproxDiv })}
+            />
+            <span className="wrap-affix">以下</span>
+          </div>
 
           {/* Per-Line Wrap Settings (preserves existing line breaks; applies independently per line) */}
           <div className="field-group org-wrap-sub">

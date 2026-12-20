@@ -28,7 +28,7 @@ import {
   reconcileAutoXNames,
   validateXVariableName,
 } from './core/generator';
-import { analyzeAlphaOutput, countTopLevelTemplateCommas } from './core/alphaSyntax';
+import { analyzeAlphaOutput, countTopLevelTemplateCommas, findKnownAlphaTagEnd } from './core/alphaSyntax';
 import {
   extractFormulaIdentifiers,
   generateRandomSeed,
@@ -38,7 +38,8 @@ import { ConfigPanel } from './components/ConfigPanel';
 import { CurveCard } from './components/CurveCard';
 import { OutputCard } from './components/OutputCard';
 import { NoteTrackCard } from './components/NoteTrackCard';
-import { AqStreamLaneCard } from './components/AqStreamLaneCard';
+import { AqStreamLaneCard, ExternalTrackSyncSignal } from './components/AqStreamLaneCard';
+import { SpectrumAudioSyncEvent } from './components/HoldSpectrumSection';
 import {
   HistoryCard,
   HistoryEntry,
@@ -77,6 +78,14 @@ import {
   runChartOrganize,
 } from './core/chartOrganizer';
 import {
+  DecodedAudioState,
+  HoldSpectrumConfig,
+  areHoldSpectrumConfigsEqual,
+  cloneHoldSpectrumConfig,
+  createDefaultHoldSpectrumConfig,
+  generateHoldSpectrumChart,
+} from './core/holdSpectrum';
+import {
   AppExportState,
   exportAppStateCode,
 } from './core/configCodec';
@@ -88,6 +97,114 @@ function formatNowTime(): string {
   const mm = String(d.getMinutes()).padStart(2, '0');
   const ss = String(d.getSeconds()).padStart(2, '0');
   return `${hh}:${mm}:${ss}`;
+}
+
+function scanMaxSubdivisionInChart(text: string): number {
+  let maxDiv = 0;
+  let i = 0;
+  const n = text.length;
+  while (i < n) {
+    const ch = text[i];
+    if (ch === '|' && text[i + 1] === '*') {
+      const end = text.indexOf('*|', i + 2);
+      i = end === -1 ? n : end + 2;
+      continue;
+    }
+    if (ch === '|' && text[i + 1] === '|') {
+      const nl = text.indexOf('\n', i + 2);
+      i = nl === -1 ? n : nl + 1;
+      continue;
+    }
+    if (ch === '<') {
+      const close = findKnownAlphaTagEnd(text, i);
+      if (close !== -1) {
+        i = close + 1;
+        continue;
+      }
+    }
+    if (ch === '{') {
+      const close = text.indexOf('}', i + 1);
+      if (close !== -1) {
+        const inner = text.slice(i + 1, close).trim();
+        if (!inner.startsWith('#')) {
+          const val = Number(inner);
+          if (Number.isFinite(val) && val > maxDiv) {
+            maxDiv = val;
+          }
+        }
+        i = close + 1;
+        continue;
+      }
+    }
+    i++;
+  }
+  return maxDiv;
+}
+
+function hasMidLineSubdivisionInChart(text: string): boolean {
+  const lines = text.split(/\r?\n/);
+  let inBlock = false;
+  for (const raw of lines) {
+    let i = 0;
+    let seenNonLead = false;
+    while (i < raw.length) {
+      if (inBlock) {
+        const end = raw.indexOf('*|', i);
+        if (end === -1) break;
+        inBlock = false;
+        i = end + 2;
+        continue;
+      }
+      const ch = raw[i];
+      if (ch === ' ' || ch === '\t') {
+        i++;
+        continue;
+      }
+      if (ch === '|' && raw[i + 1] === '*') {
+        inBlock = true;
+        i += 2;
+        continue;
+      }
+      if (ch === '|' && raw[i + 1] === '|') {
+        break;
+      }
+      if (ch === '@' && !seenNonLead) {
+        if (raw[i + 1] === '*') {
+          i += 2;
+          continue;
+        }
+        i++;
+        continue;
+      }
+      if (ch === '(' && !seenNonLead) {
+        const close = raw.indexOf(')', i + 1);
+        if (close !== -1) {
+          i = close + 1;
+          continue;
+        }
+      }
+      if (ch === '{') {
+        const close = raw.indexOf('}', i + 1);
+        if (close !== -1) {
+          if (seenNonLead) return true;
+          seenNonLead = true;
+          i = close + 1;
+          continue;
+        }
+      }
+      if (ch === '<') {
+        const close = findKnownAlphaTagEnd(raw, i);
+        if (close !== -1) {
+          seenNonLead = true;
+          i = close + 1;
+          continue;
+        }
+      }
+      seenNonLead = true;
+      i++;
+    }
+  }
+  return false;
 }
 
 let historySeq = 1;
@@ -142,6 +259,14 @@ export const App: React.FC = () => {
   );
   const aqConfigRef = useRef<AqConvertConfig>(aqConfig);
   aqConfigRef.current = aqConfig;
+  const [spectrumConfig, setSpectrumConfig] = useState<HoldSpectrumConfig>(() =>
+    createDefaultHoldSpectrumConfig()
+  );
+  const spectrumConfigRef = useRef<HoldSpectrumConfig>(spectrumConfig);
+  spectrumConfigRef.current = spectrumConfig;
+  const [audioData, setAudioData] = useState<DecodedAudioState | null>(null);
+  const audioDataRef = useRef<DecodedAudioState | null>(audioData);
+  audioDataRef.current = audioData;
   const [organizeConfig, setOrganizeConfig] = useState<ChartOrganizeConfig>(() =>
     createDefaultChartOrganizeConfig()
   );
@@ -157,6 +282,34 @@ export const App: React.FC = () => {
   const trackLoopRef = useRef<boolean>(true);
   trackLoopRef.current = trackLoop;
 
+  // Audio playback <-> 8-lane preview sync (locks rate to 1x while playing, restores previous rate on stop)
+  const [externalTrackSync, setExternalTrackSync] = useState<ExternalTrackSyncSignal | null>(null);
+  const [audioRateLocked, setAudioRateLocked] = useState<boolean>(false);
+  const savedRateBeforeAudioRef = useRef<number | null>(null);
+  const extSyncSeqRef = useRef<number>(0);
+
+  const handleSpectrumAudioSync = useCallback((ev: SpectrumAudioSyncEvent) => {
+    extSyncSeqRef.current += 1;
+    const seq = extSyncSeqRef.current;
+    if (ev.type === 'start') {
+      if (savedRateBeforeAudioRef.current === null) {
+        savedRateBeforeAudioRef.current = trackPlaybackRateRef.current;
+      }
+      setAudioRateLocked(true);
+      setTrackPlaybackRate(1);
+      setExternalTrackSync({ kind: 'play', timeSec: ev.relativeSec, seq });
+    } else if (ev.type === 'seek') {
+      setExternalTrackSync({ kind: 'seek', timeSec: ev.relativeSec, seq });
+    } else {
+      setExternalTrackSync({ kind: 'pause', timeSec: ev.relativeSec, seq });
+      setAudioRateLocked(false);
+      if (savedRateBeforeAudioRef.current !== null) {
+        setTrackPlaybackRate(savedRateBeforeAudioRef.current);
+        savedRateBeforeAudioRef.current = null;
+      }
+    }
+  }, []);
+
   const templateResult = useMemo(() => generateText(config), [config]);
   const quickResult = useMemo(
     () => generateQuickPositionResult(quickConfig, baseRingSpeed),
@@ -166,20 +319,39 @@ export const App: React.FC = () => {
     () => convertChartToAqSv(aqConfig, baseRingSpeed),
     [aqConfig, baseRingSpeed]
   );
+  const spectrumResult = useMemo(
+    () => generateHoldSpectrumChart(spectrumConfig, audioData, baseRingSpeed),
+    [spectrumConfig, audioData, baseRingSpeed]
+  );
   const organizeResult = useMemo(
     () => runChartOrganize(organizeConfig),
     [organizeConfig]
   );
   const quickDurRes = useMemo(
-    () => resolveQuickDuration(quickConfig.durationExpr, quickConfig.bpm, quickConfig.div),
-    [quickConfig.durationExpr, quickConfig.bpm, quickConfig.div]
+    () =>
+      resolveQuickDuration(
+        quickConfig.durationExpr,
+        quickConfig.bpm,
+        quickConfig.useSvFunction ? quickConfig.maxFuncDiv : quickConfig.div,
+        quickConfig.useSvFunction ? 65536 : 500
+      ),
+    [
+      quickConfig.durationExpr,
+      quickConfig.bpm,
+      quickConfig.div,
+      quickConfig.useSvFunction,
+      quickConfig.maxFuncDiv,
+    ]
   );
   const isQuickActive = workspaceMode === 'quick' && config.alphaMode;
   const isQuickPosActive = isQuickActive && quickSubFeature === 'note_position';
   const isAqActive = isQuickActive && quickSubFeature === 'aq_sv';
+  const isSpectrumActive = isQuickActive && quickSubFeature === 'hold_spectrum';
   const isOrganizeActive = isQuickActive && quickSubFeature === 'chart_organize';
   const result = isAqActive
     ? aqResult
+    : isSpectrumActive
+    ? spectrumResult
     : isOrganizeActive
     ? organizeResult
     : isQuickPosActive
@@ -266,11 +438,15 @@ export const App: React.FC = () => {
 
   const effectiveBpm = isAqActive
     ? aqConfig.fallbackBpm
+    : isSpectrumActive
+    ? spectrumConfig.bpm
     : isQuickPosActive
     ? quickConfig.bpm
     : playbackBpm;
   const effectiveDiv = isAqActive
     ? aqConfig.fallbackDiv
+    : isSpectrumActive
+    ? spectrumConfig.div
     : isQuickPosActive
     ? quickConfig.div
     : playbackDiv;
@@ -282,6 +458,88 @@ export const App: React.FC = () => {
     }
     return analyzeAlphaOutput(editableOutput);
   }, [activeAlphaUi, autoRefreshOutput, editableOutput, result.outputText, result.alphaOutputReport]);
+
+  // Live validation checks applied even when the user manually edits the output text
+  const liveOutputResult = useMemo(() => {
+    if (!activeAlphaUi || !editableOutput.trim()) return result;
+    const edited = editableOutput !== result.outputText;
+    const maxFoundDiv = scanMaxSubdivisionInChart(editableOutput);
+    let nextVals = [...result.validations];
+    let changed = false;
+
+    if (isOrganizeActive && organizeConfig.action === 'format_chart') {
+      if (organizeConfig.maxApproxDiv > 0) {
+        const limit = Math.round(organizeConfig.maxApproxDiv);
+        if (maxFoundDiv > limit + 1e-6) {
+          nextVals = nextVals.filter(
+            (v) =>
+              !v.label.includes('未检测到超限分音') &&
+              !v.label.includes('最大音符偏移') &&
+              !v.label.includes('分音均')
+          );
+          nextVals.push({
+            label: `存在超限分音 {${maxFoundDiv}} > {${limit}}`,
+            passed: false,
+          });
+          changed = true;
+        } else if (edited) {
+          nextVals = nextVals.filter(
+            (v) =>
+              !v.label.includes('未检测到超限分音') &&
+              !v.label.includes('最大音符偏移')
+          );
+          nextVals.push({
+            label: maxFoundDiv > 0 ? `分音均 ≤{${limit}}` : '未检测到超限分音',
+            passed: true,
+          });
+          changed = true;
+        }
+      }
+      if (edited && organizeConfig.moveDivToLineStart && hasMidLineSubdivisionInChart(editableOutput)) {
+        nextVals.push({ label: '存在段中分音符号', passed: false });
+        changed = true;
+      }
+    } else if (isAqActive && maxFoundDiv > aqConfig.maxDiv + 1e-6) {
+      nextVals.push({
+        label: `存在超限分音 {${maxFoundDiv}} > {${aqConfig.maxDiv}}`,
+        passed: false,
+      });
+      changed = true;
+    } else if (
+      isQuickPosActive &&
+      quickConfig.useSvFunction &&
+      maxFoundDiv > quickConfig.maxFuncDiv + 1e-6
+    ) {
+      nextVals.push({
+        label: `存在超限分音 {${maxFoundDiv}} > {${quickConfig.maxFuncDiv}}`,
+        passed: false,
+      });
+      changed = true;
+    }
+
+    if (!changed && !edited) return result;
+    const allValid = nextVals.every((v) => v.passed) && !liveOutputReport?.hasErrors;
+    return {
+      ...result,
+      validations: nextVals,
+      allValid,
+      alphaOutputReport: liveOutputReport ?? result.alphaOutputReport,
+    };
+  }, [
+    activeAlphaUi,
+    editableOutput,
+    result,
+    liveOutputReport,
+    isOrganizeActive,
+    organizeConfig.action,
+    organizeConfig.maxApproxDiv,
+    organizeConfig.moveDivToLineStart,
+    isAqActive,
+    aqConfig.maxDiv,
+    isQuickPosActive,
+    quickConfig.useSvFunction,
+    quickConfig.maxFuncDiv,
+  ]);
 
   const hasOutputSyntaxError = Boolean(
     (autoRefreshOutput && !result.ok) || liveOutputReport?.hasErrors
@@ -629,6 +887,10 @@ export const App: React.FC = () => {
     setAqConfig((prev) => ({ ...prev, ...patch }));
   }, []);
 
+  const handleSpectrumChange = useCallback((patch: Partial<HoldSpectrumConfig>) => {
+    setSpectrumConfig((prev) => ({ ...prev, ...patch }));
+  }, []);
+
   const handleOrganizeChange = useCallback((patch: Partial<ChartOrganizeConfig>) => {
     setOrganizeConfig((prev) => ({ ...prev, ...patch }));
   }, []);
@@ -775,6 +1037,7 @@ export const App: React.FC = () => {
       quickSubFeature: quickSubFeatureRef.current,
       quickConfig: quickConfigRef.current,
       aqConfig: aqConfigRef.current,
+      spectrumConfig: spectrumConfigRef.current,
       organizeConfig: organizeConfigRef.current,
       playbackBpm: playbackBpmRef.current,
       playbackDiv: playbackDivRef.current,
@@ -795,6 +1058,7 @@ export const App: React.FC = () => {
     setConfig(next.config);
     setQuickConfig(next.quickConfig);
     setAqConfig(next.aqConfig);
+    setSpectrumConfig(next.spectrumConfig);
     setOrganizeConfig(next.organizeConfig);
     setPlaybackBpm(next.playbackBpm);
     setPlaybackDiv(next.playbackDiv);
@@ -807,6 +1071,8 @@ export const App: React.FC = () => {
       next.workspaceMode === 'quick' && next.config.alphaMode
         ? next.quickSubFeature === 'aq_sv'
           ? convertChartToAqSv(next.aqConfig, next.baseRingSpeed).outputText
+          : next.quickSubFeature === 'hold_spectrum'
+          ? generateHoldSpectrumChart(next.spectrumConfig, audioDataRef.current, next.baseRingSpeed).outputText
           : next.quickSubFeature === 'chart_organize'
           ? runChartOrganize(next.organizeConfig).outputText
           : generateQuickPositionResult(next.quickConfig, next.baseRingSpeed).outputText
@@ -887,6 +1153,78 @@ export const App: React.FC = () => {
           workspaceMode: 'quick',
           quickSubFeature: 'chart_organize',
           organizeConfig: cloneChartOrganizeConfig(curOrg),
+        };
+        setHistory((prev) => [entry, ...prev].slice(0, 50));
+        setActiveHistoryId(id);
+        return;
+      }
+
+      if (quickSubFeatureRef.current === 'hold_spectrum') {
+        const curSp = spectrumConfigRef.current;
+        const curHs = baseRingSpeedRef.current;
+        const nextRes = generateHoldSpectrumChart(curSp, audioDataRef.current, curHs);
+        autoRefreshOutputRef.current = true;
+        setAutoRefreshOutput(true);
+        setEditableOutput(nextRes.outputText);
+        setSelectedSlotIndex(null);
+        setOutputFlash((n) => n + 1);
+        setPulseGenerate(true);
+        setTimeout(() => setPulseGenerate(false), 260);
+
+        const hasError = !nextRes.ok || !nextRes.allValid || Boolean(nextRes.alphaOutputReport?.hasErrors);
+        const hasWarn = Boolean(nextRes.alphaOutputReport?.hasWarnings);
+        const status: HistoryEntryStatus = hasError ? 'error' : hasWarn ? 'warn' : 'ok';
+        const firstWarn = nextRes.alphaOutputReport?.issues.find((i) => i.severity === 'warning')?.message;
+        const statusTitle = hasError
+          ? nextRes.errorMessage ?? '生成失败'
+          : hasWarn
+          ? firstWarn ?? '存在警告'
+          : '生成正常';
+        const charCount = nextRes.outputText.length;
+        const summary = `Hold 频谱 · {${curSp.div}} · ${curSp.enabledLanes.length}轨 · ${charCount}字`;
+
+        const latest = historyRef.current[0];
+        if (
+          latest &&
+          latest.workspaceMode === 'quick' &&
+          latest.quickSubFeature === 'hold_spectrum' &&
+          latest.spectrumConfig &&
+          areHoldSpectrumConfigsEqual(curSp, latest.spectrumConfig, curHs, latest.baseRingSpeed ?? 7.5)
+        ) {
+          const updatedEntry: HistoryEntry = {
+            ...latest,
+            timestamp: formatNowTime(),
+            summary,
+            charCount,
+            status,
+            statusTitle,
+            outputText: nextRes.outputText || nextRes.errorMessage || '生成失败',
+            spectrumConfig: cloneHoldSpectrumConfig(curSp),
+            baseRingSpeed: curHs,
+            seedRefreshCount: (latest.seedRefreshCount ?? 0) + 1,
+          };
+          setHistory((prev) =>
+            prev.length > 0 ? [updatedEntry, ...prev.slice(1)] : [updatedEntry]
+          );
+          setActiveHistoryId(latest.id);
+          setHistoryRefreshSignal({ id: latest.id, tick: Date.now() });
+          return;
+        }
+
+        const id = `hist_${Date.now()}_${historySeq++}`;
+        const entry: HistoryEntry = {
+          id,
+          timestamp: formatNowTime(),
+          summary,
+          charCount,
+          status,
+          statusTitle,
+          outputText: nextRes.outputText || nextRes.errorMessage || '生成失败',
+          config: cloneConfig(configRef.current),
+          workspaceMode: 'quick',
+          quickSubFeature: 'hold_spectrum',
+          spectrumConfig: cloneHoldSpectrumConfig(curSp),
+          baseRingSpeed: curHs,
         };
         setHistory((prev) => [entry, ...prev].slice(0, 50));
         setActiveHistoryId(id);
@@ -988,11 +1326,18 @@ export const App: React.FC = () => {
         : hasWarn
         ? firstWarn ?? '存在警告'
         : '生成正常';
-      const dur = resolveQuickDuration(nextQ.durationExpr, nextQ.bpm, nextQ.div);
+      const dur = resolveQuickDuration(
+        nextQ.durationExpr,
+        nextQ.bpm,
+        nextQ.useSvFunction ? nextQ.maxFuncDiv : nextQ.div,
+        nextQ.useSvFunction ? 65536 : 500
+      );
       const durLabel = dur.ok ? `${dur.actualBeatLabel}` : nextQ.durationExpr.trim();
+      const modeTag = nextQ.positionMode === 'hold_tail' ? 'Hold尾判' : 'Tap';
+      const fnTag = nextQ.useSvFunction ? ` · SV函数≤{${nextQ.maxFuncDiv}}` : '';
       const targetLabel = nextQ.targets.length === 0 ? '全局' : nextQ.targets.join('+');
       const charCount = nextRes.outputText.length;
-      const summary = `音符位置调控 · ${targetLabel} · ${durLabel} · ${charCount}字`;
+      const summary = `音符位置调控(${modeTag}${fnTag}) · ${targetLabel} · ${durLabel} · ${charCount}字`;
 
       const latest = historyRef.current[0];
       if (
@@ -1167,6 +1512,17 @@ export const App: React.FC = () => {
       setConfig((prev) => ({ ...prev, alphaMode: true }));
       setOrganizeConfig(cloneChartOrganizeConfig(entry.organizeConfig));
       setSelectedSlotIndex(null);
+    } else if (entry.workspaceMode === 'quick' && entry.quickSubFeature === 'hold_spectrum' && entry.spectrumConfig) {
+      workspaceModeRef.current = 'quick';
+      quickSubFeatureRef.current = 'hold_spectrum';
+      setWorkspaceMode('quick');
+      setQuickSubFeature('hold_spectrum');
+      setConfig((prev) => ({ ...prev, alphaMode: true }));
+      setSpectrumConfig(cloneHoldSpectrumConfig(entry.spectrumConfig));
+      if (entry.baseRingSpeed !== undefined) {
+        setBaseRingSpeed(entry.baseRingSpeed);
+      }
+      setSelectedSlotIndex(null);
     } else if (entry.workspaceMode === 'quick' && entry.quickSubFeature === 'aq_sv' && entry.aqConfig) {
       workspaceModeRef.current = 'quick';
       quickSubFeatureRef.current = 'aq_sv';
@@ -1244,7 +1600,10 @@ export const App: React.FC = () => {
 
   const effectiveCurveConfig: GeneratorConfig = useMemo(() => {
     if (!isQuickActive) return config;
-    const derivedSamples = quickDurRes.ok ? quickDurRes.svSlotCount + 1 : 17;
+    const rawSamples = quickDurRes.ok ? quickDurRes.svSlotCount + 1 : 17;
+    const derivedSamples = quickConfig.useSvFunction
+      ? Math.max(17, Math.min(rawSamples, 97))
+      : rawSamples;
     let effectiveFormula = quickConfig.formula;
     if (quickConfig.mode === 'formula' && quickConfig.alignFormulaEndToDestroy) {
       const alignOffset = computeQuickFormulaAlignOffset(
@@ -1286,7 +1645,7 @@ export const App: React.FC = () => {
       <div
         className={
           activeAlphaUi
-            ? isAqActive
+            ? isAqActive || isSpectrumActive
               ? 'app-grid has-monitor aq-lanes'
               : 'app-grid has-monitor'
             : 'app-grid'
@@ -1299,6 +1658,8 @@ export const App: React.FC = () => {
             config={config}
             quickConfig={quickConfig}
             aqConfig={aqConfig}
+            spectrumConfig={spectrumConfig}
+            audioData={audioData}
             organizeConfig={organizeConfig}
             baseRingSpeed={baseRingSpeed}
             formulaErrors={result.formulaErrors}
@@ -1311,6 +1672,9 @@ export const App: React.FC = () => {
             onQuickChange={handleQuickChange}
             onQuickChannelChange={handleQuickChannelChange}
             onAqChange={handleAqChange}
+            onSpectrumChange={handleSpectrumChange}
+            onAudioDataChange={setAudioData}
+            onSpectrumAudioSync={handleSpectrumAudioSync}
             onOrganizeChange={handleOrganizeChange}
             onChange={handleConfigChange}
             onToggleAlphaMode={handleToggleAlphaMode}
@@ -1342,7 +1706,7 @@ export const App: React.FC = () => {
         </div>
 
         <div className="right-stack">
-          {!isAqActive && !isOrganizeActive && (
+          {!isAqActive && !isSpectrumActive && !isOrganizeActive && (
           <CurveCard
             config={effectiveCurveConfig}
             samples={result.samples}
@@ -1379,28 +1743,35 @@ export const App: React.FC = () => {
           />
           )}
           <OutputCard
-            result={result}
+            result={liveOutputResult}
             outputText={editableOutput}
             alphaMode={activeAlphaUi}
             alphaClampBounds={config.alphaClampBounds}
             flashTrigger={outputFlash}
             autoRefreshOutput={autoRefreshOutput}
-            selectedNoteRange={isAqActive ? null : selectedNoteRange}
+            selectedNoteRange={isAqActive || isSpectrumActive ? null : selectedNoteRange}
             activePlaybackSlotRange={activePlaybackSlotRange}
             onToggleAutoRefreshOutput={handleToggleAutoRefreshOutput}
             onToggleClampBounds={handleToggleClampBounds}
             onOutputChange={handleManualOutputChange}
-            onTextSelectionChange={isAqActive ? undefined : handleOutputSelectionChange}
+            onTextSelectionChange={isAqActive || isSpectrumActive ? undefined : handleOutputSelectionChange}
           />
         </div>
 
         {activeAlphaUi &&
-          (isAqActive ? (
+          (isAqActive || isSpectrumActive ? (
             <AqStreamLaneCard
               parsedChart={parsedMonitorChart}
               baseRingSpeed={baseRingSpeed}
               playbackRate={trackPlaybackRate}
               loop={trackLoop}
+              externalSync={isSpectrumActive ? externalTrackSync : null}
+              lockPlaybackRate={isSpectrumActive && audioRateLocked}
+              emptySubtitle={
+                isSpectrumActive
+                  ? '请先在左侧上传音频文件并生成 Hold 模拟频谱'
+                  : undefined
+              }
               onBaseRingSpeedChange={setBaseRingSpeed}
               onPlaybackRateChange={setTrackPlaybackRate}
               onLoopChange={setTrackLoop}

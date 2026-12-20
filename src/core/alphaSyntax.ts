@@ -2396,11 +2396,74 @@ function validateAlphaTag(
 // Outside-Tag Simai / MajdataViewAlpha Chart Validator
 // =========================================================================
 
+function stripBalancedInheritance(
+  rawTok: string,
+  issues: AlphaIssue[]
+): { tok: string; ok: boolean } {
+  let out = '';
+  let i = 0;
+  while (i < rawTok.length) {
+    if (rawTok[i] === '~') {
+      if (i + 1 < rawTok.length && rawTok[i + 1] === '[') {
+        let depth = 0;
+        let close = -1;
+        for (let k = i + 1; k < rawTok.length; k++) {
+          if (rawTok[k] === '[') depth++;
+          else if (rawTok[k] === ']') {
+            depth--;
+            if (depth === 0) {
+              close = k;
+              break;
+            }
+          }
+        }
+        if (close === -1) {
+          issues.push({
+            severity: 'error',
+            code: 'syntax',
+            message: `皮肤继承语法错误：“${snippet(rawTok)}”`,
+          });
+          return { tok: rawTok, ok: false };
+        }
+        const inner = rawTok.slice(i + 2, close).trim();
+        if (!inner) {
+          issues.push({
+            severity: 'error',
+            code: 'syntax',
+            message: '皮肤继承标记 "~[]" 不能为空',
+          });
+          return { tok: rawTok, ok: false };
+        }
+        i = close + 1;
+        continue;
+      }
+      // Shorthand trajectory/radius inheritance: `~5`, `~5d`, `~B1`, `~C1(0.5)`
+      const rest = rawTok.slice(i);
+      const shortM = rest.match(/^~(?:[ABDE][1-8]|C[12]?|[1-8]d?)(?:\([+-]?\d+(?:\.\d+)?\))?/);
+      if (shortM) {
+        i += shortM[0].length;
+        continue;
+      }
+      issues.push({
+        severity: 'error',
+        code: 'syntax',
+        message: `皮肤继承语法错误：“${snippet(rawTok)}”`,
+      });
+      return { tok: rawTok, ok: false };
+    }
+    out += rawTok[i];
+    i++;
+  }
+  return { tok: out, ok: true };
+}
+
 function validateOutsideChartSlot(
   slotOutside: string,
   issues: AlphaIssue[],
   tokenConstraints: Map<number, AlphaTokenConstraint>,
-  hadPriorSlotContent = false
+  hadPriorSlotContent = false,
+  allowLeadingEachSep = false,
+  allowTrailingEachSep = false
 ): { recognized: boolean; producedNonMarkerContent: boolean } {
   const text = slotOutside
     .replace(/@\*|\*@|@(?:NULL|[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?)(?![0-9a-fA-F])/g, ' ')
@@ -2581,8 +2644,15 @@ function validateOutsideChartSlot(
   }
   noteTokens.push(remaining.slice(segStart).trim());
 
-  for (const rawTok of noteTokens) {
+  for (let tokIdx = 0; tokIdx < noteTokens.length; tokIdx++) {
+    const rawTok = noteTokens[tokIdx];
     if (!rawTok) {
+      if (
+        (tokIdx === 0 && allowLeadingEachSep && noteTokens.length > 1) ||
+        (tokIdx === noteTokens.length - 1 && allowTrailingEachSep && noteTokens.length > 1)
+      ) {
+        continue;
+      }
       issues.push({ severity: 'error', code: 'syntax', message: '存在空的同押分隔符 "/"' });
       continue;
     }
@@ -2608,20 +2678,9 @@ function validateOutsideChartSlot(
       continue;
     }
 
-    let tok = rawTok;
-    let skinErr = false;
-    tok = tok.replace(/~\[([^\]]*)\]/g, (_full, skinInner: string) => {
-      if (!skinInner.trim()) {
-        issues.push({ severity: 'error', code: 'syntax', message: '皮肤继承标记 "~[]" 不能为空' });
-        skinErr = true;
-      }
-      return '';
-    });
-    if (skinErr) continue;
-    if (tok.includes('~')) {
-      issues.push({ severity: 'error', code: 'syntax', message: `皮肤继承语法错误：“${snippet(rawTok)}”` });
-      continue;
-    }
+    const stripped = stripBalancedInheritance(rawTok, issues);
+    if (!stripped.ok) continue;
+    const tok = stripped.tok;
 
     let durErr = false;
     for (const dm of tok.matchAll(/\[([^\]]*)\]/g)) {
@@ -2825,7 +2884,7 @@ function analyzeSerializedChart(
     let outsideStartIdx = -1;
     let i = 0;
 
-    const flushOutsideLine = (lineNum: number) => {
+    const flushOutsideLine = (lineNum: number, nextRestInSlot = '') => {
       const rawBuf = outsideLineBuf;
       const bufStart = outsideStartIdx;
       outsideLineBuf = '';
@@ -2835,12 +2894,17 @@ function analyzeSerializedChart(
       const leadWs = rawBuf.length - rawBuf.trimStart().length;
       const absStart = entry.charStart + (bufStart >= 0 ? bufStart + leadWs : 0);
       const absEnd = absStart + trimmed.length;
+      const nextTrim = nextRestInSlot.trimStart();
+      const allowLead = slotHadNonMarkerContent;
+      const allowTrail = nextTrim.length > 0 && nextTrim[0] !== '<' && nextTrim[0] !== '>';
       const lineIssues: AlphaIssue[] = [];
       const res = validateOutsideChartSlot(
         trimmed,
         lineIssues,
         tokenConstraints,
-        slotHadNonMarkerContent
+        slotHadNonMarkerContent,
+        allowLead,
+        allowTrail
       );
       if (res.recognized) outsideRecognized = true;
       if (res.producedNonMarkerContent) slotHadNonMarkerContent = true;
@@ -2852,7 +2916,7 @@ function analyzeSerializedChart(
     while (i < slot.length) {
       const ch = slot[i];
       if (ch === '\n') {
-        flushOutsideLine(curLine);
+        flushOutsideLine(curLine, slot.slice(i + 1));
         curLine++;
         i++;
         continue;
@@ -3315,19 +3379,30 @@ export function computeAlphaCharColors(text: string): AlphaSyntaxColorKind[] {
         continue;
       }
     }
-    // Skin / trajectory / radius inheritance ~[...] or ~...
+    // Skin / trajectory / radius inheritance ~[...] (supports nested brackets) or ~5d
     if (text[i] === '~') {
       if (i + 1 < len && text[i + 1] === '[') {
-        const close = text.indexOf(']', i + 2);
-        const nl = text.indexOf('\n', i + 2);
-        if (close !== -1 && (nl === -1 || close < nl)) {
+        let depth = 0;
+        let close = -1;
+        for (let k = i + 1; k < len; k++) {
+          if (text[k] === '\n') break;
+          if (text[k] === '[') depth++;
+          else if (text[k] === ']') {
+            depth--;
+            if (depth === 0) {
+              close = k;
+              break;
+            }
+          }
+        }
+        if (close !== -1) {
           borrowSpans.push([i, close + 1]);
           i = close + 1;
           continue;
         }
       } else {
         const rest = text.slice(i);
-        const borrowM = rest.match(/^~(?:[ABDE][1-8]|C[12]?|[1-8])(?:\([+-]?\d+(?:\.\d+)?\))?/);
+        const borrowM = rest.match(/^~(?:[ABDE][1-8]|C[12]?|[1-8]d?)(?:\([+-]?\d+(?:\.\d+)?\))?/);
         if (borrowM) {
           borrowSpans.push([i, i + borrowM[0].length]);
           i += borrowM[0].length;

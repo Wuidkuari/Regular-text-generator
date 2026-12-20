@@ -27,10 +27,15 @@ import {
 } from './noteMonitorSim';
 import { analyzeAlphaOutput } from './alphaSyntax';
 import { compileMathExpression, generateRandomSeed } from './mathExpr';
+import {
+  emitSvFuncSegmentItems,
+  fitCurveToAlphaSvFunctions,
+} from './quickSvFuncFitter';
 
 export type AppWorkspaceMode = 'template' | 'quick';
-export type QuickSubFeature = 'note_position' | 'aq_sv' | 'chart_organize';
+export type QuickSubFeature = 'note_position' | 'aq_sv' | 'hold_spectrum' | 'chart_organize';
 export type QuickNoteTarget = 'tap' | 'hold' | 'star' | 'break' | 'each' | 'mine';
+export type QuickPositionMode = 'tap' | 'hold_tail';
 
 export const QUICK_NOTE_TARGETS: ReadonlyArray<{
   id: QuickNoteTarget;
@@ -47,8 +52,14 @@ export const QUICK_NOTE_TARGETS: ReadonlyArray<{
 export const QUICK_POS_VAR_ID = 'quick_pos';
 
 export interface QuickPositionConfig {
+  /** 'tap' = control tap arrival at end of duration; 'hold_tail' = place Hold at start and control its tail */
+  positionMode: QuickPositionMode;
   bpm: number;
   div: number;
+  /** Mutually exclusive with `div`: fit native MajdataAlpha `<SV*(v0,v1,dur,func)>` up to `maxFuncDiv` */
+  useSvFunction: boolean;
+  /** Max subdivision allowed when `useSvFunction` is enabled (shortest SV duration = maxFuncDiv:1) */
+  maxFuncDiv: number;
   /** Duration expression: beat fraction like "1:1" / "2:1" or positive seconds like "1.5" */
   durationExpr: string;
   spawnRadius: number;
@@ -96,7 +107,8 @@ export interface QuickDurationError {
 export function resolveQuickDuration(
   rawExpr: string,
   bpmRaw: number,
-  divRaw: number
+  divRaw: number,
+  maxSlotLimit = 500
 ): QuickDurationResolution | QuickDurationError {
   const bpm = Math.max(1, Number(bpmRaw) || 120);
   const div = Math.max(1, Math.round(Number(divRaw) || 16));
@@ -138,9 +150,20 @@ export function resolveQuickDuration(
   const nearest = Math.round(exactSlots);
   const isExact = Math.abs(exactSlots - nearest) <= 1e-6;
   const rawCount = isExact ? nearest : Math.ceil(exactSlots - 1e-9);
-  const clamped = Math.max(1, Math.min(500, rawCount));
-  const inexact = !isExact || rawCount > 500;
+  const clamped = Math.max(1, Math.min(maxSlotLimit, rawCount));
+  const inexact = !isExact || rawCount > maxSlotLimit;
   const actualDurationSec = clamped * slotSec;
+
+  // Reduce beat label fraction for clean display (e.g. 64:64 -> 1:1, 512:256 -> 2:1)
+  let gx = Math.round(div);
+  let gy = Math.round(clamped);
+  while (gy !== 0) {
+    const t = gx % gy;
+    gx = gy;
+    gy = t;
+  }
+  const g = gx || 1;
+  const reducedBeatLabel = `${Math.round(div / g)}:${Math.round(clamped / g)}`;
 
   return {
     ok: true,
@@ -149,7 +172,7 @@ export function resolveQuickDuration(
     inexact,
     targetDurationSec,
     actualDurationSec,
-    actualBeatLabel: `${div}:${clamped}`,
+    actualBeatLabel: reducedBeatLabel,
     inputKind,
   };
 }
@@ -157,8 +180,11 @@ export function resolveQuickDuration(
 export function createDefaultQuickPositionConfig(): QuickPositionConfig {
   const defaultEasing = EASING_MAP['linear'] ?? EASINGS[0];
   return {
+    positionMode: 'tap',
     bpm: 120,
     div: 64,
+    useSvFunction: false,
+    maxFuncDiv: 512,
     durationExpr: '1:1',
     spawnRadius: DEFAULT_SPAWN_RADIUS,
     destroyRadius: DEFAULT_DESTROY_RADIUS,
@@ -352,7 +378,10 @@ export function generateQuickPositionResult(
   baseRingSpeed = 7.5
 ): GenerationResult {
   const bpm = Math.max(1, Number(qcfg.bpm) || 120);
-  const div = Math.max(1, Math.round(Number(qcfg.div) || 16));
+  const useSvFunc = Boolean(qcfg.useSvFunction);
+  const isHoldTail = qcfg.positionMode === 'hold_tail';
+  const maxFuncDiv = Math.max(4, Math.min(4096, Math.round(Number(qcfg.maxFuncDiv) || 512)));
+  const div = useSvFunc ? maxFuncDiv : Math.max(1, Math.round(Number(qcfg.div) || 16));
   const spawnR = Number.isFinite(qcfg.spawnRadius)
     ? Math.max(-4.8, Math.min(4.8, qcfg.spawnRadius))
     : DEFAULT_SPAWN_RADIUS;
@@ -385,11 +414,16 @@ export function generateQuickPositionResult(
     hoistedDiv: div,
   });
 
-  const durRes = resolveQuickDuration(qcfg.durationExpr, bpm, div);
+  const durRes = resolveQuickDuration(
+    qcfg.durationExpr,
+    bpm,
+    div,
+    useSvFunc ? 65536 : 500
+  );
   if (!durRes.ok) {
     return makeErrorResult(durRes.error);
   }
-  const K = durRes.svSlotCount; // K SV slots + 1 final test-note slot at judgeTime = K * dt
+  const K = durRes.svSlotCount;
 
   let compiledExpr: ReturnType<typeof compileMathExpression> | null = null;
   let formulaAlignOffset = 0;
@@ -397,7 +431,7 @@ export function generateQuickPositionResult(
     compiledExpr = compileMathExpression(qcfg.formula, { allowedVars: ['t'] });
     if (!compiledExpr.ok) {
       formulaErrors[QUICK_POS_VAR_ID] = compiledExpr.error;
-      return makeErrorResult(`位置曲线公式有误：${compiledExpr.error}`, K + 1);
+      return makeErrorResult(`位置曲线公式有误：${compiledExpr.error}`, Math.min(K + 1, 129));
     }
     if (qcfg.alignFormulaEndToDestroy) {
       try {
@@ -405,85 +439,62 @@ export function generateQuickPositionResult(
         if (!Number.isFinite(endVal)) {
           const msg = '计算结果超出数值范围';
           formulaErrors[QUICK_POS_VAR_ID] = msg;
-          return makeErrorResult(`位置曲线公式计算失败：${msg}`, K + 1);
+          return makeErrorResult(`位置曲线公式计算失败：${msg}`, Math.min(K + 1, 129));
         }
         formulaAlignOffset = destroyR - endVal;
       } catch (err) {
         const msg = err instanceof Error ? err.message : '公式求值错误';
         formulaErrors[QUICK_POS_VAR_ID] = msg;
-        return makeErrorResult(`位置曲线公式计算失败：${msg}`, K + 1);
+        return makeErrorResult(`位置曲线公式计算失败：${msg}`, Math.min(K + 1, 129));
       }
     }
   }
 
   const easing = EASING_MAP[qcfg.channel.easingId] ?? EASINGS[0];
-  const targetR: number[] = new Array(K + 1);
-  const samples: SamplePoint[] = [];
-
-  for (let i = 0; i <= K; i++) {
-    const t = K === 0 ? 1 : i / K;
-    let rVal = destroyR;
-    let raw = t;
-
-    if (qcfg.mode === 'formula' && compiledExpr && compiledExpr.ok) {
-      let evVal = NaN;
-      try {
-        evVal = compiledExpr.evaluate({ t }, qcfg.randomSeed);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : '公式求值错误';
-        formulaErrors[QUICK_POS_VAR_ID] = msg;
-        return makeErrorResult(`位置曲线公式计算失败：${msg}`, K + 1);
-      }
-      if (!Number.isFinite(evVal)) {
-        const msg = '计算结果超出数值范围';
-        formulaErrors[QUICK_POS_VAR_ID] = msg;
-        return makeErrorResult(`位置曲线公式计算失败：${msg}`, K + 1);
-      }
-      rVal = evVal + formulaAlignOffset;
-      raw = rVal;
-    } else {
-      raw = qcfg.channel.useBezierEdit
-        ? evaluatePiecewiseBezier(qcfg.channel.bezierAnchors, t)
-        : easing.fn(t, qcfg.channel.power);
-      // Endpoint is strictly locked to DESTROY in Note Position Control mode
-      rVal = qcfg.channel.leftValue + (destroyR - qcfg.channel.leftValue) * raw;
+  const evalRadiusAt = (t: number): { rVal: number; raw: number } => {
+    if (t >= 1 - 1e-9) {
+      return {
+        rVal: destroyR,
+        raw: qcfg.mode === 'formula' ? destroyR : 1,
+      };
     }
+    if (qcfg.mode === 'formula' && compiledExpr && compiledExpr.ok) {
+      const evVal = compiledExpr.evaluate({ t }, qcfg.randomSeed);
+      if (!Number.isFinite(evVal)) {
+        throw new Error('计算结果超出数值范围');
+      }
+      const rVal = evVal + formulaAlignOffset;
+      return { rVal, raw: rVal };
+    }
+    const raw = qcfg.channel.useBezierEdit
+      ? evaluatePiecewiseBezier(qcfg.channel.bezierAnchors, t)
+      : easing.fn(t, qcfg.channel.power);
+    return {
+      rVal: qcfg.channel.leftValue + (destroyR - qcfg.channel.leftValue) * raw,
+      raw,
+    };
+  };
 
-    targetR[i] = rVal;
+  // Sample points for CurveCard display (capped to 128 points in SV-function mode for crisp performance)
+  const sampleSteps = useSvFunc ? Math.min(K, 96) : K;
+  const samples: SamplePoint[] = [];
+  for (let i = 0; i <= sampleSteps; i++) {
+    const t = sampleSteps === 0 ? 1 : i / sampleSteps;
+    let res: { rVal: number; raw: number };
+    try {
+      res = evalRadiusAt(t);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '公式求值错误';
+      formulaErrors[QUICK_POS_VAR_ID] = msg;
+      return makeErrorResult(`位置曲线公式计算失败：${msg}`, sampleSteps + 1);
+    }
     samples.push({
       index: i,
       t,
-      rawMap: { [QUICK_POS_VAR_ID]: raw },
-      valMap: { [QUICK_POS_VAR_ID]: rVal },
+      rawMap: { [QUICK_POS_VAR_ID]: res.raw },
+      valMap: { [QUICK_POS_VAR_ID]: res.rVal },
       rgbMap: {},
     });
-  }
-
-  // Physical boundary condition: in MajdataViewAlpha, a note ALWAYS arrives at DESTROY at t = judgeTime (i = K).
-  // Anchoring the backward solver to `destroyR` (never an arbitrary formula endpoint `targetR[K]`)
-  // prevents global radial offset drift for formulas such as `1.225 + (4.8 - 1.225) * RAND()`.
-  targetR[K] = destroyR;
-  if (samples.length > K) {
-    samples[K] = {
-      ...samples[K],
-      rawMap: {
-        [QUICK_POS_VAR_ID]: qcfg.mode === 'formula' ? destroyR : samples[K].rawMap[QUICK_POS_VAR_ID],
-      },
-      valMap: { [QUICK_POS_VAR_ID]: destroyR },
-    };
-  }
-
-  // Backward quantization error diffusion across K SV slots (zero cumulative drift)
-  const svValues: string[] = new Array(K);
-  const denom = dir * vEff * dt;
-  let nextActualR = destroyR;
-  for (let k = K - 1; k >= 0; k--) {
-    const neededDelta = nextActualR - targetR[k];
-    const rawSv = Math.abs(denom) > 1e-9 ? neededDelta / denom : 1;
-    const svStr = formatNumericValue(rawSv, precision);
-    const quantizedSv = Number(svStr);
-    svValues[k] = svStr;
-    nextActualR -= denom * (Number.isFinite(quantizedSv) ? quantizedSv : rawSv);
   }
 
   const targets = qcfg.targets;
@@ -500,26 +511,108 @@ export function generateQuickPositionResult(
     prefixTags += emitCmd('DESTROY', formatCleanNumber(destroyR));
   }
 
-  const items: string[] = [];
-  for (let k = 0; k < K; k++) {
-    const svTag = emitCmd('SV', svValues[k]);
-    items.push(`${k === 0 ? prefixTags : ''}${svTag},`);
+  const buildHoldTailNote = (): string => {
+    const durTag = `[${durRes.actualBeatLabel}]`;
+    if (targets.includes('each')) return `1h${durTag}/2h${durTag}`;
+    if (targets.includes('break')) return `1bh${durTag}`;
+    if (targets.includes('mine')) return `1mh${durTag}`;
+    return `1h${durTag}`;
+  };
+
+  const holdTailNote = isHoldTail ? buildHoldTailNote() : '';
+  let items: string[];
+  let svCountLabel: string;
+  let outputText: string;
+
+  if (useSvFunc) {
+    let fitted: ReturnType<typeof fitCurveToAlphaSvFunctions>;
+    try {
+      fitted = fitCurveToAlphaSvFunctions({
+        evalR: (t) => evalRadiusAt(t).rVal,
+        totalTicks: K,
+        maxFuncDiv,
+        totalDurSec: durRes.actualDurationSec,
+        dirVEff: dir * vEff,
+        precision,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'SV 函数拟合失败';
+      formulaErrors[QUICK_POS_VAR_ID] = msg;
+      return makeErrorResult(`位置曲线公式计算失败：${msg}`, sampleSteps + 1);
+    }
+
+    items = emitSvFuncSegmentItems({
+      segments: fitted.segments,
+      maxFuncDiv,
+      precision,
+      emitSvTag: (valExpr) => emitCmd('SV', valExpr),
+      leadingPrefix: prefixTags,
+      leadingNoteOnSlot0: isHoldTail ? holdTailNote : undefined,
+    });
+    svCountLabel = `${fitted.segments.length}段SV函数 (≤{${maxFuncDiv}})`;
+
+    const body = wrapSlots(
+      items,
+      qcfg.wrapMode,
+      qcfg.wrapItemsPerLine,
+      qcfg.wrapMaxCharsPerLine,
+      qcfg.wrapPreserveItems
+    );
+    const needsSepNewline =
+      (qcfg.wrapMode === 'items' && qcfg.wrapItemsPerLine > 0) ||
+      (qcfg.wrapMode === 'chars' && qcfg.wrapMaxCharsPerLine > 0);
+    if (isHoldTail) {
+      outputText = `(${formatCleanNumber(bpm)})\n${body}`;
+    } else {
+      const testNotes = buildQuickTestNotes(targets);
+      outputText = `(${formatCleanNumber(bpm)})\n${body}${needsSepNewline ? '\n' : ''}${testNotes},`;
+    }
+  } else {
+    const targetR: number[] = new Array(K + 1);
+    for (let i = 0; i <= K; i++) {
+      targetR[i] = samples[i]?.valMap[QUICK_POS_VAR_ID] ?? destroyR;
+    }
+    targetR[K] = destroyR;
+
+    // Backward quantization error diffusion across K SV slots (zero cumulative drift)
+    const svValues: string[] = new Array(K);
+    const denom = dir * vEff * dt;
+    let nextActualR = destroyR;
+    for (let k = K - 1; k >= 0; k--) {
+      const neededDelta = nextActualR - targetR[k];
+      const rawSv = Math.abs(denom) > 1e-9 ? neededDelta / denom : 1;
+      const svStr = formatNumericValue(rawSv, precision);
+      const quantizedSv = Number(svStr);
+      svValues[k] = svStr;
+      nextActualR -= denom * (Number.isFinite(quantizedSv) ? quantizedSv : rawSv);
+    }
+
+    items = [];
+    for (let k = 0; k < K; k++) {
+      const svTag = emitCmd('SV', svValues[k]);
+      const noteOnZero = k === 0 && isHoldTail ? holdTailNote : '';
+      items.push(`${k === 0 ? prefixTags : ''}${svTag}${noteOnZero},`);
+    }
+    svCountLabel = `${K}项SV`;
+
+    const body = wrapSlots(
+      items,
+      qcfg.wrapMode,
+      qcfg.wrapItemsPerLine,
+      qcfg.wrapMaxCharsPerLine,
+      qcfg.wrapPreserveItems
+    );
+    const needsSepNewline =
+      (qcfg.wrapMode === 'items' && qcfg.wrapItemsPerLine > 0) ||
+      (qcfg.wrapMode === 'chars' && qcfg.wrapMaxCharsPerLine > 0);
+    if (isHoldTail) {
+      outputText = `(${formatCleanNumber(bpm)})\n{${div}}${body}`;
+    } else {
+      const testNotes = buildQuickTestNotes(targets);
+      outputText = `(${formatCleanNumber(bpm)})\n{${div}}${body}${needsSepNewline ? '\n' : ''}${testNotes},`;
+    }
   }
 
-  // Append valid test note(s) WITH a trailing comma after the K SV slots
-  // so Simai recognizes them as a real slot (judgeTime = K * dt) and keeps the judgement flash animation intact.
-  const testNotes = buildQuickTestNotes(targets);
-  const body = wrapSlots(
-    items,
-    qcfg.wrapMode,
-    qcfg.wrapItemsPerLine,
-    qcfg.wrapMaxCharsPerLine,
-    qcfg.wrapPreserveItems
-  );
-  const needsSepNewline =
-    (qcfg.wrapMode === 'items' && qcfg.wrapItemsPerLine > 0) ||
-    (qcfg.wrapMode === 'chars' && qcfg.wrapMaxCharsPerLine > 0);
-  const outputText = `(${formatCleanNumber(bpm)})\n{${div}}${body}${needsSepNewline ? '\n' : ''}${testNotes},`;
   const alphaOutputReport = analyzeAlphaOutput(outputText);
   if (durRes.inexact) {
     alphaOutputReport.issues.unshift({
@@ -530,8 +623,7 @@ export function generateQuickPositionResult(
     alphaOutputReport.hasWarnings = true;
   }
 
-  const targetSummary =
-    targets.length === 0 ? '全局' : targets.join('+');
+  const targetSummary = targets.length === 0 ? '全局' : targets.join('+');
   const curveSummary =
     qcfg.mode === 'formula'
       ? `位置公式`
@@ -546,13 +638,13 @@ export function generateQuickPositionResult(
     outputText,
     renderedChunks: items,
     samples,
-    sampleCount: K + 1,
+    sampleCount: samples.length,
     precision,
     charCount: outputText.length,
     validations: [
-      { label: `时长: ${durRes.actualBeatLabel} (${durRes.actualDurationSec.toFixed(2)}s)`, passed: true },
+      { label: `${isHoldTail ? 'Hold尾判' : 'Tap'} · ${durRes.actualBeatLabel} (${durRes.actualDurationSec.toFixed(2)}s)`, passed: true },
       { label: `曲线: ${curveSummary}`, passed: true },
-      { label: `对象: ${targetSummary} · ${K}项SV`, passed: true },
+      { label: `对象: ${targetSummary} · ${svCountLabel}`, passed: true },
     ],
     hasOutOfBounds: false,
     oobSpans: [],

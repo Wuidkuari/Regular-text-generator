@@ -14,11 +14,20 @@ import {
 import { NumericInput } from './NumericInput';
 import { playTap, playToggle } from '../utils/sound';
 
+export interface ExternalTrackSyncSignal {
+  kind: 'play' | 'pause' | 'seek';
+  timeSec: number;
+  seq: number;
+}
+
 interface AqStreamLaneCardProps {
   parsedChart: ParsedMonitorChart;
   baseRingSpeed: number;
   playbackRate: number;
   loop: boolean;
+  emptySubtitle?: string;
+  externalSync?: ExternalTrackSyncSignal | null;
+  lockPlaybackRate?: boolean;
   onBaseRingSpeedChange: (next: number) => void;
   onPlaybackRateChange: (next: number) => void;
   onLoopChange: (next: boolean) => void;
@@ -83,6 +92,9 @@ export const AqStreamLaneCard: React.FC<AqStreamLaneCardProps> = ({
   baseRingSpeed,
   playbackRate,
   loop,
+  emptySubtitle,
+  externalSync,
+  lockPlaybackRate = false,
   onBaseRingSpeedChange,
   onPlaybackRateChange,
   onLoopChange,
@@ -158,6 +170,25 @@ export const AqStreamLaneCard: React.FC<AqStreamLaneCardProps> = ({
       setPlayTime((prev) => clamp(prev, 0, chartBounds.windowEnd));
     }
   }, [totalNoteCount, chartBounds.windowEnd]);
+
+  // Synchronize with external audio playback (Hold Spectrum audio preview at fixed 1x speed)
+  const lastExtSeqRef = useRef<number>(0);
+  useEffect(() => {
+    if (!externalSync || externalSync.seq === lastExtSeqRef.current) return;
+    lastExtSeqRef.current = externalSync.seq;
+    const clampedT = clamp(externalSync.timeSec, 0, Math.max(0, chartBounds.windowEnd));
+    if (externalSync.kind === 'play') {
+      setPlayTime(clampedT);
+      if (chartBounds.windowEnd > 1e-6) {
+        setIsPlaying(true);
+      }
+    } else if (externalSync.kind === 'seek') {
+      setIsPlaying(false);
+      setPlayTime(clampedT);
+    } else if (externalSync.kind === 'pause') {
+      setIsPlaying(false);
+    }
+  }, [externalSync, chartBounds.windowEnd]);
 
   const visibleNotes = useMemo(
     () => previewEngine.getVisibleNotesAt(playTime),
@@ -818,7 +849,7 @@ export const AqStreamLaneCard: React.FC<AqStreamLaneCardProps> = ({
             <div className="note-track-empty-box">
               <div className="note-track-empty-title">暂无可预览的谱面音符</div>
               <div className="note-track-empty-sub">
-                请在左侧输入语法正确的谱面段落并生成 AQ 变速
+                {emptySubtitle ?? '请在左侧输入语法正确的谱面段落并生成 AQ 变速'}
               </div>
             </div>
           </div>
@@ -919,8 +950,11 @@ export const AqStreamLaneCard: React.FC<AqStreamLaneCardProps> = ({
                 key={rate}
                 type="button"
                 className={`note-rate-btn ${playbackRate === rate ? 'active' : ''}`}
+                disabled={lockPlaybackRate}
                 aria-pressed={playbackRate === rate}
+                title={lockPlaybackRate ? '音频播放中，倍速已锁定为 1×' : undefined}
                 onClick={() => {
+                  if (lockPlaybackRate) return;
                   playTap();
                   onPlaybackRateChange(rate);
                 }}

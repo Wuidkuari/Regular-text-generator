@@ -1,5 +1,5 @@
 import React, { useMemo } from 'react';
-import { AlertTriangle, AlignLeft, Check, ChevronDown, RotateCcw, Sparkles, Wand2, Zap } from 'lucide-react';
+import { AlertTriangle, AlignLeft, AudioWaveform, Check, ChevronDown, RotateCcw, Sparkles, Wand2, Zap } from 'lucide-react';
 import {
   EASING_GROUPS,
   EASING_MAP,
@@ -21,10 +21,12 @@ import {
 } from '../core/quickGen';
 import { AqConvertConfig } from '../core/aqConverter';
 import { ChartOrganizeConfig } from '../core/chartOrganizer';
+import { DecodedAudioState, HoldSpectrumConfig } from '../core/holdSpectrum';
 import { UI_TEXT } from '../config/uiText';
 import { playTap, playToggle } from '../utils/sound';
 import { AqConfigSection } from './AqConfigSection';
 import { ChartOrganizeSection } from './ChartOrganizeSection';
+import { HoldSpectrumSection, SpectrumAudioSyncEvent } from './HoldSpectrumSection';
 import { FormulaEditor } from './FormulaEditor';
 import { NumericInput } from './NumericInput';
 
@@ -32,6 +34,8 @@ interface QuickConfigSectionProps {
   quickSubFeature: QuickSubFeature;
   quickConfig: QuickPositionConfig;
   aqConfig: AqConvertConfig;
+  spectrumConfig: HoldSpectrumConfig;
+  audioData: DecodedAudioState | null;
   organizeConfig: ChartOrganizeConfig;
   baseRingSpeed: number;
   formulaErrors: Record<string, string>;
@@ -40,11 +44,15 @@ interface QuickConfigSectionProps {
   onQuickChange: (patch: Partial<QuickPositionConfig>) => void;
   onQuickChannelChange: (patch: Partial<CurveChannelConfig>) => void;
   onAqChange: (patch: Partial<AqConvertConfig>) => void;
+  onSpectrumChange: (patch: Partial<HoldSpectrumConfig>) => void;
+  onAudioDataChange: (next: DecodedAudioState | null) => void;
+  onSpectrumAudioSync?: (event: SpectrumAudioSyncEvent) => void;
   onOrganizeChange: (patch: Partial<ChartOrganizeConfig>) => void;
   onGenerate: () => void;
 }
 
 const DURATION_PRESETS = ['4:1', '2:1', '1:1', '1'];
+const MAX_FUNC_DIV_PRESETS = [128, 256, 512, 1024];
 const WRAP_PRESETS = [2, 4, 8, 16];
 const POWER_PRESETS = [1.5, 2, 3, 4, 5];
 
@@ -52,6 +60,8 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
   quickSubFeature,
   quickConfig,
   aqConfig,
+  spectrumConfig,
+  audioData,
   organizeConfig,
   baseRingSpeed,
   formulaErrors,
@@ -60,6 +70,9 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
   onQuickChange,
   onQuickChannelChange,
   onAqChange,
+  onSpectrumChange,
+  onAudioDataChange,
+  onSpectrumAudioSync,
   onOrganizeChange,
   onGenerate,
 }) => {
@@ -68,8 +81,20 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
   const formulaErr = formulaErrors[QUICK_POS_VAR_ID];
   const isGlobalTarget = quickConfig.targets.length === 0;
   const durRes = useMemo(
-    () => resolveQuickDuration(quickConfig.durationExpr, quickConfig.bpm, quickConfig.div),
-    [quickConfig.durationExpr, quickConfig.bpm, quickConfig.div]
+    () =>
+      resolveQuickDuration(
+        quickConfig.durationExpr,
+        quickConfig.bpm,
+        quickConfig.useSvFunction ? quickConfig.maxFuncDiv : quickConfig.div,
+        quickConfig.useSvFunction ? 65536 : 500
+      ),
+    [
+      quickConfig.durationExpr,
+      quickConfig.bpm,
+      quickConfig.div,
+      quickConfig.useSvFunction,
+      quickConfig.maxFuncDiv,
+    ]
   );
 
   const alignOffsetGhost = useMemo(() => {
@@ -142,6 +167,19 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
         <button
           type="button"
           role="tab"
+          aria-selected={quickSubFeature === 'hold_spectrum'}
+          className={`quick-subfeature-pill spec-pill ${quickSubFeature === 'hold_spectrum' ? 'active' : ''}`}
+          onClick={() => {
+            if (quickSubFeature !== 'hold_spectrum') playTap();
+            onQuickSubFeatureChange('hold_spectrum');
+          }}
+        >
+          <AudioWaveform size={11} />
+          <span>hold模拟频谱</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
           aria-selected={quickSubFeature === 'chart_organize'}
           className={`quick-subfeature-pill org-pill ${quickSubFeature === 'chart_organize' ? 'active' : ''}`}
           onClick={() => {
@@ -176,6 +214,16 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
           onAqChange={onAqChange}
           onGenerate={onGenerate}
         />
+      ) : quickSubFeature === 'hold_spectrum' ? (
+        <HoldSpectrumSection
+          spectrumConfig={spectrumConfig}
+          audioData={audioData}
+          pulseGenerate={pulseGenerate}
+          onSpectrumChange={onSpectrumChange}
+          onAudioDataChange={onAudioDataChange}
+          onAudioPlaybackSync={onSpectrumAudioSync}
+          onGenerate={onGenerate}
+        />
       ) : quickSubFeature === 'chart_organize' ? (
         <ChartOrganizeSection
           organizeConfig={organizeConfig}
@@ -185,6 +233,39 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
         />
       ) : (
         <>
+
+      {/* Control Mode Selector: Tap vs Hold Tail */}
+      <div className="field-group">
+        <div className="field-label-row">
+          <span className="field-label">调控模式</span>
+          <div className="mini-segment" role="tablist" aria-label="音符位置调控模式">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={quickConfig.positionMode !== 'hold_tail'}
+              className={`mini-seg-btn seg-cyan ${quickConfig.positionMode !== 'hold_tail' ? 'active' : ''}`}
+              onClick={() => {
+                if (quickConfig.positionMode !== 'tap') playToggle(false);
+                onQuickChange({ positionMode: 'tap' });
+              }}
+            >
+              Tap 模式
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={quickConfig.positionMode === 'hold_tail'}
+              className={`mini-seg-btn seg-cyan ${quickConfig.positionMode === 'hold_tail' ? 'active' : ''}`}
+              onClick={() => {
+                if (quickConfig.positionMode !== 'hold_tail') playToggle(true);
+                onQuickChange({ positionMode: 'hold_tail' });
+              }}
+            >
+              Hold 尾判
+            </button>
+          </div>
+        </div>
+      </div>
 
       {/* Essential Chart Parameters: BPM, 分音, SPAWN, DESTROY */}
       <div className="quick-params-grid">
@@ -209,17 +290,29 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
           <label className="field-label" htmlFor="input-quick-div">
             分音
           </label>
-          <NumericInput
-            id="input-quick-div"
-            className="dark-input"
-            value={quickConfig.div}
-            mode="integer"
-            allowNegative={false}
-            min={1}
-            max={9999}
-            fallback={64}
-            onCommit={(div) => onQuickChange({ div })}
-          />
+          {quickConfig.useSvFunction ? (
+            <input
+              id="input-quick-div"
+              type="text"
+              className="dark-input locked-input"
+              value={`≤${quickConfig.maxFuncDiv}`}
+              disabled
+              readOnly
+              title="已启用“使用SV函数”，由最高分音自动安排分音"
+            />
+          ) : (
+            <NumericInput
+              id="input-quick-div"
+              className="dark-input"
+              value={quickConfig.div}
+              mode="integer"
+              allowNegative={false}
+              min={1}
+              max={9999}
+              fallback={64}
+              onCommit={(div) => onQuickChange({ div })}
+            />
+          )}
         </div>
 
         <div className="field-group">
@@ -296,7 +389,14 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
           </div>
         </div>
         {durRes.ok ? (
-          durRes.inexact ? (
+          quickConfig.useSvFunction ? (
+            <div className={durRes.inexact ? 'quick-duration-warn' : 'quick-duration-ok'}>
+              {durRes.inexact && <AlertTriangle size={12} />}
+              <span>
+                SV 函数拟合 · 目标时长 {durRes.actualBeatLabel}（{durRes.actualDurationSec.toFixed(2)}s · 最高分音 ≤{quickConfig.maxFuncDiv}）
+              </span>
+            </div>
+          ) : durRes.inexact ? (
             <div className="quick-duration-warn" role="status">
               <AlertTriangle size={12} />
               <span>
@@ -310,6 +410,59 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
           )
         ) : (
           <div className="error-hint">{durRes.error}</div>
+        )}
+      </div>
+
+      {/* Use SV Function Mode (mutually exclusive with fixed 分音) */}
+      <div className="field-group">
+        <div className="field-label-row">
+          <label
+            className="preserve-check"
+            title="使用尽量少的 MajdataAlpha 原版函数 SV 过渡来近似曲线，启用后左侧分音将自动失效并改为指定最高分音"
+          >
+            <input
+              type="checkbox"
+              checked={quickConfig.useSvFunction}
+              onChange={(e) => {
+                playToggle(e.target.checked);
+                onQuickChange({ useSvFunction: e.target.checked });
+              }}
+            />
+            <span className="preserve-check-box" aria-hidden="true">
+              {quickConfig.useSvFunction && <Check size={11} strokeWidth={3} />}
+            </span>
+            <span className="preserve-check-label">使用 SV 函数</span>
+          </label>
+        </div>
+        {quickConfig.useSvFunction && (
+          <div className="divisions-row">
+            <NumericInput
+              id="input-quick-maxfuncdiv"
+              className="dark-input"
+              value={quickConfig.maxFuncDiv}
+              mode="integer"
+              allowNegative={false}
+              min={8}
+              max={8192}
+              fallback={1024}
+              onCommit={(maxFuncDiv) => onQuickChange({ maxFuncDiv })}
+            />
+            <div className="preset-group" role="group" aria-label="最高分音快捷值">
+              {MAX_FUNC_DIV_PRESETS.map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  className={`preset-btn preset-btn-sm ${quickConfig.maxFuncDiv === preset ? 'active' : ''}`}
+                  onClick={() => {
+                    playTap();
+                    onQuickChange({ maxFuncDiv: preset });
+                  }}
+                >
+                  {preset}
+                </button>
+              ))}
+            </div>
+          </div>
         )}
       </div>
 

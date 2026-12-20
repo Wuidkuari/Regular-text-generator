@@ -61,7 +61,8 @@ export const AqConfigSection: React.FC<AqConfigSectionProps> = ({
   const resizeDragRef = useRef<{ startY: number; startH: number } | null>(null);
 
   const isGlobalTarget = aqConfig.targets.length === 0;
-  const slideAdvanceEnabled = aqConfig.slideAdvanceBeatsPerMeasure > 0;
+  const slideAdvanceEnabled =
+    aqConfig.slideAdvanceBeatsPerMeasure > 0 || aqConfig.slideAdvanceOnOtherNotes;
   const activeMoreCount = useMemo(() => {
     let n = 0;
     if (aqConfig.nearestDistMode !== 'unchanged') n++;
@@ -69,6 +70,7 @@ export const AqConfigSection: React.FC<AqConfigSectionProps> = ({
     if (aqConfig.holdAdvanceBeatsPerMeasure > 0) n++;
     if (aqConfig.applySvAtSlideStart) n++;
     if (aqConfig.slideAdvanceBeatsPerMeasure > 0) n++;
+    if (aqConfig.slideAdvanceOnOtherNotes) n++;
     if (aqConfig.targets.length > 0) n++;
     return n;
   }, [
@@ -77,6 +79,7 @@ export const AqConfigSection: React.FC<AqConfigSectionProps> = ({
     aqConfig.holdAdvanceBeatsPerMeasure,
     aqConfig.applySvAtSlideStart,
     aqConfig.slideAdvanceBeatsPerMeasure,
+    aqConfig.slideAdvanceOnOtherNotes,
     aqConfig.targets.length,
   ]);
   const sourceMeta = useMemo(
@@ -565,8 +568,27 @@ export const AqConfigSection: React.FC<AqConfigSectionProps> = ({
 
               <div className="aq-slide-subchecks">
                 <label
+                  className="preserve-check"
+                  title={'开启后在 Slide 持续期间，每当有其它音符被击打的时刻\n也插入一次 <SV*slide=...> 突进变速；\n同槽位多条星星自动合并去重，不重复写入同名 SV。'}
+                >
+                  <input
+                    type="checkbox"
+                    checked={aqConfig.slideAdvanceOnOtherNotes}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      playToggle(next);
+                      onAqChange({ slideAdvanceOnOtherNotes: next });
+                    }}
+                  />
+                  <span className="preserve-check-box" aria-hidden="true">
+                    {aqConfig.slideAdvanceOnOtherNotes && <Check size={11} strokeWidth={3} />}
+                  </span>
+                  <span className="preserve-check-label">星星在其他note击打时突进</span>
+                </label>
+
+                <label
                   className={`preserve-check ${slideAdvanceEnabled ? '' : 'disabled'}`}
-                  title={'仅在填写了“Slide 按每小节...拍突进”时启用；\n勾选后不插入 <SV*slide=(1,0,...,linear)> 函数，\n改用最大分音的定值脉冲 {maxDiv}<SV*slide=1>,<SV*slide=0>, 实现突进。'}
+                  title={'仅在启用了 Slide 突进（每小节拍数或在其他note击打时突进）时可用；\n勾选后不插入 <SV*slide=(1,0,...,linear)> 函数，\n改用最大分音的定值脉冲 {maxDiv}<SV*slide=1>,<SV*slide=0>, 实现突进。'}
                 >
                   <input
                     type="checkbox"

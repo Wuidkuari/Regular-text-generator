@@ -871,6 +871,7 @@ export function parseChartForMonitor(
   let div = Math.max(1, defaultDiv || 16);
   let fixedSlotSec: number | null = null;
   let currentTime = 0;
+  let maxStreamTime = 0;
   let streamIndex = 0;
   let nextOverlayStreamId = 1;
   let savedMainState: {
@@ -963,6 +964,7 @@ export function parseChartForMonitor(
 
     if (advanceTime) {
       currentTime = slotEndTime;
+      if (currentTime > maxStreamTime) maxStreamTime = currentTime;
     }
     slotStart = slotEnd + 1;
     curChunkStart = slotStart;
@@ -1091,7 +1093,7 @@ export function parseChartForMonitor(
     notes,
     slots,
     events,
-    totalDuration: currentTime,
+    totalDuration: Math.max(currentTime, maxStreamTime),
   };
 }
 
