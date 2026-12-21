@@ -123,8 +123,8 @@ def main() -> None:
 
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    # Export standalone web deliverable alongside EXE
-    web_release = output_dir / "正则文本生成器.html"
+    # Export standalone web deliverable alongside EXE (English filenames for GitHub Release)
+    web_release = output_dir / "Regular-Text-Generator.html"
     shutil.copy2(dist_index, web_release)
     print(f"已导出成品网页版：{web_release}")
 
@@ -141,7 +141,7 @@ def main() -> None:
         "--onefile",
         "--windowed",
         "--name",
-        "正则文本生成器",
+        "Regular-Text-Generator",
         "--icon",
         str(icon_path),
         "--distpath",
@@ -168,7 +168,7 @@ def main() -> None:
     if tmp_dir.exists():
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    exe_path = output_dir / "正则文本生成器.exe"
+    exe_path = output_dir / "Regular-Text-Generator.exe"
     print(f"打包完成！成品 EXE：{exe_path}")
 
 

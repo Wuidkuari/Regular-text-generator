@@ -13,6 +13,7 @@ export type MonitorNoteKind =
   | 'tap'
   | 'hold'
   | 'star'
+  | 'slide'
   | 'touch'
   | 'touchhold'
   | 'blockarea';
@@ -69,6 +70,8 @@ export interface ParsedMonitorNote {
   streamIndex: number;
   judgeTime: number;
   holdDuration: number;
+  /** For `kind === 'slide'`: exact timestamp when slidestar begins moving along the track */
+  slideStartTime?: number;
   bpmAtJudge: number;
   isBreak: boolean;
   isEach: boolean;
@@ -330,6 +333,54 @@ function parseDurationSeconds(raw: string, bpm: number): number {
   }
   const n = Number(s);
   return Number.isFinite(n) && n >= 0 ? n : 0;
+}
+
+function parseSlideTiming(
+  bracketContent: string,
+  bpm: number
+): { waitSec: number; durationSec: number } {
+  const safeBpm = Math.max(1, bpm || 120);
+  const defaultWait = 60 / safeBpm;
+  const s = bracketContent.trim();
+  if (!s) return { waitSec: defaultWait, durationSec: defaultWait };
+
+  // `waitSec##durPart` (e.g. `0.5##1.3`, `1##8:1`, `0.5##150#4:1`)
+  const dblIdx = s.indexOf('##');
+  if (dblIdx >= 0) {
+    const waitRaw = s.slice(0, dblIdx).trim();
+    const durRaw = s.slice(dblIdx + 2).trim();
+    const waitVal = Number(waitRaw);
+    const waitSec = Number.isFinite(waitVal) && waitVal >= 0 ? waitVal : defaultWait;
+    const durationSec = parseDurationSeconds(durRaw, safeBpm);
+    return { waitSec, durationSec };
+  }
+
+  // `#durSec` (default 1-beat wait + explicit seconds duration)
+  if (s.startsWith('#')) {
+    const v = Number(s.slice(1).trim());
+    return {
+      waitSec: defaultWait,
+      durationSec: Number.isFinite(v) && v >= 0 ? v : 0,
+    };
+  }
+
+  // `customBpm#div:cnt` (custom BPM governs both 1-beat wait and duration)
+  const singleIdx = s.indexOf('#');
+  if (singleIdx > 0) {
+    const customBpm = Number(s.slice(0, singleIdx).trim());
+    const rest = s.slice(singleIdx + 1).trim();
+    const effBpm = Number.isFinite(customBpm) && customBpm > 0 ? customBpm : safeBpm;
+    return {
+      waitSec: 60 / effBpm,
+      durationSec: parseDurationSeconds(rest, effBpm),
+    };
+  }
+
+  // Standard `div:cnt` (1-beat wait at chart BPM + beat-fraction duration)
+  return {
+    waitSec: defaultWait,
+    durationSec: parseDurationSeconds(s, safeBpm),
+  };
 }
 
 function parseHexToRgb(raw: string): [number, number, number] | null {
@@ -818,6 +869,110 @@ function parseNoteTokenIntoList(
   const isHold = mods.includes('h') && !hasSlidePath;
   const isStar = hasSlidePath || mods.includes('$');
   const holdDuration = isHold && firstBracket ? parseDurationSeconds(firstBracket, bpm) : 0;
+
+  if (hasSlidePath) {
+    const headPrefixM = trimmed.match(/^([1-8](?:[bxhf$!?@md]|~\[[^\]]*\])*)(.*)$/);
+    const headRaw = headPrefixM ? headPrefixM[1] : trimmed.slice(0, 1);
+    const slideTailRaw = headPrefixM ? headPrefixM[2] : trimmed.slice(1);
+    const pathRelIdx = headRaw.length;
+    const isHeadless = mods.includes('?') || mods.includes('!');
+
+    // 1. Star head (clickable separately from the slide body unless headless `?`/`!`)
+    if (!isHeadless) {
+      notes.push({
+        id: `note_${notes.length}`,
+        index: notes.length,
+        slotIndex,
+        rawText: headRaw,
+        displayLabel: `${isMine ? 'Mine' : 'Star'} · ${btn}${isDZone ? 'd' : ''}${isBreak ? 'b' : ''}`,
+        kind: 'star',
+        buttonLabel: isDZone ? `${btn}d` : btn,
+        charStart: absStart,
+        charEnd: absStart + pathRelIdx,
+        slotCharStart: slotStart,
+        slotCharEnd: slotEnd,
+        streamIndex,
+        judgeTime,
+        holdDuration: 0,
+        bpmAtJudge: bpm,
+        isBreak,
+        isEach: slotHasMultipleNotes,
+        isEx,
+        isMine,
+        isFake: false,
+        isDZone,
+      });
+    }
+
+    // 2. Slide body branch(es) separated by `*` (e.g. `1-5[1:1]` or `1-5[8:1]*-3[8:1]`)
+    const branches: Array<{ text: string; relStart: number; relEnd: number }> = [];
+    let bStart = 0;
+    let bDepth = 0;
+    for (let k = 0; k < slideTailRaw.length; k++) {
+      const c = slideTailRaw[k];
+      if (c === '[') bDepth++;
+      else if (c === ']' && bDepth > 0) bDepth--;
+      else if (c === '*' && bDepth === 0) {
+        if (k > bStart) {
+          branches.push({ text: slideTailRaw.slice(bStart, k), relStart: bStart, relEnd: k });
+        }
+        bStart = k + 1;
+      }
+    }
+    if (slideTailRaw.length > bStart) {
+      branches.push({
+        text: slideTailRaw.slice(bStart),
+        relStart: bStart,
+        relEnd: slideTailRaw.length,
+      });
+    }
+
+    branches.forEach((br, brIdx) => {
+      const cleanBr = br.text.replace(/~\[[^\]]*\]/g, '');
+      const bracketMatches = Array.from(cleanBr.matchAll(/\[([^\]]+)\]/g));
+      let waitSec = 60 / Math.max(1, bpm || 120);
+      let totalSlideDur = 0;
+      if (bracketMatches.length > 0) {
+        const firstTiming = parseSlideTiming(bracketMatches[0][1], bpm);
+        waitSec = firstTiming.waitSec;
+        totalSlideDur = firstTiming.durationSec;
+        for (let m = 1; m < bracketMatches.length; m++) {
+          totalSlideDur += parseSlideTiming(bracketMatches[m][1], bpm).durationSec;
+        }
+      }
+      const pathSummary = cleanBr.replace(/\[[^\]]*\]/g, '').replace(/[bxhf$!?@m]/g, '').slice(0, 8);
+      const slideIsBreak = /(?:^|\])b|b(?:\[|$)/.test(cleanBr);
+      const charStart =
+        isHeadless && brIdx === 0 ? absStart : absStart + pathRelIdx + br.relStart;
+      const charEnd = absStart + pathRelIdx + br.relEnd;
+
+      notes.push({
+        id: `note_${notes.length}`,
+        index: notes.length,
+        slotIndex,
+        rawText: br.text,
+        displayLabel: `Slide · ${btn}${pathSummary || '-'}`,
+        kind: 'slide',
+        buttonLabel: isDZone ? `${btn}d` : btn,
+        charStart,
+        charEnd,
+        slotCharStart: slotStart,
+        slotCharEnd: slotEnd,
+        streamIndex,
+        judgeTime,
+        holdDuration: totalSlideDur,
+        slideStartTime: judgeTime + waitSec,
+        bpmAtJudge: bpm,
+        isBreak: slideIsBreak,
+        isEach: slotHasMultipleNotes || branches.length > 1,
+        isEx,
+        isMine: false,
+        isFake: false,
+        isDZone,
+      });
+    });
+    return;
+  }
 
   const kind: MonitorNoteKind = isStar ? 'star' : isHold ? 'hold' : 'tap';
   const kindLabel = isMine
@@ -1367,14 +1522,19 @@ export function simulateMonitorNote(
 ): NoteSimulation {
   const isTouch =
     note.kind === 'touch' || note.kind === 'touchhold' || note.kind === 'blockarea';
+  const isSlide = note.kind === 'slide';
 
   // Priority chain matching NoteMonitor.cs: mine > break > each > type > global
   const targetPriority: string[] = [];
   if (note.isMine) targetPriority.push('mine');
   if (note.isBreak) targetPriority.push('break');
   if (note.isEach) targetPriority.push('each');
-  targetPriority.push(note.kind);
-  if (note.kind === 'star') targetPriority.push('tap');
+  if (isSlide) {
+    targetPriority.push('slidestar', 'slide');
+  } else {
+    targetPriority.push(note.kind);
+    if (note.kind === 'star') targetPriority.push('tap');
+  }
 
   const findProperty = (
     prop: ChartEffectEvent['property'],
@@ -1433,11 +1593,208 @@ export function simulateMonitorNote(
   const bounceDuration = bounceEv?.x ?? 0;
 
   const svEvents = chart.events.filter((e) => e.property === 'SV');
+  // In MajdataViewAlpha, Slide SV MUST explicitly target `slide` (untyped global `<SV*...>` does not drive Slide)
+  const effectiveSvEvents = isSlide
+    ? svEvents.filter((e) => e.noteType === 'slide')
+    : svEvents;
+  const svTargetPriority = isSlide ? ['slide'] : targetPriority;
   const { points: svCurve, modified: svModified } = buildScrollCurveForNote(
-    svEvents,
+    effectiveSvEvents,
     note.streamIndex,
-    targetPriority
+    svTargetPriority
   );
+
+  // Dedicated Slide progress simulator (MajdataViewAlpha normalized SV integral on [tStart, tEnd])
+  if (isSlide) {
+    const tStart = note.slideStartTime ?? note.judgeTime + 60 / Math.max(1, note.bpmAtJudge || 120);
+    const slideDur = Math.max(1e-4, note.holdDuration || 60 / Math.max(1, note.bpmAtJudge || 120));
+    const tEnd = tStart + slideDur;
+    const scrollStart = queryCumulativeScroll(svCurve, tStart);
+    const scrollEnd = queryCumulativeScroll(svCurve, tEnd);
+    const totalScroll = scrollEnd - scrollStart;
+    const windowStart = 0;
+    const windowEnd = Math.max(0, chart.totalDuration);
+
+    let hasSizeMod = false;
+    let hasAlphaMod = false;
+    let hasAngleMod = false;
+    let hasColorMod = false;
+
+    const evaluateSlideAt = (rawTime: number): MonitorFrameState => {
+      const now = Math.max(windowStart, Math.min(windowEnd, rawTime));
+      const destroyed = now > tEnd + EPSILON;
+      const currentSv = querySvMultiplier(svCurve, now);
+
+      let progress = 0;
+      let isSpawned = false;
+      let isBeyondDestroy = false;
+      let isBeyondOppositeJline = false;
+      let spawnScale = 1;
+      let visible = !destroyed;
+
+      if (destroyed) {
+        progress = 1;
+        spawnScale = 0;
+        isSpawned = false;
+        visible = false;
+      } else if (now < tStart - EPSILON) {
+        progress = 0;
+        const waitSpan = Math.max(0.04, tStart - note.judgeTime);
+        if (now < note.judgeTime - EPSILON) {
+          spawnScale = 0;
+          isSpawned = false;
+        } else {
+          spawnScale = Math.max(0.15, Math.min(1, (now - note.judgeTime) / waitSpan));
+          isSpawned = true;
+        }
+        visible = true;
+      } else {
+        const curScroll = queryCumulativeScroll(svCurve, now);
+        progress =
+          Math.abs(totalScroll) > 1e-7
+            ? (curScroll - scrollStart) / totalScroll
+            : (now - tStart) / slideDur;
+        isBeyondDestroy = progress > 1 + 1e-4;
+        isBeyondOppositeJline = progress < -1e-4;
+        isSpawned = !isBeyondDestroy && !isBeyondOppositeJline;
+        spawnScale = 1;
+        visible = true;
+      }
+
+      const propTime = Math.min(now, tEnd);
+      const evalPropScalar = (
+        ev: ChartEffectEvent | null,
+        fallback: number,
+        useY = false
+      ): number => {
+        if (!ev) return fallback;
+        if (ev.transition) {
+          const origin = ev.live ? ev.time : tStart;
+          return evalTransitionScalar(ev.transition, propTime - origin, useY);
+        }
+        return useY ? ev.y : ev.x;
+      };
+
+      const sizeEv = findProperty('SIZE', propTime, true);
+      const alphaEv = findProperty('ALPHA', propTime, true);
+      const angleEv = findProperty('ANGLE', propTime, true);
+      const colorEv = findProperty('COLOR', propTime, true);
+      if (sizeEv) hasSizeMod = true;
+      if (alphaEv) hasAlphaMod = true;
+      if (angleEv) hasAngleMod = true;
+      if (colorEv) hasColorMod = true;
+
+      const sizeX = Math.max(0.05, evalPropScalar(sizeEv, 1, false));
+      const sizeY = Math.max(0.05, evalPropScalar(sizeEv, 1, true));
+      const alpha = Math.max(0, Math.min(1, evalPropScalar(alphaEv, 1, false)));
+      const angle = evalPropScalar(angleEv, 0, false);
+
+      let colorHex: string | null = null;
+      if (colorEv) {
+        if (colorEv.transition) {
+          const origin = colorEv.live ? colorEv.time : tStart;
+          colorHex = `#${evalTransitionColor(colorEv.transition, propTime - origin)}`;
+        } else if (colorEv.colorHex) {
+          colorHex = `#${colorEv.colorHex}`;
+        }
+      }
+
+      return {
+        time: now,
+        timeToJudge: now - tEnd,
+        integratedRadius: progress,
+        displayRadius: progress,
+        tailRadius: null,
+        tailIsSpawned: false,
+        touchProgress: progress,
+        spawnScale,
+        isSpawned,
+        hasEverCrossedSpawn: now >= note.judgeTime - EPSILON,
+        isBeyondDestroy,
+        isBeyondOppositeJline,
+        visible,
+        judged: now >= tEnd - EPSILON,
+        destroyed,
+        currentSv,
+        velocity:
+          destroyed || now < tStart - EPSILON
+            ? 0
+            : Math.abs(totalScroll) > 1e-7
+            ? currentSv / totalScroll
+            : 1 / slideDur,
+        sizeX,
+        sizeY,
+        alpha,
+        angle,
+        colorHex,
+      };
+    };
+
+    const sampleSteps = 240;
+    const samples: MonitorFrameState[] = [];
+    let minP = 0;
+    let maxP = 1;
+    const aliveEnd = Math.min(windowEnd, tEnd);
+    const sampleSpan = Math.max(0, aliveEnd - windowStart);
+    for (let i = 0; i <= sampleSteps; i++) {
+      const t = windowStart + (sampleSpan * i) / sampleSteps;
+      const st = evaluateSlideAt(t);
+      samples.push(st);
+      if (!st.destroyed && Number.isFinite(st.integratedRadius)) {
+        if (st.integratedRadius < minP) minP = st.integratedRadius;
+        if (st.integratedRadius > maxP) maxP = st.integratedRadius;
+      }
+    }
+    for (let k = 0; k < svCurve.length; k++) {
+      const pt = svCurve[k];
+      if (pt.time < tStart || pt.time > aliveEnd) continue;
+      const p =
+        Math.abs(totalScroll) > 1e-7
+          ? (pt.cumulative - scrollStart) / totalScroll
+          : (pt.time - tStart) / slideDur;
+      if (Number.isFinite(p)) {
+        if (p < minP) minP = p;
+        if (p > maxP) maxP = p;
+      }
+    }
+
+    const minRadius = Math.min(-0.15, minP < -0.05 ? minP - 0.1 : -0.15);
+    const maxRadius = Math.max(1.15, maxP > 1.05 ? maxP + 0.1 : 1.15);
+
+    return {
+      note,
+      ringSpeed,
+      viewSpeed,
+      hsMultiplier: 1,
+      effectiveSpeed: 1,
+      appearRadius: 0,
+      spawnRadius: 0,
+      destroyRadius: 1,
+      spawnMode: 'Rewind',
+      bounceDuration: 0,
+      appearanceTime: tStart,
+      judgeTime: tEnd,
+      destroyTime: tEnd,
+      windowStart,
+      windowEnd,
+      endTime: windowEnd,
+      minRadius,
+      maxRadius,
+      hasCustomEffects: {
+        sv: svModified,
+        hs: false,
+        spawn: false,
+        destroy: false,
+        size: hasSizeMod,
+        alpha: hasAlphaMod,
+        angle: hasAngleMod,
+        color: hasColorMod,
+        bounce: false,
+      },
+      samples,
+      evaluateAt: evaluateSlideAt,
+    };
+  }
 
   const noteScroll = queryCumulativeScroll(svCurve, note.judgeTime);
   const tailScroll =
@@ -1895,8 +2252,11 @@ export interface AqPreviewEngine {
   appearRadius: number;
   spawnRadius: number;
   destroyRadius: number;
+  /** Reachable preview domain bounds (always >= [-5.4, +5.4]; expands when expandReachableBounds is true) */
+  domainMinR: number;
+  domainMaxR: number;
   /**
-   * Evaluate ONLY notes currently inside the visible playfield [-5.4, +5.4]
+   * Evaluate notes currently inside the active preview domain
    * (plus active hit flashes within 0.16s after judgeTime) in O(N) arithmetic ops.
    */
   getVisibleNotesAt: (playTime: number) => AqVisibleNoteFrame[];
@@ -1917,10 +2277,12 @@ function resolveSixteenSlotIndexFast(note: ParsedMonitorNote): number {
  */
 export function buildAqPreviewEngine(
   chart: ParsedMonitorChart,
-  ringSpeed = 7.5
+  ringSpeed = 7.5,
+  options?: { expandReachableBounds?: boolean }
 ): AqPreviewEngine {
   const defaultAppear = DEFAULT_SPAWN_RADIUS - SPAWN_SCALE_DISTANCE;
-  if (chart.notes.length === 0) {
+  const laneNotes = chart.notes.filter((n) => n.kind !== 'slide');
+  if (laneNotes.length === 0) {
     return {
       noteCount: 0,
       hasDZoneNotes: false,
@@ -1928,6 +2290,8 @@ export function buildAqPreviewEngine(
       appearRadius: defaultAppear,
       spawnRadius: DEFAULT_SPAWN_RADIUS,
       destroyRadius: DEFAULT_DESTROY_RADIUS,
+      domainMinR: -PLAYFIELD_VISIBLE_RADIUS,
+      domainMaxR: PLAYFIELD_VISIBLE_RADIUS,
       getVisibleNotesAt: () => [],
     };
   }
@@ -2006,10 +2370,10 @@ export function buildAqPreviewEngine(
 
   let hasDZoneNotes = false;
   let windowEnd = chart.totalDuration;
-  const prepared: AqPreparedNote[] = new Array(chart.notes.length);
+  const prepared: AqPreparedNote[] = new Array(laneNotes.length);
 
-  for (let i = 0; i < chart.notes.length; i++) {
-    const note = chart.notes[i];
+  for (let i = 0; i < laneNotes.length; i++) {
+    const note = laneNotes[i];
     const isTouch =
       note.kind === 'touch' || note.kind === 'touchhold' || note.kind === 'blockarea';
     if (
@@ -2074,9 +2438,54 @@ export function buildAqPreviewEngine(
   const refDir = getPathDirection(refSpawn, refDestroy);
   const refAppear = refSpawn - refDir * SPAWN_SCALE_DISTANCE;
 
+  let domainMinR = -PLAYFIELD_VISIBLE_RADIUS;
+  let domainMaxR = PLAYFIELD_VISIBLE_RADIUS;
+
+  // When requested (e.g. Spectrum Simulator), scan every note's SV breakpoints across its lifetime
+  // so outer reachable regions beyond [-5.4, +5.4] are opened for manual zoom/scroll (ONLY where notes actually reach).
+  if (options?.expandReachableBounds) {
+    let reachMin = Infinity;
+    let reachMax = -Infinity;
+    for (let i = 0; i < prepared.length; i++) {
+      const p = prepared[i];
+      if (p.isTouch) continue;
+      const svCurve = curves[p.curveIdx];
+      const checkTime = (t: number) => {
+        if (t < -EPSILON || t > p.destroyTime + EPSILON) return;
+        const curScroll = queryCumulativeScroll(svCurve, Math.max(0, t));
+        const headR =
+          t >= p.note.judgeTime - EPSILON
+            ? p.destroyRadius
+            : p.destroyRadius - p.dir * p.effectiveSpeed * (p.noteScroll - curScroll);
+        if (headR < reachMin) reachMin = headR;
+        if (headR > reachMax) reachMax = headR;
+        if (p.note.kind === 'hold' && p.note.holdDuration > 0) {
+          const tailR = p.destroyRadius - p.dir * p.effectiveSpeed * (p.tailScroll - curScroll);
+          if (tailR < reachMin) reachMin = tailR;
+          if (tailR > reachMax) reachMax = tailR;
+        }
+      };
+      checkTime(0);
+      checkTime(p.note.judgeTime);
+      checkTime(p.destroyTime);
+      for (let k = 0; k < svCurve.length; k++) {
+        const ptT = svCurve[k].time;
+        if (ptT > 0 && ptT < p.destroyTime) {
+          checkTime(ptT);
+        }
+      }
+    }
+    if (Number.isFinite(reachMin) && reachMin < -PLAYFIELD_VISIBLE_RADIUS) {
+      domainMinR = Math.min(-PLAYFIELD_VISIBLE_RADIUS, reachMin - 0.45);
+    }
+    if (Number.isFinite(reachMax) && reachMax > PLAYFIELD_VISIBLE_RADIUS) {
+      domainMaxR = Math.max(PLAYFIELD_VISIBLE_RADIUS, reachMax + 0.45);
+    }
+  }
+
   const VISIBLE_MARGIN = 0.45;
-  const visLo = -PLAYFIELD_VISIBLE_RADIUS - VISIBLE_MARGIN;
-  const visHi = PLAYFIELD_VISIBLE_RADIUS + VISIBLE_MARGIN;
+  const visLo = domainMinR - VISIBLE_MARGIN;
+  const visHi = domainMaxR + VISIBLE_MARGIN;
   const curveScrolls = new Float64Array(curves.length);
 
   const getVisibleNotesAt = (rawTime: number): AqVisibleNoteFrame[] => {
@@ -2189,6 +2598,8 @@ export function buildAqPreviewEngine(
     appearRadius: refAppear,
     spawnRadius: refSpawn,
     destroyRadius: refDestroy,
+    domainMinR,
+    domainMaxR,
     getVisibleNotesAt,
   };
 }

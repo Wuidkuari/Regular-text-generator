@@ -28,14 +28,17 @@ import {
 import { analyzeAlphaOutput } from './alphaSyntax';
 import { compileMathExpression, generateRandomSeed } from './mathExpr';
 import {
+  SvFuncSegment,
+  buildAnglevFlipEventsForSegments,
+  computeMinAbsFlippedAngle,
   emitSvFuncSegmentItems,
   fitCurveToAlphaSvFunctions,
 } from './quickSvFuncFitter';
 
 export type AppWorkspaceMode = 'template' | 'quick';
 export type QuickSubFeature = 'note_position' | 'aq_sv' | 'hold_spectrum' | 'chart_organize';
-export type QuickNoteTarget = 'tap' | 'hold' | 'star' | 'break' | 'each' | 'mine';
-export type QuickPositionMode = 'tap' | 'hold_tail';
+export type QuickNoteTarget = 'tap' | 'hold' | 'star' | 'slide' | 'break' | 'each' | 'mine';
+export type QuickPositionMode = 'tap' | 'hold_tail' | 'slide';
 
 export const QUICK_NOTE_TARGETS: ReadonlyArray<{
   id: QuickNoteTarget;
@@ -44,6 +47,7 @@ export const QUICK_NOTE_TARGETS: ReadonlyArray<{
   { id: 'tap', label: 'Tap' },
   { id: 'hold', label: 'Hold' },
   { id: 'star', label: 'Star' },
+  { id: 'slide', label: 'Slide' },
   { id: 'break', label: 'Break' },
   { id: 'each', label: 'Each' },
   { id: 'mine', label: 'Mine' },
@@ -52,7 +56,7 @@ export const QUICK_NOTE_TARGETS: ReadonlyArray<{
 export const QUICK_POS_VAR_ID = 'quick_pos';
 
 export interface QuickPositionConfig {
-  /** 'tap' = control tap arrival at end of duration; 'hold_tail' = place Hold at start and control its tail */
+  /** 'tap' = tap arrival; 'hold_tail' = Hold tail; 'slide' = normalized Slide progress (0~1) */
   positionMode: QuickPositionMode;
   bpm: number;
   div: number;
@@ -60,6 +64,10 @@ export interface QuickPositionConfig {
   useSvFunction: boolean;
   /** Max subdivision allowed when `useSvFunction` is enabled (shortest SV duration = maxFuncDiv:1) */
   maxFuncDiv: number;
+  /** Slide mode: emit `<ANGLEV*base>` on positive SV & 180°-flipped min-abs angle on negative SV */
+  flipAnglevOnNegSv: boolean;
+  /** Slide mode: base angle (deg) used when SV is positive */
+  flipAnglevBaseDeg: number;
   /** Duration expression: beat fraction like "1:1" / "2:1" or positive seconds like "1.5" */
   durationExpr: string;
   spawnRadius: number;
@@ -185,6 +193,8 @@ export function createDefaultQuickPositionConfig(): QuickPositionConfig {
     div: 64,
     useSvFunction: false,
     maxFuncDiv: 512,
+    flipAnglevOnNegSv: false,
+    flipAnglevBaseDeg: 0,
     durationExpr: '1:1',
     spawnRadius: DEFAULT_SPAWN_RADIUS,
     destroyRadius: DEFAULT_DESTROY_RADIUS,
@@ -302,6 +312,8 @@ export function buildQuickTestNotes(targets: QuickNoteTarget[]): string {
         return '1h[8:1]';
       case 'star':
         return '1$';
+      case 'slide':
+        return '1-5[8:1]';
       case 'break':
         return '1b';
       case 'each':
@@ -321,7 +333,10 @@ export function buildQuickTestNotes(targets: QuickNoteTarget[]): string {
     if (tg === 'tap') tokens.push(`${nextBtn()}`);
     else if (tg === 'hold') tokens.push(`${nextBtn()}h[8:1]`);
     else if (tg === 'star') tokens.push(`${nextBtn()}$`);
-    else if (tg === 'break') tokens.push(`${nextBtn()}b`);
+    else if (tg === 'slide') {
+      const b = nextBtn();
+      tokens.push(`${b}-${((b + 3) % 8) + 1}[8:1]`);
+    } else if (tg === 'break') tokens.push(`${nextBtn()}b`);
     else if (tg === 'mine') tokens.push(`${nextBtn()}m`);
     else if (tg === 'each') {
       tokens.push(`${nextBtn()}`);
@@ -373,6 +388,37 @@ function wrapSlots(
   return items.join('');
 }
 
+/** Format the leading `{4}1-5[...],` test Slide note for Slide position mode. */
+export function formatSlideHeaderNote(
+  durRes: QuickDurationResolution,
+  rawExpr: string,
+  bpm: number
+): string {
+  const cleaned = rawExpr.trim().replace(/：/g, ':');
+  if (durRes.inputKind === 'beat') {
+    return `{4}1-5[${cleaned}],`;
+  }
+  // Check if seconds duration matches a clean integer beat ratio den:num at this BPM
+  const wholeNotes = durRes.targetDurationSec / (240 / bpm);
+  const cleanDens = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64];
+  for (const den of cleanDens) {
+    const num = Math.round(wholeNotes * den);
+    if (num >= 1 && Math.abs(wholeNotes * den - num) < 1e-5) {
+      let a = den;
+      let b = num;
+      while (b !== 0) {
+        const t = a % b;
+        a = b;
+        b = t;
+      }
+      return `{4}1-5[${Math.round(den / a)}:${Math.round(num / a)}],`;
+    }
+  }
+  // Inexact seconds -> use `waitSec##durSec` (1 beat = 60/bpm matches the leading `{4},`)
+  const waitSec = 60 / bpm;
+  return `{4}1-5[${formatCleanNumber(waitSec)}##${formatCleanNumber(durRes.targetDurationSec)}],`;
+}
+
 export function generateQuickPositionResult(
   qcfg: QuickPositionConfig,
   baseRingSpeed = 7.5
@@ -380,6 +426,7 @@ export function generateQuickPositionResult(
   const bpm = Math.max(1, Number(qcfg.bpm) || 120);
   const useSvFunc = Boolean(qcfg.useSvFunction);
   const isHoldTail = qcfg.positionMode === 'hold_tail';
+  const isSlide = qcfg.positionMode === 'slide';
   const maxFuncDiv = Math.max(4, Math.min(4096, Math.round(Number(qcfg.maxFuncDiv) || 512)));
   const div = useSvFunc ? maxFuncDiv : Math.max(1, Math.round(Number(qcfg.div) || 16));
   const spawnR = Number.isFinite(qcfg.spawnRadius)
@@ -433,7 +480,7 @@ export function generateQuickPositionResult(
       formulaErrors[QUICK_POS_VAR_ID] = compiledExpr.error;
       return makeErrorResult(`位置曲线公式有误：${compiledExpr.error}`, Math.min(K + 1, 129));
     }
-    if (qcfg.alignFormulaEndToDestroy) {
+    if (!isSlide && qcfg.alignFormulaEndToDestroy) {
       try {
         const endVal = compiledExpr.evaluate({ t: 1 }, qcfg.randomSeed);
         if (!Number.isFinite(endVal)) {
@@ -452,7 +499,7 @@ export function generateQuickPositionResult(
 
   const easing = EASING_MAP[qcfg.channel.easingId] ?? EASINGS[0];
   const evalRadiusAt = (t: number): { rVal: number; raw: number } => {
-    if (t >= 1 - 1e-9) {
+    if (!isSlide && t >= 1 - 1e-9) {
       return {
         rVal: destroyR,
         raw: qcfg.mode === 'formula' ? destroyR : 1,
@@ -469,13 +516,14 @@ export function generateQuickPositionResult(
     const raw = qcfg.channel.useBezierEdit
       ? evaluatePiecewiseBezier(qcfg.channel.bezierAnchors, t)
       : easing.fn(t, qcfg.channel.power);
+    const endVal = isSlide ? qcfg.channel.rightValue : destroyR;
     return {
-      rVal: qcfg.channel.leftValue + (destroyR - qcfg.channel.leftValue) * raw,
+      rVal: qcfg.channel.leftValue + (endVal - qcfg.channel.leftValue) * raw,
       raw,
     };
   };
 
-  // Sample points for CurveCard display (capped to 128 points in SV-function mode for crisp performance)
+  // Sample points for CurveCard display (capped to 96 points in SV-function mode for crisp performance)
   const sampleSteps = useSvFunc ? Math.min(K, 96) : K;
   const samples: SamplePoint[] = [];
   for (let i = 0; i <= sampleSteps; i++) {
@@ -504,11 +552,13 @@ export function generateQuickPositionResult(
   };
 
   let prefixTags = '';
-  if (Math.abs(spawnR - DEFAULT_SPAWN_RADIUS) > 1e-4) {
-    prefixTags += emitCmd('SPAWN', formatCleanNumber(spawnR));
-  }
-  if (Math.abs(destroyR - DEFAULT_DESTROY_RADIUS) > 1e-4) {
-    prefixTags += emitCmd('DESTROY', formatCleanNumber(destroyR));
+  if (!isSlide) {
+    if (Math.abs(spawnR - DEFAULT_SPAWN_RADIUS) > 1e-4) {
+      prefixTags += emitCmd('SPAWN', formatCleanNumber(spawnR));
+    }
+    if (Math.abs(destroyR - DEFAULT_DESTROY_RADIUS) > 1e-4) {
+      prefixTags += emitCmd('DESTROY', formatCleanNumber(destroyR));
+    }
   }
 
   const buildHoldTailNote = (): string => {
@@ -524,7 +574,166 @@ export function generateQuickPositionResult(
   let svCountLabel: string;
   let outputText: string;
 
-  if (useSvFunc) {
+  if (isSlide) {
+    const slideHeaderNote = formatSlideHeaderNote(durRes, qcfg.durationExpr, bpm);
+    const flipEnabled = Boolean(qcfg.flipAnglevOnNegSv);
+    const baseAngleDeg = Number.isFinite(qcfg.flipAnglevBaseDeg) ? qcfg.flipAnglevBaseDeg : 0;
+
+    if (useSvFunc) {
+      const p0 = samples[0]?.valMap[QUICK_POS_VAR_ID] ?? 0;
+      const p1 = samples[samples.length - 1]?.valMap[QUICK_POS_VAR_ID] ?? 1;
+      const allSegments: SvFuncSegment[] = [];
+      const innerStart = Math.abs(p0) > 1e-4 && K >= 3 ? 1 : 0;
+      const innerEnd = Math.abs(p1 - 1) > 1e-4 && K - innerStart >= 2 ? K - 1 : K;
+
+      if (innerStart === 1) {
+        allSegments.push({
+          startTick: 0,
+          endTick: 1,
+          v0: p0 * K,
+          v1: p0 * K,
+          funcName: 'const',
+          durDen: maxFuncDiv,
+          durNum: 1,
+        });
+      }
+
+      const innerTicks = innerEnd - innerStart;
+      if (innerTicks >= 1) {
+        let fitted: ReturnType<typeof fitCurveToAlphaSvFunctions>;
+        try {
+          fitted = fitCurveToAlphaSvFunctions({
+            evalR: (uInner) => {
+              if (uInner <= 1e-9) return innerStart === 0 ? 0 : p0;
+              if (uInner >= 1 - 1e-9) return innerEnd === K ? 1 : p1;
+              return evalRadiusAt((innerStart + uInner * innerTicks) / K).rVal;
+            },
+            totalTicks: innerTicks,
+            maxFuncDiv,
+            totalDurSec: durRes.actualDurationSec * (innerTicks / K),
+            dirVEff: 1 / durRes.actualDurationSec,
+            precision,
+            tolerance: 0.006,
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'SV 函数拟合失败';
+          formulaErrors[QUICK_POS_VAR_ID] = msg;
+          return makeErrorResult(`位置曲线公式计算失败：${msg}`, sampleSteps + 1);
+        }
+        for (const seg of fitted.segments) {
+          allSegments.push({
+            ...seg,
+            startTick: seg.startTick + innerStart,
+            endTick: seg.endTick + innerStart,
+          });
+        }
+      }
+
+      if (innerEnd === K - 1) {
+        allSegments.push({
+          startTick: K - 1,
+          endTick: K,
+          v0: (1 - p1) * K,
+          v1: (1 - p1) * K,
+          funcName: 'const',
+          durDen: maxFuncDiv,
+          durNum: 1,
+        });
+      }
+
+      const extraTagsAtTick = flipEnabled
+        ? buildAnglevFlipEventsForSegments(allSegments, baseAngleDeg, precision)
+        : undefined;
+
+      items = emitSvFuncSegmentItems({
+        segments: allSegments,
+        maxFuncDiv,
+        precision,
+        emitSvTag: (valExpr) => emitCmd('SV', valExpr),
+        leadingPrefix: '',
+        extraTagsAtTick,
+      });
+      svCountLabel = `${allSegments.length}段SV函数 (≤{${maxFuncDiv}})`;
+
+      const body = wrapSlots(
+        items,
+        qcfg.wrapMode,
+        qcfg.wrapItemsPerLine,
+        qcfg.wrapMaxCharsPerLine,
+        qcfg.wrapPreserveItems
+      );
+      outputText = `(${formatCleanNumber(bpm)})\n${slideHeaderNote}\n${body}`;
+    } else {
+      // Discrete normalized Slide SV solver: integral S_total = D so progress(t) = S(t) / S_total = P(t)
+      const effSlots =
+        durRes.inexact && durRes.exactSlots > 0.5 && durRes.exactSlots < K
+          ? durRes.exactSlots
+          : K;
+      const weights: number[] = new Array(K);
+      for (let k = 0; k < K; k++) {
+        if (k < K - 1) {
+          weights[k] = 1 / effSlots;
+        } else {
+          weights[k] = Math.max(0.05 / effSlots, (effSlots - (K - 1)) / effSlots);
+        }
+      }
+
+      const targetP: number[] = new Array(K + 1);
+      targetP[0] = 0;
+      for (let k = 1; k < K; k++) {
+        const t = Math.min(1, k / effSlots);
+        try {
+          targetP[k] = evalRadiusAt(t).rVal;
+        } catch {
+          targetP[k] = samples[k]?.valMap[QUICK_POS_VAR_ID] ?? t;
+        }
+      }
+      targetP[K] = 1;
+
+      const svStrs: string[] = new Array(K);
+      const svNums: number[] = new Array(K);
+      let simP = 0;
+      for (let k = 0; k < K; k++) {
+        const nextTarget = k === K - 1 ? 1 : targetP[k + 1];
+        const rawSv = (nextTarget - simP) / weights[k];
+        const svStr = formatNumericValue(rawSv, precision);
+        const qSv = Number(svStr);
+        const usedSv = Number.isFinite(qSv) ? qSv : rawSv;
+        svStrs[k] = svStr;
+        svNums[k] = usedSv;
+        simP += usedSv * weights[k];
+      }
+
+      const posAnglev = `<ANGLEV*${formatCleanNumber(baseAngleDeg)}>`;
+      const negAnglev = `<ANGLEV*${formatCleanNumber(computeMinAbsFlippedAngle(baseAngleDeg))}>`;
+      let lastSign: -1 | 0 | 1 = 0;
+
+      items = [];
+      for (let k = 0; k < K; k++) {
+        let anglevStr = '';
+        if (flipEnabled) {
+          if (svNums[k] > 1e-7 && lastSign !== 1) {
+            anglevStr = posAnglev;
+            lastSign = 1;
+          } else if (svNums[k] < -1e-7 && lastSign !== -1) {
+            anglevStr = negAnglev;
+            lastSign = -1;
+          }
+        }
+        items.push(`${anglevStr}${emitCmd('SV', svStrs[k])},`);
+      }
+      svCountLabel = `${K}项SV`;
+
+      const body = wrapSlots(
+        items,
+        qcfg.wrapMode,
+        qcfg.wrapItemsPerLine,
+        qcfg.wrapMaxCharsPerLine,
+        qcfg.wrapPreserveItems
+      );
+      outputText = `(${formatCleanNumber(bpm)})\n${slideHeaderNote}\n{${div}}${body}`;
+    }
+  } else if (useSvFunc) {
     let fitted: ReturnType<typeof fitCurveToAlphaSvFunctions>;
     try {
       fitted = fitCurveToAlphaSvFunctions({
@@ -614,6 +823,14 @@ export function generateQuickPositionResult(
   }
 
   const alphaOutputReport = analyzeAlphaOutput(outputText);
+  if (isSlide && !targets.includes('slide')) {
+    alphaOutputReport.issues.unshift({
+      severity: 'warning',
+      code: 'syntax',
+      message: 'Slide 模式的 SV 必须包含 slide 类型指定才会生效，当前未勾选 Slide',
+    });
+    alphaOutputReport.hasWarnings = true;
+  }
   if (durRes.inexact) {
     alphaOutputReport.issues.unshift({
       severity: 'warning',
@@ -642,7 +859,7 @@ export function generateQuickPositionResult(
     precision,
     charCount: outputText.length,
     validations: [
-      { label: `${isHoldTail ? 'Hold尾判' : 'Tap'} · ${durRes.actualBeatLabel} (${durRes.actualDurationSec.toFixed(2)}s)`, passed: true },
+      { label: `${isSlide ? 'Slide' : isHoldTail ? 'Hold尾判' : 'Tap'} · ${durRes.actualBeatLabel} (${durRes.actualDurationSec.toFixed(2)}s)`, passed: true },
       { label: `曲线: ${curveSummary}`, passed: true },
       { label: `对象: ${targetSummary} · ${svCountLabel}`, passed: true },
     ],

@@ -70,7 +70,11 @@ export interface DecodedAudioState {
   waveformPeaks: number[];
 }
 
+export type SpectrumNoteMode = 'hold' | 'tap';
+
 export interface HoldSpectrumConfig {
+  /** Output note type: 'hold' (Hold at slot 0, control tail) or 'tap' (SV prefix, Tap at stream end) */
+  noteMode: SpectrumNoteMode;
   bpm: number;
   div: number;
   precision: number;
@@ -78,6 +82,10 @@ export interface HoldSpectrumConfig {
   enabledLanes: SpectrumLaneId[];
   startFreqHz: number;
   endFreqHz: number;
+  /** False = uniform linear frequency mapping; True = logarithmic frequency mapping across 16 lanes */
+  logFreqMapping: boolean;
+  /** True = rescale each lane independently so its reachable peak hits maxHeight exactly */
+  normalizePerLane: boolean;
   /** Lane receiving the lowest frequency band (band 0) */
   startLane: SpectrumLaneId;
   /** False = clockwise around ring; True = counter-clockwise */
@@ -122,12 +130,15 @@ export type HoldSpectrumGenerationResult = GenerationResult & {
 
 export function createDefaultHoldSpectrumConfig(): HoldSpectrumConfig {
   return {
+    noteMode: 'hold',
     bpm: 120,
     div: 16,
     precision: 2,
     enabledLanes: [...SPECTRUM_MAIN_LANES],
     startFreqHz: 60,
     endFreqHz: 8000,
+    logFreqMapping: false,
+    normalizePerLane: false,
     startLane: '1d',
     reverseDirection: false,
     segmentStartSec: 0,
@@ -159,6 +170,7 @@ export function areHoldSpectrumConfigsEqual(
   hsB = 7.5
 ): boolean {
   if (Math.abs(hsA - hsB) > 1e-6) return false;
+  if (a.noteMode !== b.noteMode) return false;
   if (Math.abs(a.bpm - b.bpm) > 1e-6) return false;
   if (Math.round(a.div) !== Math.round(b.div)) return false;
   if (Math.round(a.precision) !== Math.round(b.precision)) return false;
@@ -168,6 +180,8 @@ export function areHoldSpectrumConfigsEqual(
   }
   if (Math.abs(a.startFreqHz - b.startFreqHz) > 1e-4) return false;
   if (Math.abs(a.endFreqHz - b.endFreqHz) > 1e-4) return false;
+  if (a.logFreqMapping !== b.logFreqMapping) return false;
+  if (a.normalizePerLane !== b.normalizePerLane) return false;
   if (a.startLane !== b.startLane) return false;
   if (a.reverseDirection !== b.reverseDirection) return false;
   if (Math.abs(a.segmentStartSec - b.segmentStartSec) > 1e-4) return false;
@@ -371,6 +385,7 @@ function computeFftBandEnergies(
   centerSec: number,
   startFreqHz: number,
   endFreqHz: number,
+  logFreqMapping: boolean,
   re: Float32Array,
   im: Float32Array,
   out16: Float32Array
@@ -415,26 +430,43 @@ function computeFftBandEnergies(
 
   const binHz = sampleRate / FFT_SIZE;
   const maxBin = (FFT_SIZE >> 1) - 1;
-  const freqSpan = Math.max(16, endFreqHz - startFreqHz);
+  const safeLoHz = Math.max(1, startFreqHz);
+  const safeHiHz = Math.max(safeLoHz + 16, endFreqHz);
+  const freqSpan = safeHiHz - safeLoHz;
+  const logSpan = Math.log(safeHiHz / safeLoHz);
   const normScale = 2 / FFT_SIZE;
 
   for (let b = 0; b < 16; b++) {
-    const fLo = startFreqHz + (b / 16) * freqSpan;
-    const fHi = startFreqHz + ((b + 1) / 16) * freqSpan;
+    const fLo = logFreqMapping
+      ? safeLoHz * Math.exp((b / 16) * logSpan)
+      : safeLoHz + (b / 16) * freqSpan;
+    const fHi = logFreqMapping
+      ? safeLoHz * Math.exp(((b + 1) / 16) * logSpan)
+      : safeLoHz + ((b + 1) / 16) * freqSpan;
     let binLo = Math.floor(fLo / binHz);
     let binHi = Math.ceil(fHi / binHz);
     binLo = Math.max(1, Math.min(maxBin, binLo));
     binHi = Math.max(binLo, Math.min(maxBin, binHi));
 
-    let sumSq = 0;
-    let cnt = 0;
-    for (let bin = binLo; bin <= binHi; bin++) {
-      const rr = re[bin] * normScale;
-      const ii = im[bin] * normScale;
-      sumSq += rr * rr + ii * ii;
-      cnt++;
+    if (binHi === binLo) {
+      const fMid = logFreqMapping ? Math.sqrt(fLo * fHi) : (fLo + fHi) * 0.5;
+      const exactBin = Math.max(1, Math.min(maxBin - 1, fMid / binHz));
+      const b0 = Math.floor(exactBin);
+      const frac = exactBin - b0;
+      const m0 = Math.hypot(re[b0] * normScale, im[b0] * normScale);
+      const m1 = Math.hypot(re[b0 + 1] * normScale, im[b0 + 1] * normScale);
+      out16[b] = m0 + (m1 - m0) * frac;
+    } else {
+      let sumSq = 0;
+      let cnt = 0;
+      for (let bin = binLo; bin <= binHi; bin++) {
+        const rr = re[bin] * normScale;
+        const ii = im[bin] * normScale;
+        sumSq += rr * rr + ii * ii;
+        cnt++;
+      }
+      out16[b] = cnt > 0 ? Math.sqrt(sumSq / cnt) : 0;
     }
-    out16[b] = cnt > 0 ? Math.sqrt(sumSq / cnt) : 0;
   }
 }
 
@@ -694,7 +726,7 @@ export function generateHoldSpectrumChart(
   });
 
   if (!audio || audio.monoPcm.length === 0 || audio.durationSec <= 0) {
-    return emptyError('请先上传音频文件以生成 Hold 模拟频谱');
+    return emptyError('请先上传音频文件以生成频谱模拟谱面');
   }
 
   const bpm = Math.max(1, Number.isFinite(config.bpm) ? config.bpm : 120);
@@ -766,6 +798,7 @@ export function generateHoldSpectrumChart(
         tBase,
         startFreqHz,
         endFreqHz,
+        config.logFreqMapping,
         re,
         im,
         acc
@@ -780,6 +813,7 @@ export function generateHoldSpectrumChart(
           tBase + offsets[s],
           startFreqHz,
           endFreqHz,
+          config.logFreqMapping,
           re,
           im,
           tmp16
@@ -826,6 +860,7 @@ export function generateHoldSpectrumChart(
   const fadeInSec = fadeInRes.seconds;
   const fadeOutSec = fadeOutRes.seconds;
   const normBands: Float32Array[] = new Array(slotCount);
+  const perBandPeak = new Float64Array(16);
   for (let k = 0; k < slotCount; k++) {
     const relT = k * dt;
     const inGain = fadeInSec > 1e-6 ? Math.min(1, relT / fadeInSec) : 1;
@@ -836,12 +871,28 @@ export function generateHoldSpectrumChart(
     const src = smoothedBands[k];
     for (let b = 0; b < 16; b++) {
       const lin = Math.max(0, Math.min(1, src[b] / globalMax));
-      out[b] = lin > 0 ? Math.pow(lin, 0.72) * env : 0;
+      const val = lin > 0 ? Math.pow(lin, 0.72) * env : 0;
+      out[b] = val;
+      if (val > perBandPeak[b]) perBandPeak[b] = val;
     }
     normBands[k] = out;
   }
 
-  // 4. Solve Hold-tail SV per enabled lane and format `@* ... *@` note streams
+  // Optional: unify max height across all lanes so every active lane reaches maxHeight exactly
+  if (config.normalizePerLane) {
+    for (let b = 0; b < 16; b++) {
+      const peak = perBandPeak[b];
+      if (peak > 1e-6 && peak < 1 - 1e-6) {
+        const scale = 1 / peak;
+        for (let k = 0; k < slotCount; k++) {
+          normBands[k][b] = Math.min(1, normBands[k][b] * scale);
+        }
+      }
+    }
+  }
+
+  // 4. Solve SV per enabled lane and format `@* ... *@` note streams (Hold mode vs Tap mode)
+  const isTapMode = config.noteMode === 'tap';
   const destroyR = DEFAULT_DESTROY_RADIUS;
   const maxH = Number.isFinite(config.maxHeight) ? config.maxHeight : DEFAULT_SPAWN_RADIUS;
   const vEff = toViewNoteSpeed(baseRingSpeed);
@@ -859,7 +910,7 @@ export function generateHoldSpectrumChart(
     }
     targetR[slotCount] = destroyR;
 
-    // Backward quantization error diffusion so the Hold tail hits every target accurately
+    // Backward quantization error diffusion so the note (Hold tail or Tap head) hits every target accurately
     const svValues = new Array<string>(slotCount);
     let simNextR = destroyR;
     for (let k = slotCount - 1; k >= 0; k--) {
@@ -878,10 +929,18 @@ export function generateHoldSpectrumChart(
       prevSvStr = svStr;
       if (k === 0) {
         // Initial effects are inserted AFTER `{div}` per spec
-        parts.push(`{${div}}${initFx}${svTag}${lane}h[${actualBeatLabel}],`);
+        if (isTapMode) {
+          parts.push(`{${div}}${initFx}${svTag},`);
+        } else {
+          parts.push(`{${div}}${initFx}${svTag}${lane}h[${actualBeatLabel}],`);
+        }
       } else {
         parts.push(`${svTag},`);
       }
+    }
+    if (isTapMode) {
+      // Tap mode: place the Tap note at the very end of the note stream, controlled by preceding SVs
+      parts.push(`${lane},`);
     }
 
     const bodyText = wrapSpectrumSlotItems(parts, config);

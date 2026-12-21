@@ -93,11 +93,13 @@ type CompactRgbVar =
   | [CompactRgbAxis, CompactRgbAxis, CompactRgbAxis, 0 | 1, CompactRgbGradient, 1 | 2 | 3];
 
 interface CompactQuickDelta {
-  pm?: 1;
+  pm?: 1 | 2;
   b?: number;
   d?: number;
   uf?: 1;
   mfd?: number;
+  fa?: 1;
+  fad?: number;
   u?: string;
   sp?: number;
   ds?: number;
@@ -157,12 +159,15 @@ interface CompactOrganizeDelta {
 }
 
 interface CompactSpectrumDelta {
+  nm?: 1;
   b?: number;
   d?: number;
   p?: number;
   lm?: number;
   fs?: number;
   fe?: number;
+  lg?: 1;
+  nl?: 1;
   sl?: string;
   rv?: 1;
   ss?: number;
@@ -429,10 +434,15 @@ function encodeQuickDelta(q: QuickPositionConfig): CompactQuickDelta | undefined
   const def = createDefaultQuickPositionConfig();
   const d: CompactQuickDelta = {};
   if (q.positionMode === 'hold_tail') d.pm = 1;
+  else if (q.positionMode === 'slide') d.pm = 2;
   if (Math.abs(q.bpm - def.bpm) > 1e-6) d.b = round4(q.bpm);
   if (Math.round(q.div) !== def.div) d.d = Math.round(q.div);
   if (q.useSvFunction) d.uf = 1;
   if (Math.round(q.maxFuncDiv) !== def.maxFuncDiv) d.mfd = Math.round(q.maxFuncDiv);
+  if (q.flipAnglevOnNegSv) d.fa = 1;
+  if (q.flipAnglevOnNegSv && Math.abs(q.flipAnglevBaseDeg - def.flipAnglevBaseDeg) > 1e-6) {
+    d.fad = round4(q.flipAnglevBaseDeg);
+  }
   const normDur = q.durationExpr.trim().replace(/：/g, ':');
   if (normDur !== def.durationExpr) d.u = normDur;
   if (Math.abs(q.spawnRadius - def.spawnRadius) > 1e-6) d.sp = round4(q.spawnRadius);
@@ -473,8 +483,9 @@ function decodeQuickDelta(raw: unknown): QuickPositionConfig {
       ? Math.max(-4.8, Math.min(4.8, d.ds))
       : base.destroyRadius;
   const decodedCh = d.ch ? decodeChannel(d.ch, base.channel) : base.channel;
+  const positionMode = d.pm === 2 ? 'slide' : d.pm === 1 ? 'hold_tail' : 'tap';
   return {
-    positionMode: d.pm === 1 ? 'hold_tail' : 'tap',
+    positionMode,
     bpm,
     div,
     useSvFunction: d.uf === 1,
@@ -482,13 +493,16 @@ function decodeQuickDelta(raw: unknown): QuickPositionConfig {
       typeof d.mfd === 'number' && Number.isFinite(d.mfd) && d.mfd >= 8
         ? Math.max(8, Math.min(8192, Math.round(d.mfd)))
         : base.maxFuncDiv,
+    flipAnglevOnNegSv: d.fa === 1,
+    flipAnglevBaseDeg:
+      typeof d.fad === 'number' && Number.isFinite(d.fad) ? d.fad : base.flipAnglevBaseDeg,
     durationExpr,
     spawnRadius,
     destroyRadius,
     invertYAxis: d.iy === 1,
     targets: typeof d.tg === 'number' ? decodeTargetsMask(d.tg) : [],
     mode: d.m === 1 ? 'formula' : 'curve',
-    channel: { ...decodedCh, rightValue: destroyRadius },
+    channel: positionMode === 'slide' ? decodedCh : { ...decodedCh, rightValue: destroyRadius },
     formula: typeof d.f === 'string' ? d.f : base.formula,
     alignFormulaEndToDestroy: d.ae === 1,
     precision:
@@ -671,6 +685,7 @@ function decodeSpectrumLanesMask(mask: number): SpectrumLaneId[] {
 function encodeSpectrumDelta(sp: HoldSpectrumConfig): CompactSpectrumDelta | undefined {
   const def = createDefaultHoldSpectrumConfig();
   const d: CompactSpectrumDelta = {};
+  if (sp.noteMode === 'tap') d.nm = 1;
   if (Math.abs(sp.bpm - def.bpm) > 1e-6) d.b = round4(sp.bpm);
   if (Math.round(sp.div) !== def.div) d.d = Math.round(sp.div);
   if (Math.round(sp.precision) !== def.precision) d.p = Math.round(sp.precision);
@@ -678,6 +693,8 @@ function encodeSpectrumDelta(sp: HoldSpectrumConfig): CompactSpectrumDelta | und
   if (mask !== encodeSpectrumLanesMask(def.enabledLanes)) d.lm = mask;
   if (Math.round(sp.startFreqHz) !== def.startFreqHz) d.fs = Math.round(sp.startFreqHz);
   if (Math.round(sp.endFreqHz) !== def.endFreqHz) d.fe = Math.round(sp.endFreqHz);
+  if (sp.logFreqMapping) d.lg = 1;
+  if (sp.normalizePerLane) d.nl = 1;
   if (sp.startLane !== def.startLane) d.sl = sp.startLane;
   if (sp.reverseDirection) d.rv = 1;
   if (Math.abs(sp.segmentStartSec - def.segmentStartSec) > 1e-4) d.ss = round4(sp.segmentStartSec);
@@ -709,6 +726,7 @@ function decodeSpectrumDelta(raw: unknown): HoldSpectrumConfig {
     initialEffects = '';
   }
   return {
+    noteMode: d.nm === 1 ? 'tap' : 'hold',
     bpm: typeof d.b === 'number' && Number.isFinite(d.b) && d.b >= 1 ? d.b : base.bpm,
     div:
       typeof d.d === 'number' && Number.isFinite(d.d) && d.d >= 1
@@ -727,6 +745,8 @@ function decodeSpectrumDelta(raw: unknown): HoldSpectrumConfig {
       typeof d.fe === 'number' && Number.isFinite(d.fe)
         ? Math.max(20, Math.min(22050, Math.round(d.fe)))
         : base.endFreqHz,
+    logFreqMapping: d.lg === 1,
+    normalizePerLane: d.nl === 1,
     startLane: validStart,
     reverseDirection: d.rv === 1,
     segmentStartSec:

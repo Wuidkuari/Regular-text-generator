@@ -76,6 +76,8 @@ function describeQuickChips(q: QuickPositionConfig): Array<{ label: string; cls:
   );
   if (q.positionMode === 'hold_tail') {
     chips.push({ label: 'Hold 尾判', cls: 'hist-var-rgb' });
+  } else if (q.positionMode === 'slide') {
+    chips.push({ label: 'Slide 模式', cls: 'hist-var-rgb' });
   }
   chips.push({
     label: q.useSvFunction
@@ -83,16 +85,25 @@ function describeQuickChips(q: QuickPositionConfig): Array<{ label: string; cls:
       : `BPM ${q.bpm} · {${q.div}} · ${dur.ok ? dur.actualBeatLabel : q.durationExpr}`,
     cls: 'hist-var-x',
   });
-  chips.push({
-    label: `SPAWN ${q.spawnRadius} → DEST ${q.destroyRadius}`,
-    cls: 'hist-var-x',
-  });
+  if (q.positionMode === 'slide') {
+    if (q.flipAnglevOnNegSv) {
+      chips.push({ label: `ANGLEV翻转 ${q.flipAnglevBaseDeg}°`, cls: 'hist-var-rgb' });
+    }
+  } else {
+    chips.push({
+      label: `SPAWN ${q.spawnRadius} → DEST ${q.destroyRadius}`,
+      cls: 'hist-var-x',
+    });
+  }
   chips.push({
     label: q.targets.length === 0 ? '对象: 全局' : `对象: ${q.targets.join('+')}`,
     cls: 'hist-var-rgb',
   });
   if (q.mode === 'formula') {
-    chips.push({ label: `r = ${q.formula.trim() || '—'}`, cls: 'hist-var-x' });
+    chips.push({
+      label: `${q.positionMode === 'slide' ? 'p' : 'r'} = ${q.formula.trim() || '—'}`,
+      cls: 'hist-var-x',
+    });
   } else {
     const e = EASING_MAP[q.channel.easingId] ?? EASINGS[0];
     const shape = q.channel.useBezierEdit
@@ -453,18 +464,22 @@ const HistoryCardInner: React.FC<HistoryCardProps> = ({
                     : isSpectrum && item.spectrumConfig
                     ? [
                         {
+                          label: item.spectrumConfig.noteMode === 'tap' ? 'Tap 模式' : 'Hold 模式',
+                          cls: 'chip-rgb',
+                        },
+                        {
                           label: `BPM ${item.spectrumConfig.bpm} · {${item.spectrumConfig.div}}`,
                           cls: 'chip-x',
                         },
                         {
-                          label: `${item.spectrumConfig.startFreqHz}~${item.spectrumConfig.endFreqHz}Hz`,
+                          label: `${item.spectrumConfig.startFreqHz}~${item.spectrumConfig.endFreqHz}Hz${item.spectrumConfig.logFreqMapping ? '·对数' : ''}`,
                           cls: 'chip-y',
                         },
                         {
                           label: `${item.spectrumConfig.startLane}→${getEndLaneForStart(
                             item.spectrumConfig.startLane,
                             item.spectrumConfig.reverseDirection
-                          )} · ${item.spectrumConfig.enabledLanes.length}轨`,
+                          )} · ${item.spectrumConfig.enabledLanes.length}轨${item.spectrumConfig.normalizePerLane ? '·统一高度' : ''}`,
                           cls: 'chip-rgb',
                         },
                       ]
@@ -541,7 +556,7 @@ const HistoryCardInner: React.FC<HistoryCardProps> = ({
                         </div>
                       ) : isSpectrum && item.spectrumConfig ? (
                         <div className="history-detail-stats">
-                          <span>Hold 模拟频谱</span>
+                          <span>频谱模拟</span>
                           <span>流速 {item.baseRingSpeed ?? 7.5}</span>
                           <span>最大高度 {item.spectrumConfig.maxHeight}</span>
                           <span>{item.charCount} 字</span>

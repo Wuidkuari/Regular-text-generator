@@ -23,6 +23,8 @@ export interface SvFuncSegment {
 
 interface TransitionBasis {
   name: string;
+  /** Easing curve f(u) with f(0)=0, f(1)=1 */
+  f: (u: number) => number;
   /** Antiderivative F(u) = integral_0^u f(s) ds for f(0)=0, f(1)=1 */
   F: (u: number) => number;
   /** Mean value M = F(1) */
@@ -32,29 +34,150 @@ interface TransitionBasis {
 }
 
 const TRANSITION_BASES: TransitionBasis[] = [
-  { name: 'linear', F: (u) => 0.5 * u * u, M: 0.5, bias: 0 },
-  { name: 'sineinout', F: (u) => 0.5 * u - Math.sin(Math.PI * u) / (2 * Math.PI), M: 0.5, bias: 0.002 },
-  { name: 'smoothstep', F: (u) => u * u * u - 0.5 * u * u * u * u, M: 0.5, bias: 0.0025 },
-  { name: 'easein', F: (u) => (u * u * u) / 3, M: 1 / 3, bias: 0.003 },
+  { name: 'linear', f: (u) => u, F: (u) => 0.5 * u * u, M: 0.5, bias: 0 },
+  {
+    name: 'sineinout',
+    f: (u) => 0.5 * (1 - Math.cos(Math.PI * u)),
+    F: (u) => 0.5 * u - Math.sin(Math.PI * u) / (2 * Math.PI),
+    M: 0.5,
+    bias: 0.002,
+  },
+  {
+    name: 'smoothstep',
+    f: (u) => u * u * (3 - 2 * u),
+    F: (u) => u * u * u - 0.5 * u * u * u * u,
+    M: 0.5,
+    bias: 0.0025,
+  },
+  { name: 'easein', f: (u) => u * u, F: (u) => (u * u * u) / 3, M: 1 / 3, bias: 0.003 },
   {
     name: 'easeout',
+    f: (u) => 1 - (1 - u) * (1 - u),
     F: (u) => u - (1 - Math.pow(1 - u, 3)) / 3,
     M: 2 / 3,
     bias: 0.003,
   },
   {
     name: 'sinein',
+    f: (u) => 1 - Math.cos((Math.PI * u) / 2),
     F: (u) => u - (2 / Math.PI) * Math.sin((Math.PI * u) / 2),
     M: 1 - 2 / Math.PI,
     bias: 0.0035,
   },
   {
     name: 'sineout',
+    f: (u) => Math.sin((Math.PI * u) / 2),
     F: (u) => (2 / Math.PI) * (1 - Math.cos((Math.PI * u) / 2)),
     M: 2 / Math.PI,
     bias: 0.0035,
   },
 ];
+
+const BASIS_BY_NAME: Record<string, TransitionBasis> = Object.fromEntries(
+  TRANSITION_BASES.map((b) => [b.name, b])
+);
+
+/**
+ * Compute the 180°-rotated angle with the smallest absolute value (in (-180, 180]).
+ * E.g. 30 -> -150, -30 -> 150, 120 -> -60, 0 -> 180, 180 -> 0.
+ */
+export function computeMinAbsFlippedAngle(baseDeg: number): number {
+  const finite = Number.isFinite(baseDeg) ? baseDeg : 0;
+  let flipped = (((finite + 180) % 360) + 540) % 360 - 180;
+  if (Math.abs(flipped) < 1e-7) return 0;
+  if (Math.abs(flipped + 180) < 1e-7) return 180;
+  return Math.round(flipped * 10000) / 10000;
+}
+
+/**
+ * Solve v(u) = v0 + (v1 - v0) * f(u) = 0 for u in (0, 1) when v0 and v1 have opposite signs.
+ */
+export function solveSvFuncZeroCrossingU(
+  funcName: string,
+  v0: number,
+  v1: number
+): number | null {
+  if (!(v0 * v1 < 0)) return null;
+  const basis = BASIS_BY_NAME[funcName];
+  if (!basis) return -v0 / (v1 - v0);
+  const targetF = -v0 / (v1 - v0);
+  if (targetF <= 0 || targetF >= 1) return null;
+  let lo = 0;
+  let hi = 1;
+  for (let iter = 0; iter < 24; iter++) {
+    const mid = 0.5 * (lo + hi);
+    if (basis.f(mid) < targetF) lo = mid;
+    else hi = mid;
+  }
+  return 0.5 * (lo + hi);
+}
+
+function formatAngleToken(deg: number): string {
+  const rounded = Math.round(deg * 10000) / 10000;
+  return String(Object.is(rounded, -0) || Math.abs(rounded) < 1e-7 ? 0 : rounded);
+}
+
+/**
+ * Compute `<ANGLEV*...>` insertion map keyed by integer tick across SV-function segments.
+ * Emits base angle on switch to positive SV (including initial positive SV) and min-abs
+ * 180°-flipped angle on switch to negative SV (including interior zero-crossings).
+ */
+export function buildAnglevFlipEventsForSegments(
+  segments: SvFuncSegment[],
+  baseDeg: number,
+  precision: number
+): Map<number, string> {
+  const out = new Map<number, string>();
+  const posTag = `<ANGLEV*${formatAngleToken(baseDeg)}>`;
+  const negTag = `<ANGLEV*${formatAngleToken(computeMinAbsFlippedAngle(baseDeg))}>`;
+  const eps = 1e-7;
+  let lastSign: -1 | 0 | 1 = 0;
+
+  for (const seg of segments) {
+    const segTicks = seg.endTick - seg.startTick;
+    if (segTicks <= 0) continue;
+
+    // Use quantized values matching what will actually be emitted
+    const q0 = Number(formatNumericValue(seg.v0, precision));
+    const q1 = Number(formatNumericValue(seg.v1, precision));
+    const v0 = Number.isFinite(q0) ? q0 : seg.v0;
+    const v1 = seg.funcName === 'const' ? v0 : Number.isFinite(q1) ? q1 : seg.v1;
+
+    const s0: -1 | 0 | 1 = Math.abs(v0) > eps ? (v0 > 0 ? 1 : -1) : 0;
+    const s1: -1 | 0 | 1 = Math.abs(v1) > eps ? (v1 > 0 ? 1 : -1) : 0;
+
+    if (s0 !== 0) {
+      if (s0 !== lastSign) {
+        out.set(seg.startTick, s0 > 0 ? posTag : negTag);
+        lastSign = s0;
+      }
+      if (seg.funcName !== 'const' && s1 !== 0 && s1 !== s0) {
+        const uZero = solveSvFuncZeroCrossingU(seg.funcName, v0, v1);
+        if (uZero !== null) {
+          if (segTicks >= 2) {
+            const zeroTick = Math.max(
+              seg.startTick + 1,
+              Math.min(seg.endTick - 1, Math.round(seg.startTick + uZero * segTicks))
+            );
+            out.set(zeroTick, s1 > 0 ? posTag : negTag);
+            lastSign = s1;
+          } else if (uZero < 0.5) {
+            out.set(seg.startTick, s1 > 0 ? posTag : negTag);
+            lastSign = s1;
+          }
+        }
+      }
+    } else if (s1 !== 0) {
+      // Starts at 0 and moves immediately into s1
+      if (s1 !== lastSign) {
+        out.set(seg.startTick, s1 > 0 ? posTag : negTag);
+        lastSign = s1;
+      }
+    }
+  }
+
+  return out;
+}
 
 function gcdInt(a: number, b: number): number {
   let x = Math.abs(Math.round(a));
@@ -306,9 +429,35 @@ export function fitCurveToAlphaSvFunctions(params: {
   };
 }
 
+function decomposeTicksToDivs(ticks: number, maxFuncDiv: number): number[] {
+  const g = gcdInt(ticks, maxFuncDiv);
+  const wNum = ticks / g;
+  const wDen = maxFuncDiv / g;
+
+  const avail: Array<{ unit: number; div: number }> = [{ unit: 1, div: wDen }];
+  let d = wDen;
+  let u = 1;
+  while (d % 2 === 0 && d > 1) {
+    d /= 2;
+    u *= 2;
+    avail.push({ unit: u, div: d });
+  }
+  const pieces: number[] = [];
+  let rem = wNum;
+  for (let k = avail.length - 1; k >= 0 && rem > 0; k--) {
+    while (rem >= avail[k].unit) {
+      pieces.push(avail[k].div);
+      rem -= avail[k].unit;
+    }
+  }
+  return pieces;
+}
+
 /**
  * Emit Simai comma items for fitted SV function segments, decomposing each segment's tick span
  * cleanly into compact `{div}` tokens (`div <= maxFuncDiv`).
+ * Supports optional `extraTagsAtTick` (e.g. `<ANGLEV*...>`) which splits tick spans at interior
+ * event ticks without re-emitting `<SV*(...)>`.
  */
 export function emitSvFuncSegmentItems(params: {
   segments: SvFuncSegment[];
@@ -317,8 +466,17 @@ export function emitSvFuncSegmentItems(params: {
   emitSvTag: (valExpr: string) => string;
   leadingPrefix: string;
   leadingNoteOnSlot0?: string;
+  extraTagsAtTick?: Map<number, string>;
 }): string[] {
-  const { segments, maxFuncDiv, precision, emitSvTag, leadingPrefix, leadingNoteOnSlot0 } = params;
+  const {
+    segments,
+    maxFuncDiv,
+    precision,
+    emitSvTag,
+    leadingPrefix,
+    leadingNoteOnSlot0,
+    extraTagsAtTick,
+  } = params;
   const items: string[] = [];
   let lastDiv: number | null = null;
   let isFirstItem = true;
@@ -335,37 +493,38 @@ export function emitSvFuncSegmentItems(params: {
         : `(${v0Str},${v1Str},${seg.durDen}:${seg.durNum},${seg.funcName})`;
     const svTag = emitSvTag(svExpr);
 
-    // Decompose `segTicks / maxFuncDiv` into compact power-of-2 `{div}` pieces (all <= maxFuncDiv)
-    const g = gcdInt(segTicks, maxFuncDiv);
-    const wNum = segTicks / g;
-    const wDen = maxFuncDiv / g;
-
-    const avail: Array<{ unit: number; div: number }> = [{ unit: 1, div: wDen }];
-    let d = wDen;
-    let u = 1;
-    while (d % 2 === 0 && d > 1) {
-      d /= 2;
-      u *= 2;
-      avail.push({ unit: u, div: d });
-    }
-    const pieces: number[] = [];
-    let rem = wNum;
-    for (let k = avail.length - 1; k >= 0 && rem > 0; k--) {
-      while (rem >= avail[k].unit) {
-        pieces.push(avail[k].div);
-        rem -= avail[k].unit;
+    // Collect interior cut points where extra tags (like ANGLEV flips) must be emitted
+    const cutTicks: number[] = [seg.startTick];
+    if (extraTagsAtTick && extraTagsAtTick.size > 0) {
+      const inner: number[] = [];
+      for (const t of extraTagsAtTick.keys()) {
+        if (t > seg.startTick && t < seg.endTick) inner.push(t);
       }
+      inner.sort((a, b) => a - b);
+      for (const t of inner) cutTicks.push(t);
     }
+    cutTicks.push(seg.endTick);
 
-    for (let p = 0; p < pieces.length; p++) {
-      const dv = pieces[p];
-      const divStr = lastDiv !== dv ? `{${dv}}` : '';
-      lastDiv = dv;
-      const headPrefix = isFirstItem ? leadingPrefix : '';
-      const tagStr = p === 0 ? svTag : '';
-      const noteStr = isFirstItem && leadingNoteOnSlot0 ? leadingNoteOnSlot0 : '';
-      items.push(`${divStr}${headPrefix}${tagStr}${noteStr},`);
-      isFirstItem = false;
+    for (let c = 0; c < cutTicks.length - 1; c++) {
+      const subStart = cutTicks[c];
+      const subEnd = cutTicks[c + 1];
+      const subTicks = subEnd - subStart;
+      if (subTicks <= 0) continue;
+
+      const pieces = decomposeTicksToDivs(subTicks, maxFuncDiv);
+      const extraTagHere = extraTagsAtTick?.get(subStart) ?? '';
+
+      for (let p = 0; p < pieces.length; p++) {
+        const dv = pieces[p];
+        const divStr = lastDiv !== dv ? `{${dv}}` : '';
+        lastDiv = dv;
+        const headPrefix = isFirstItem ? leadingPrefix : '';
+        const tagStr = c === 0 && p === 0 ? svTag : '';
+        const extraStr = p === 0 ? extraTagHere : '';
+        const noteStr = isFirstItem && leadingNoteOnSlot0 ? leadingNoteOnSlot0 : '';
+        items.push(`${divStr}${headPrefix}${extraStr}${tagStr}${noteStr},`);
+        isFirstItem = false;
+      }
     }
   }
 

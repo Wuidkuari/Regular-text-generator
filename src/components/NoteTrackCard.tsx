@@ -50,7 +50,7 @@ function getDefaultNoteColor(note: ParsedMonitorNote): string {
   if (note.isMine) return '#94a3b8';
   if (note.isBreak) return '#fb923c';
   if (note.isEach) return '#facc15';
-  if (note.kind === 'star') return '#38e8ff';
+  if (note.kind === 'star' || note.kind === 'slide') return '#38e8ff';
   if (note.kind === 'touch' || note.kind === 'touchhold') return '#38bdf8';
   if (note.kind === 'blockarea') return '#a78bfa';
   return '#f472b6';
@@ -204,15 +204,16 @@ const NoteTrackCardInner: React.FC<NoteTrackCardProps> = ({
       appR: number,
       spR: number,
       dsR: number,
-      viewH: number
+      viewH: number,
+      isSlide = false
     ) => {
       const pad = 24;
       const baseTrackH = Math.max(120, viewH - pad * 2);
       const totalSpan = Math.max(1e-3, simMaxR - simMinR);
-      const focusLo = Math.min(appR, spR, dsR);
-      const focusHi = Math.max(appR, spR, dsR);
-      const focusSpan = Math.max(0.5, focusHi - focusLo);
-      const margin = Math.max(0.45, focusSpan * 0.12);
+      const focusLo = isSlide ? 0 : Math.min(appR, spR, dsR);
+      const focusHi = isSlide ? 1 : Math.max(appR, spR, dsR);
+      const focusSpan = Math.max(isSlide ? 1 : 0.5, focusHi - focusLo);
+      const margin = isSlide ? 0.14 : Math.max(0.45, focusSpan * 0.12);
       const targetLo = Math.max(simMinR, focusLo - margin);
       const targetHi = Math.min(simMaxR, focusHi + margin);
       const targetSpan = Math.max(1e-3, targetHi - targetLo);
@@ -262,7 +263,8 @@ const NoteTrackCardInner: React.FC<NoteTrackCardProps> = ({
         sim.appearRadius,
         sim.spawnRadius,
         sim.destroyRadius,
-        stageSize.h
+        stageSize.h,
+        sim.note.kind === 'slide'
       );
       setTrackZoom(v.zoom);
       setTrackScrollTop(v.scroll);
@@ -276,7 +278,8 @@ const NoteTrackCardInner: React.FC<NoteTrackCardProps> = ({
           sim.appearRadius,
           sim.spawnRadius,
           sim.destroyRadius,
-          stageSize.h
+          stageSize.h,
+          sim.note.kind === 'slide'
         );
         setTrackZoom(v.zoom);
         setTrackScrollTop(v.scroll);
@@ -475,14 +478,25 @@ const NoteTrackCardInner: React.FC<NoteTrackCardProps> = ({
     scrubToClientX(e.clientX);
   };
 
-  const handleTogglePlay = () => {
+  const handleTogglePlay = useCallback(() => {
     if (!sim || sim.windowEnd <= sim.windowStart + 1e-6) return;
     playTap();
     if (!isPlaying && playTime >= sim.windowEnd - 1e-4) {
       setPlayTime(sim.windowStart);
     }
     setIsPlaying((p) => !p);
-  };
+  }, [sim, isPlaying, playTime]);
+
+  useEffect(() => {
+    const onSpaceToggle = (ev: Event) => {
+      if (ev.defaultPrevented) return;
+      if (!sim || sim.windowEnd <= sim.windowStart + 1e-6) return;
+      ev.preventDefault();
+      handleTogglePlay();
+    };
+    window.addEventListener('rtg:space-toggle-play', onSpaceToggle);
+    return () => window.removeEventListener('rtg:space-toggle-play', onSpaceToggle);
+  }, [sim, handleTogglePlay]);
 
   const handleRestart = () => {
     if (!sim) return;
@@ -517,6 +531,7 @@ const NoteTrackCardInner: React.FC<NoteTrackCardProps> = ({
         sim.note.kind === 'touchhold' ||
         sim.note.kind === 'blockarea')
   );
+  const isSlideNote = Boolean(sim && sim.note.kind === 'slide');
 
   const defaultAppearR = DEFAULT_SPAWN_RADIUS - SPAWN_SCALE_DISTANCE; // -1.275
   const minR = sim ? sim.minRadius : -PLAYFIELD_VISIBLE_RADIUS - 0.5;
@@ -602,6 +617,11 @@ const NoteTrackCardInner: React.FC<NoteTrackCardProps> = ({
       : '#f472b6';
 
   const noteY = frame && !isTouchNote ? rToY(frame.displayRadius) : cx;
+  const isSlideOutOfBounds = Boolean(
+    isSlideNote && frame && !frame.destroyed && (frame.displayRadius < -1e-4 || frame.displayRadius > 1 + 1e-4)
+  );
+  const clampedSlideStarY =
+    isSlideNote && frame ? rToY(clamp(frame.displayRadius, 0, 1)) : noteY;
   const tailY =
     frame && !isTouchNote && frame.tailRadius !== null ? rToY(frame.tailRadius) : null;
 
@@ -610,9 +630,16 @@ const NoteTrackCardInner: React.FC<NoteTrackCardProps> = ({
   const visualScaleY = frame ? clamp(frame.sizeY, 0.14, 2.8) : 1;
 
   // Dashed outside solid zone: fade across [APPEAR, SPAWN] before SPAWN, or faded dashed beyond DESTROY / opposite JLINE
-  const isOutBeyond = Boolean(frame && (frame.isBeyondDestroy || frame.isBeyondOppositeJline));
+  // (In Slide mode, the slidestar itself clamps to [0, 1] and stays solid once started, while out-of-bounds motion is shown by the virtual light dot)
+  const isOutBeyond = Boolean(
+    !isSlideNote && frame && (frame.isBeyondDestroy || frame.isBeyondOppositeJline)
+  );
   const noteFadeFactor = frame
-    ? frame.isSpawned
+    ? isSlideNote
+      ? frame.hasEverCrossedSpawn
+        ? 1
+        : 0.32
+      : frame.isSpawned
       ? 1
       : isOutBeyond
       ? 0.42
@@ -622,10 +649,12 @@ const NoteTrackCardInner: React.FC<NoteTrackCardProps> = ({
     frame && !frame.destroyed ? clamp(frame.alpha * noteFadeFactor, 0.06, 1) : 0;
 
   const preSpawnDash =
-    frame && !frame.isSpawned
+    frame && !isSlideNote && !frame.isSpawned
       ? isOutBeyond
         ? '3.5 3.5'
         : `${(3.2 + 6.3 * frame.spawnScale).toFixed(1)} ${(4.0 - 3.2 * frame.spawnScale).toFixed(1)}`
+      : isSlideNote && frame && !frame.hasEverCrossedSpawn
+      ? '3.5 3.5'
       : undefined;
 
   const ringStrokeDash = selectedNote?.isFake
@@ -856,6 +885,89 @@ const NoteTrackCardInner: React.FC<NoteTrackCardProps> = ({
 
               {/* 3-Layer Harmonized Region Highlights (clipped strictly inside lane corridor) */}
               <g clipPath="url(#clipNoteLaneInner)">
+                {selectedNote && isSlideNote ? (
+                  (() => {
+                    const y0 = rToY(0);
+                    const y1 = rToY(1);
+                    const sTop = clamp(Math.min(y0, y1), 0, svgH);
+                    const sBot = clamp(Math.max(y0, y1), 0, svgH);
+                    const chevrons: Array<{ y: number; passed: boolean }> = [];
+                    const stepPx = 20;
+                    const firstIdx = Math.max(0, Math.floor((Math.max(y0, 0) - y0) / stepPx));
+                    const lastIdx = Math.ceil((Math.min(y1, svgH) - y0) / stepPx);
+                    const starBoundaryY = frame && !frame.destroyed ? clampedSlideStarY : y0;
+                    for (let idx = firstIdx; idx <= lastIdx; idx++) {
+                      const cy = y0 + idx * stepPx + 10;
+                      if (cy >= y0 + 6 && cy <= y1 - 6 && cy >= -16 && cy <= svgH + 16) {
+                        chevrons.push({
+                          y: cy,
+                          passed: Boolean(
+                            frame && !frame.destroyed && frame.hasEverCrossedSpawn && cy < starBoundaryY - 2
+                          ),
+                        });
+                      }
+                    }
+                    const halfChev = Math.max(13, laneW * 0.42);
+                    const chevThick = 7.4;
+                    const tipDrop = 9.2;
+                    const slideTrackColor = selectedNote.isBreak
+                      ? '#fb923c'
+                      : selectedNote.isEach
+                      ? '#facc15'
+                      : '#38e8ff';
+                    const slideStrokeHi = selectedNote.isBreak
+                      ? '#fed7aa'
+                      : selectedNote.isEach
+                      ? '#fef08a'
+                      : '#a5f3fc';
+                    return sBot > sTop + 0.5 ? (
+                      <g>
+                        {/* Soft luminous Slide corridor wash */}
+                        <rect
+                          x={cx - laneW / 2 + 1}
+                          y={sTop}
+                          width={laneW - 2}
+                          height={sBot - sTop}
+                          fill={
+                            selectedNote.isBreak
+                              ? 'rgba(251, 146, 60, 0.09)'
+                              : selectedNote.isEach
+                              ? 'rgba(250, 204, 21, 0.085)'
+                              : 'rgba(56, 232, 255, 0.085)'
+                          }
+                        />
+                        {/* Authentic maimai-style bold filled chevron arrowheads pointing HEAD (0) -> TAIL (1) */}
+                        {chevrons.map((ch, idx) => {
+                          const topWingY = ch.y - tipDrop * 0.5 - chevThick * 0.5;
+                          const topNotchY = ch.y + tipDrop * 0.5 - chevThick * 0.5;
+                          const botTipY = ch.y + tipDrop * 0.5 + chevThick * 0.5;
+                          const botWingY = ch.y - tipDrop * 0.5 + chevThick * 0.5;
+                          const pts = [
+                            `${(cx - halfChev).toFixed(1)},${topWingY.toFixed(1)}`,
+                            `${cx.toFixed(1)},${topNotchY.toFixed(1)}`,
+                            `${(cx + halfChev).toFixed(1)},${topWingY.toFixed(1)}`,
+                            `${(cx + halfChev).toFixed(1)},${botWingY.toFixed(1)}`,
+                            `${cx.toFixed(1)},${botTipY.toFixed(1)}`,
+                            `${(cx - halfChev).toFixed(1)},${botWingY.toFixed(1)}`,
+                          ].join(' ');
+                          return (
+                            <polygon
+                              key={`chev-${idx}`}
+                              points={pts}
+                              fill={slideTrackColor}
+                              fillOpacity={ch.passed ? 0.07 : 0.36}
+                              stroke={slideStrokeHi}
+                              strokeWidth={ch.passed ? '0.8' : '1.3'}
+                              strokeOpacity={ch.passed ? 0.14 : 0.78}
+                              strokeLinejoin="round"
+                            />
+                          );
+                        })}
+                      </g>
+                    ) : null;
+                  })()
+                ) : (
+                  <>
                 {selectedNote && screenZoneH > 0.5 && (() => {
                   const top = clamp(screenZoneTop, 0, svgH);
                   const bot = clamp(screenZoneBottom, 0, svgH);
@@ -931,6 +1043,8 @@ const NoteTrackCardInner: React.FC<NoteTrackCardProps> = ({
                     </g>
                   ) : null;
                 })()}
+                  </>
+                )}
               </g>
 
               {/* Vertical center axis rail */}
@@ -957,8 +1071,72 @@ const NoteTrackCardInner: React.FC<NoteTrackCardProps> = ({
                 />
               )}
 
-              {/* APPEAR / SPAWN / DESTROY reference lines (hidden when no note is selected) */}
-              {selectedNote && (
+              {/* Reference lines: Slide HEAD (0) & TAIL (1), or radial APPEAR / SPAWN / JLINE / DESTROY */}
+              {selectedNote && isSlideNote && (() => {
+                const headY = rToY(0);
+                const endY = rToY(1);
+                const slideLbls = resolveMarkerLabelYs(
+                  [
+                    { key: 'head', lineY: headY },
+                    { key: 'tail', lineY: endY },
+                  ],
+                  14,
+                  svgH - 6,
+                  14
+                );
+                return (
+                  <>
+                    <g className="track-marker-spawn">
+                      <line
+                        x1={6}
+                        y1={headY}
+                        x2={svgW - 6}
+                        y2={headY}
+                        stroke="#38e8ff"
+                        strokeWidth="1.6"
+                        strokeDasharray="4 3"
+                        opacity="0.92"
+                      />
+                      <circle cx={cx - laneW / 2} cy={headY} r="2.8" fill="#38e8ff" />
+                      <circle cx={cx + laneW / 2} cy={headY} r="2.8" fill="#38e8ff" />
+                      <text x={7} y={slideLbls.head} className="track-marker-label spawn">
+                        HEAD
+                      </text>
+                      <text x={svgW - 7} y={slideLbls.head} textAnchor="end" className="track-marker-val spawn">
+                        0
+                      </text>
+                    </g>
+                    <g className="track-marker-destroy">
+                      <line
+                        x1={6}
+                        y1={endY}
+                        x2={svgW - 6}
+                        y2={endY}
+                        stroke="#f472b6"
+                        strokeWidth="2"
+                        filter="url(#destroyGlow)"
+                      />
+                      <polygon
+                        points={`${cx - laneW / 2 - 4},${endY} ${cx - laneW / 2},${endY - 3.5} ${cx - laneW / 2 + 4},${endY} ${cx - laneW / 2},${endY + 3.5}`}
+                        fill="#f472b6"
+                      />
+                      <polygon
+                        points={`${cx + laneW / 2 - 4},${endY} ${cx + laneW / 2},${endY - 3.5} ${cx + laneW / 2 + 4},${endY} ${cx + laneW / 2},${endY + 3.5}`}
+                        fill="#f472b6"
+                      />
+                      <text x={7} y={slideLbls.tail} className="track-marker-label destroy">
+                        TAIL
+                      </text>
+                      <text x={svgW - 7} y={slideLbls.tail} textAnchor="end" className="track-marker-val destroy">
+                        1
+                      </text>
+                    </g>
+                  </>
+                );
+              })()}
+
+              {/* APPEAR / SPAWN / DESTROY reference lines (hidden when no note is selected or in Slide mode) */}
+              {selectedNote && !isSlideNote && (
                 <>
                   {/* APPEAR Reference Line (Start of fade/scale-in before SPAWN) */}
               <g className="track-marker-appear">
@@ -1148,8 +1326,8 @@ const NoteTrackCardInner: React.FC<NoteTrackCardProps> = ({
                 </>
               )}
 
-              {/* Head & Hold-Tail Judgement Hit Halos at DESTROY */}
-              {headHitFlash > 0 && (
+              {/* Head & Hold-Tail Judgement Hit Halos at DESTROY (radial notes only; Slides vanish cleanly without a circle) */}
+              {!isSlideNote && headHitFlash > 0 && (
                 <circle
                   cx={cx}
                   cy={destroyY}
@@ -1160,7 +1338,7 @@ const NoteTrackCardInner: React.FC<NoteTrackCardProps> = ({
                   opacity={headHitFlash * 0.88}
                 />
               )}
-              {tailHitFlash > 0 && (
+              {!isSlideNote && tailHitFlash > 0 && (
                 <circle
                   cx={cx}
                   cy={destroyY}
@@ -1172,17 +1350,60 @@ const NoteTrackCardInner: React.FC<NoteTrackCardProps> = ({
                 />
               )}
 
-              {/* Motion Ghost Trail */}
-              {motionTrail.map((pt, idx) => (
-                <circle
-                  key={`trail-${idx}`}
-                  cx={cx}
-                  cy={rToY(pt.radius)}
-                  r={Math.max(3, baseNoteR * 0.52 * (1 - idx * 0.12))}
-                  fill={noteColor}
-                  opacity={pt.opacity}
-                />
-              ))}
+              {/* Motion Ghost Trail (radial notes; for Slide only renders subtle sparks when virtual dot is out of [0, 1]) */}
+              {(!isSlideNote || isSlideOutOfBounds) &&
+                motionTrail.map((pt, idx) => (
+                  <circle
+                    key={`trail-${idx}`}
+                    cx={cx}
+                    cy={rToY(pt.radius)}
+                    r={
+                      isSlideNote
+                        ? Math.max(1.8, 3.6 * (1 - idx * 0.15))
+                        : Math.max(3, baseNoteR * 0.52 * (1 - idx * 0.12))
+                    }
+                    fill={isSlideNote ? '#e0f2fe' : noteColor}
+                    opacity={isSlideNote ? pt.opacity * 1.15 : pt.opacity}
+                  />
+                ))}
+
+              {/* Slide Out-of-Bounds Virtual Path Tether & Glowing Light Dot (while slidestar stays clamped at HEAD 0 / TAIL 1) */}
+              {isSlideNote && isSlideOutOfBounds && frame && !frame.destroyed && (
+                <g className="slide-virtual-dot-group">
+                  <line
+                    x1={cx}
+                    y1={clampedSlideStarY}
+                    x2={cx}
+                    y2={noteY}
+                    stroke={noteColor}
+                    strokeWidth="1.5"
+                    strokeDasharray="3 3"
+                    opacity="0.58"
+                  />
+                  <circle
+                    cx={cx}
+                    cy={noteY}
+                    r="10"
+                    fill={noteColor}
+                    opacity="0.22"
+                  />
+                  <circle
+                    cx={cx}
+                    cy={noteY}
+                    r="5.5"
+                    fill={noteColor}
+                    opacity="0.65"
+                    filter="url(#noteGlow)"
+                  />
+                  <circle
+                    cx={cx}
+                    cy={noteY}
+                    r="2.6"
+                    fill="#ffffff"
+                    opacity="0.96"
+                  />
+                </g>
+              )}
 
               {/* Authentic Hexagonal Hold Note: regular hexagon when zero-duration, solid strictly inside solid zone */}
               {selectedNote &&
@@ -1276,12 +1497,12 @@ const NoteTrackCardInner: React.FC<NoteTrackCardProps> = ({
                   );
                 })()}
 
-              {/* Animated Ring Note Glyph (Tap / Break / Star / Mine; solid inside [SPAWN, DESTROY], dashed outside) */}
+              {/* Animated Ring Note Glyph (Tap / Break / Star / Slide / Mine; Slide star clamps to [0, 1] matching View) */}
               {selectedNote && selectedNote.kind !== 'hold' && frame && !frame.destroyed && (
                 <g
-                  transform={`translate(${cx.toFixed(2)}, ${noteY.toFixed(2)}) rotate(${frame.angle.toFixed(1)}) scale(${visualScaleX.toFixed(3)}, ${visualScaleY.toFixed(3)})`}
+                  transform={`translate(${cx.toFixed(2)}, ${(isSlideNote ? clampedSlideStarY : noteY).toFixed(2)}) rotate(${frame.angle.toFixed(1)}) scale(${visualScaleX.toFixed(3)}, ${visualScaleY.toFixed(3)})`}
                   opacity={visualOpacity}
-                  filter={frame.isSpawned ? 'url(#noteGlow)' : undefined}
+                  filter={frame.isSpawned || (isSlideNote && frame.hasEverCrossedSpawn) ? 'url(#noteGlow)' : undefined}
                 >
                   {/* Ex outer aura */}
                   {selectedNote.isEx && (
@@ -1297,11 +1518,11 @@ const NoteTrackCardInner: React.FC<NoteTrackCardProps> = ({
                     />
                   )}
 
-                  {selectedNote.kind === 'star' ? (
+                  {selectedNote.kind === 'star' || selectedNote.kind === 'slide' ? (
                     <>
                       <polygon
-                        points={buildStarPoints(0, 0, baseNoteR + 2, baseNoteR * 0.48)}
-                        fill={frame.isSpawned ? 'rgba(11, 17, 32, 0.85)' : 'rgba(11, 17, 32, 0.45)'}
+                        points={buildStarPoints(0, 0, baseNoteR + 2.5, baseNoteR * 0.48)}
+                        fill={frame.isSpawned ? 'rgba(11, 17, 32, 0.85)' : 'rgba(11, 17, 32, 0.42)'}
                         stroke={noteColor}
                         strokeWidth="2.4"
                         strokeDasharray={ringStrokeDash}
@@ -1450,8 +1671,11 @@ const NoteTrackCardInner: React.FC<NoteTrackCardProps> = ({
               : `0.00s / ${parsedChart.totalDuration.toFixed(2)}s`}
           </span>
           {sim && (
-            <span className="note-time-judge" title="选中音符的判定时刻">
-              判定 {sim.judgeTime.toFixed(2)}s
+            <span
+              className="note-time-judge"
+              title={isSlideNote ? 'Slide 结束时刻' : '选中音符的判定时刻'}
+            >
+              {isSlideNote ? '结束' : '判定'} {sim.judgeTime.toFixed(2)}s
             </span>
           )}
         </div>
@@ -1557,7 +1781,7 @@ const NoteTrackCardInner: React.FC<NoteTrackCardProps> = ({
       {/* Live Telemetry Footer */}
       <div className="note-telemetry-grid">
         <div className="note-tele-cell">
-          <span className="note-tele-label">半径 r</span>
+          <span className="note-tele-label">{isSlideNote ? '进度 p' : '半径 r'}</span>
           <span className="note-tele-val">
             {!frame || frame.destroyed
               ? '—'

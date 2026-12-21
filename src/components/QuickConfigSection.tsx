@@ -77,6 +77,7 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
   onGenerate,
 }) => {
   const ch = quickConfig.channel;
+  const isSlide = quickConfig.positionMode === 'slide';
   const easing = EASING_MAP[ch.easingId] ?? EASINGS[0];
   const formulaErr = formulaErrors[QUICK_POS_VAR_ID];
   const isGlobalTarget = quickConfig.targets.length === 0;
@@ -134,6 +135,39 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
     onQuickChange({ targets: toggleQuickTarget(quickConfig.targets, clicked) });
   };
 
+  const handleSwitchPositionMode = (nextMode: 'tap' | 'hold_tail' | 'slide') => {
+    if (quickConfig.positionMode === nextMode) return;
+    playToggle(nextMode !== 'tap');
+    const wasSlide = quickConfig.positionMode === 'slide';
+    const defRadialFormula = `${quickConfig.spawnRadius} + (${quickConfig.destroyRadius} - ${quickConfig.spawnRadius}) * t`;
+    if (nextMode === 'slide' && !wasSlide) {
+      const nextPatch: Partial<QuickPositionConfig> = {
+        positionMode: 'slide',
+        targets: ['slide'],
+      };
+      if (quickConfig.formula.trim() === defRadialFormula || quickConfig.formula.includes('1.225')) {
+        nextPatch.formula = 't';
+      }
+      onQuickChange(nextPatch);
+      onQuickChannelChange({ leftValue: 0, rightValue: 1 });
+    } else if (nextMode !== 'slide' && wasSlide) {
+      const nextPatch: Partial<QuickPositionConfig> = { positionMode: nextMode };
+      if (quickConfig.targets.length === 1 && quickConfig.targets[0] === 'slide') {
+        nextPatch.targets = [];
+      }
+      if (quickConfig.formula.trim() === 't') {
+        nextPatch.formula = defRadialFormula;
+      }
+      onQuickChange(nextPatch);
+      onQuickChannelChange({
+        leftValue: quickConfig.spawnRadius,
+        rightValue: quickConfig.destroyRadius,
+      });
+    } else {
+      onQuickChange({ positionMode: nextMode });
+    }
+  };
+
   return (
     <>
       {/* Sub-feature Selector Bar: peer tools under 写谱妙妙工具 */}
@@ -175,7 +209,7 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
           }}
         >
           <AudioWaveform size={11} />
-          <span>hold模拟频谱</span>
+          <span>频谱模拟</span>
         </button>
         <button
           type="button"
@@ -234,7 +268,7 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
       ) : (
         <>
 
-      {/* Control Mode Selector: Tap vs Hold Tail */}
+      {/* Control Mode Selector: Tap vs Hold Tail vs Slide */}
       <div className="field-group">
         <div className="field-label-row">
           <span className="field-label">调控模式</span>
@@ -242,12 +276,9 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
             <button
               type="button"
               role="tab"
-              aria-selected={quickConfig.positionMode !== 'hold_tail'}
-              className={`mini-seg-btn seg-cyan ${quickConfig.positionMode !== 'hold_tail' ? 'active' : ''}`}
-              onClick={() => {
-                if (quickConfig.positionMode !== 'tap') playToggle(false);
-                onQuickChange({ positionMode: 'tap' });
-              }}
+              aria-selected={quickConfig.positionMode === 'tap'}
+              className={`mini-seg-btn seg-cyan ${quickConfig.positionMode === 'tap' ? 'active' : ''}`}
+              onClick={() => handleSwitchPositionMode('tap')}
             >
               Tap 模式
             </button>
@@ -256,18 +287,24 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
               role="tab"
               aria-selected={quickConfig.positionMode === 'hold_tail'}
               className={`mini-seg-btn seg-cyan ${quickConfig.positionMode === 'hold_tail' ? 'active' : ''}`}
-              onClick={() => {
-                if (quickConfig.positionMode !== 'hold_tail') playToggle(true);
-                onQuickChange({ positionMode: 'hold_tail' });
-              }}
+              onClick={() => handleSwitchPositionMode('hold_tail')}
             >
               Hold 尾判
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={isSlide}
+              className={`mini-seg-btn seg-cyan ${isSlide ? 'active' : ''}`}
+              onClick={() => handleSwitchPositionMode('slide')}
+            >
+              Slide 模式
             </button>
           </div>
         </div>
       </div>
 
-      {/* Essential Chart Parameters: BPM, 分音, SPAWN, DESTROY */}
+      {/* Essential Chart Parameters: BPM, 分音 (and SPAWN, DESTROY for radial Tap/Hold modes) */}
       <div className="quick-params-grid">
         <div className="field-group">
           <label className="field-label" htmlFor="input-quick-bpm">
@@ -315,39 +352,43 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
           )}
         </div>
 
-        <div className="field-group">
-          <label className="field-label" htmlFor="input-quick-spawn">
-            SPAWN
-          </label>
-          <NumericInput
-            id="input-quick-spawn"
-            className="dark-input"
-            value={quickConfig.spawnRadius}
-            mode="decimal"
-            allowNegative
-            min={-4.8}
-            max={4.8}
-            fallback={1.225}
-            onCommit={handleCommitSpawn}
-          />
-        </div>
+        {!isSlide && (
+          <>
+            <div className="field-group">
+              <label className="field-label" htmlFor="input-quick-spawn">
+                SPAWN
+              </label>
+              <NumericInput
+                id="input-quick-spawn"
+                className="dark-input"
+                value={quickConfig.spawnRadius}
+                mode="decimal"
+                allowNegative
+                min={-4.8}
+                max={4.8}
+                fallback={1.225}
+                onCommit={handleCommitSpawn}
+              />
+            </div>
 
-        <div className="field-group">
-          <label className="field-label" htmlFor="input-quick-destroy">
-            DESTROY
-          </label>
-          <NumericInput
-            id="input-quick-destroy"
-            className="dark-input"
-            value={quickConfig.destroyRadius}
-            mode="decimal"
-            allowNegative
-            min={-4.8}
-            max={4.8}
-            fallback={4.8}
-            onCommit={handleCommitDestroy}
-          />
-        </div>
+            <div className="field-group">
+              <label className="field-label" htmlFor="input-quick-destroy">
+                DESTROY
+              </label>
+              <NumericInput
+                id="input-quick-destroy"
+                className="dark-input"
+                value={quickConfig.destroyRadius}
+                mode="decimal"
+                allowNegative
+                min={-4.8}
+                max={4.8}
+                fallback={4.8}
+                onCommit={handleCommitDestroy}
+              />
+            </div>
+          </>
+        )}
       </div>
 
       {/* Duration Parameter (beat fraction like 1:1 / 2:1 or plain seconds) */}
@@ -466,6 +507,50 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
         )}
       </div>
 
+      {/* Slide Mode: Negative-SV 180° ANGLEV Flip Option */}
+      {isSlide && (
+        <div className="field-group">
+          <div className="field-label-row">
+            <label
+              className="preserve-check"
+              title={'解决继承星星轨迹的音符在星星负流速时贴图发生 180° 反转的问题：\n• 正流速（含首个正 SV）自动插入 <ANGLEV*设定角度>\n• 切换至负流速自动插入绝对值最小的 180° 翻转角度\n• 同时支持离散分音与 SV 函数零点精确切分'}
+            >
+              <input
+                type="checkbox"
+                checked={quickConfig.flipAnglevOnNegSv}
+                onChange={(e) => {
+                  playToggle(e.target.checked);
+                  onQuickChange({ flipAnglevOnNegSv: e.target.checked });
+                }}
+              />
+              <span className="preserve-check-box" aria-hidden="true">
+                {quickConfig.flipAnglevOnNegSv && <Check size={11} strokeWidth={3} />}
+              </span>
+              <span className="preserve-check-label">使用在负流速时翻转的ANGLEV指令</span>
+            </label>
+          </div>
+          {quickConfig.flipAnglevOnNegSv && (
+            <div className="divisions-row">
+              <div className="wrap-inline-input">
+                <span className="wrap-affix">正流速角度</span>
+                <NumericInput
+                  id="input-quick-anglev"
+                  className="dark-input wrap-num-input"
+                  value={quickConfig.flipAnglevBaseDeg}
+                  mode="decimal"
+                  allowNegative
+                  min={-360}
+                  max={360}
+                  fallback={0}
+                  onCommit={(flipAnglevBaseDeg) => onQuickChange({ flipAnglevBaseDeg })}
+                />
+                <span className="wrap-affix">°</span>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Note Target Multi-Select (Global mutually exclusive with specific types) */}
       <div className="field-group">
         <div className="field-label-row">
@@ -495,6 +580,12 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
             );
           })}
         </div>
+        {isSlide && !quickConfig.targets.includes('slide') && (
+          <div className="quick-duration-warn" role="alert">
+            <AlertTriangle size={12} />
+            <span>星星的 SV 必须包含 Slide 类型指定才会生效，当前未选择 Slide</span>
+          </div>
+        )}
       </div>
 
       {/* Separated Curve Editing Section (identical curve/formula UX to x variables) */}
@@ -617,7 +708,7 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
             <div className="three-col">
               <div className="field-group">
                 <label className="field-label" htmlFor="input-quick-left">
-                  起点位置
+                  {isSlide ? '起始进度' : '起点位置'}
                 </label>
                 <NumericInput
                   id="input-quick-left"
@@ -625,24 +716,36 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
                   value={ch.leftValue}
                   mode="decimal"
                   allowNegative
-                  fallback={quickConfig.spawnRadius}
+                  fallback={isSlide ? 0 : quickConfig.spawnRadius}
                   onCommit={(leftValue) => onQuickChannelChange({ leftValue })}
                 />
               </div>
 
               <div className="field-group">
                 <label className="field-label" htmlFor="input-quick-right">
-                  终点位置
+                  {isSlide ? '结束进度' : '终点位置'}
                 </label>
-                <input
-                  id="input-quick-right"
-                  type="text"
-                  className="dark-input locked-input"
-                  value={String(quickConfig.destroyRadius)}
-                  disabled
-                  readOnly
-                  title="终点位置固定等于 DESTROY，请修改上方 DESTROY"
-                />
+                {isSlide ? (
+                  <NumericInput
+                    id="input-quick-right"
+                    className="dark-input"
+                    value={ch.rightValue}
+                    mode="decimal"
+                    allowNegative
+                    fallback={1}
+                    onCommit={(rightValue) => onQuickChannelChange({ rightValue })}
+                  />
+                ) : (
+                  <input
+                    id="input-quick-right"
+                    type="text"
+                    className="dark-input locked-input"
+                    value={String(quickConfig.destroyRadius)}
+                    disabled
+                    readOnly
+                    title="终点位置固定等于 DESTROY，请修改上方 DESTROY"
+                  />
+                )}
               </div>
 
               <div className="field-group">
@@ -691,34 +794,36 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
         ) : (
           <div className="field-group">
             <div className="field-label-row">
-              <span className="field-label">位置函数 r(t)</span>
-              <div
-                className="quick-align-toggle"
-                title="开启后自动在公式末尾加上常偏移 C = DESTROY - r(1)，使函数终点严格对齐至 DESTROY"
-              >
-                <span className="quick-align-label">终点对齐至DESTROY</span>
-                <label className="mini-switch-btn" aria-label="终点对齐至DESTROY">
-                  <input
-                    type="checkbox"
-                    checked={quickConfig.alignFormulaEndToDestroy}
-                    onChange={(e) => {
-                      playToggle(e.target.checked);
-                      onQuickChange({ alignFormulaEndToDestroy: e.target.checked });
-                    }}
-                  />
-                  <span className="mini-switch-track" aria-hidden="true">
-                    <span className="mini-switch-thumb" />
-                  </span>
-                </label>
-              </div>
+              <span className="field-label">{isSlide ? '进度函数 p(t)' : '位置函数 r(t)'}</span>
+              {!isSlide && (
+                <div
+                  className="quick-align-toggle"
+                  title="开启后自动在公式末尾加上常偏移 C = DESTROY - r(1)，使函数终点严格对齐至 DESTROY"
+                >
+                  <span className="quick-align-label">终点对齐至DESTROY</span>
+                  <label className="mini-switch-btn" aria-label="终点对齐至DESTROY">
+                    <input
+                      type="checkbox"
+                      checked={quickConfig.alignFormulaEndToDestroy}
+                      onChange={(e) => {
+                        playToggle(e.target.checked);
+                        onQuickChange({ alignFormulaEndToDestroy: e.target.checked });
+                      }}
+                    />
+                    <span className="mini-switch-track" aria-hidden="true">
+                      <span className="mini-switch-thumb" />
+                    </span>
+                  </label>
+                </div>
+              )}
             </div>
             <FormulaEditor
               value={quickConfig.formula}
-              prefixName="r"
+              prefixName={isSlide ? 'p' : 'r'}
               prefixColorClass="var-x"
               availableVars={['t']}
               error={formulaErr}
-              suffixGhostText={alignOffsetGhost}
+              suffixGhostText={isSlide ? null : alignOffsetGhost}
               suffixGhostTitle="自动计算的偏移常数，使函数终点对齐至 DESTROY"
               onChange={(formula) => onQuickChange({ formula })}
             />

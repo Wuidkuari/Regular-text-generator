@@ -567,8 +567,10 @@ export const App: React.FC = () => {
     if (selectedSlotNotes.length === 0) {
       if (workspaceMode === 'quick' && parsedMonitorChart.notes.length > 0) {
         const lastNote = parsedMonitorChart.notes[parsedMonitorChart.notes.length - 1];
+        const slotList = parsedMonitorChart.notes.filter((n) => n.slotIndex === lastNote.slotIndex);
+        const localIdx = slotList.findIndex((n) => n.id === lastNote.id);
         setSelectedSlotIndex(lastNote.slotIndex);
-        setActiveSlotNoteIndex(0);
+        setActiveSlotNoteIndex(localIdx >= 0 ? localIdx : 0);
       } else {
         if (selectedSlotIndex !== null) setSelectedSlotIndex(null);
         setActiveSlotNoteIndex(0);
@@ -873,6 +875,9 @@ export const App: React.FC = () => {
   );
 
   const handleQuickChange = useCallback((patch: Partial<QuickPositionConfig>) => {
+    if (patch.positionMode !== undefined) {
+      setSelectedSlotIndex(null);
+    }
     setQuickConfig((prev) => ({ ...prev, ...patch }));
   }, []);
 
@@ -1181,7 +1186,8 @@ export const App: React.FC = () => {
           ? firstWarn ?? '存在警告'
           : '生成正常';
         const charCount = nextRes.outputText.length;
-        const summary = `Hold 频谱 · {${curSp.div}} · ${curSp.enabledLanes.length}轨 · ${charCount}字`;
+        const modeTag = curSp.noteMode === 'tap' ? 'Tap' : 'Hold';
+        const summary = `频谱模拟(${modeTag}) · {${curSp.div}} · ${curSp.enabledLanes.length}轨 · ${charCount}字`;
 
         const latest = historyRef.current[0];
         if (
@@ -1333,7 +1339,12 @@ export const App: React.FC = () => {
         nextQ.useSvFunction ? 65536 : 500
       );
       const durLabel = dur.ok ? `${dur.actualBeatLabel}` : nextQ.durationExpr.trim();
-      const modeTag = nextQ.positionMode === 'hold_tail' ? 'Hold尾判' : 'Tap';
+      const modeTag =
+        nextQ.positionMode === 'slide'
+          ? 'Slide'
+          : nextQ.positionMode === 'hold_tail'
+          ? 'Hold尾判'
+          : 'Tap';
       const fnTag = nextQ.useSvFunction ? ` · SV函数≤{${nextQ.maxFuncDiv}}` : '';
       const targetLabel = nextQ.targets.length === 0 ? '全局' : nextQ.targets.join('+');
       const charCount = nextRes.outputText.length;
@@ -1574,10 +1585,68 @@ export const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    const isEditableTarget = (el: HTMLElement | null): boolean => {
+      if (!el) return false;
+      const tag = el.tagName;
+      if (tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable) return true;
+      if (typeof el.getAttribute === 'function' && el.getAttribute('role') === 'textbox') {
+        return true;
+      }
+      if (tag === 'INPUT') {
+        const type = (el as HTMLInputElement).type?.toLowerCase() ?? 'text';
+        return !['checkbox', 'radio', 'button', 'submit', 'reset', 'range', 'file'].includes(type);
+      }
+      return false;
+    };
+
+    const isSpaceKey = (e: KeyboardEvent) =>
+      (e.code === 'Space' || e.key === ' ' || e.key === 'Spacebar') &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey;
+
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault();
         handleExplicitGenerate();
+        return;
+      }
+      // Spacebar play/pause & prevent accidental page scrolling whenever not editing text inputs
+      if (isSpaceKey(e)) {
+        const activeEl = document.activeElement as HTMLElement | null;
+        const targetEl = e.target as HTMLElement | null;
+        if (!isEditableTarget(activeEl) && !isEditableTarget(targetEl)) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (!e.repeat) {
+            const ev = new CustomEvent('rtg:space-toggle-play', { cancelable: true });
+            window.dispatchEvent(ev);
+            if (!ev.defaultPrevented) {
+              const curveEv = new CustomEvent('rtg:space-toggle-curve', { cancelable: true });
+              window.dispatchEvent(curveEv);
+            }
+          }
+        }
+      }
+    };
+    const onKeyPress = (e: KeyboardEvent) => {
+      if (isSpaceKey(e)) {
+        const activeEl = document.activeElement as HTMLElement | null;
+        const targetEl = e.target as HTMLElement | null;
+        if (!isEditableTarget(activeEl) && !isEditableTarget(targetEl)) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (isSpaceKey(e)) {
+        const activeEl = document.activeElement as HTMLElement | null;
+        const targetEl = e.target as HTMLElement | null;
+        if (!isEditableTarget(activeEl) && !isEditableTarget(targetEl)) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
       }
     };
     const onContextMenu = (e: MouseEvent) => {
@@ -1588,11 +1657,15 @@ export const App: React.FC = () => {
         e.preventDefault();
       }
     };
-    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('keypress', onKeyPress, true);
+    window.addEventListener('keyup', onKeyUp, true);
     window.addEventListener('contextmenu', onContextMenu);
     window.addEventListener('wheel', onGlobalWheel, { passive: false });
     return () => {
-      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('keypress', onKeyPress, true);
+      window.removeEventListener('keyup', onKeyUp, true);
       window.removeEventListener('contextmenu', onContextMenu);
       window.removeEventListener('wheel', onGlobalWheel);
     };
@@ -1604,8 +1677,9 @@ export const App: React.FC = () => {
     const derivedSamples = quickConfig.useSvFunction
       ? Math.max(17, Math.min(rawSamples, 97))
       : rawSamples;
+    const isSlidePos = quickConfig.positionMode === 'slide';
     let effectiveFormula = quickConfig.formula;
-    if (quickConfig.mode === 'formula' && quickConfig.alignFormulaEndToDestroy) {
+    if (!isSlidePos && quickConfig.mode === 'formula' && quickConfig.alignFormulaEndToDestroy) {
       const alignOffset = computeQuickFormulaAlignOffset(
         quickConfig.formula,
         quickConfig.destroyRadius,
@@ -1623,13 +1697,15 @@ export const App: React.FC = () => {
       xVars: [
         {
           id: QUICK_POS_VAR_ID,
-          name: 'r',
+          name: isSlidePos ? 'p' : 'r',
           userNamed: true,
           mode: quickConfig.mode,
-          channel: {
-            ...quickConfig.channel,
-            rightValue: quickConfig.destroyRadius,
-          },
+          channel: isSlidePos
+            ? quickConfig.channel
+            : {
+                ...quickConfig.channel,
+                rightValue: quickConfig.destroyRadius,
+              },
           formula: effectiveFormula,
         },
       ],
@@ -1716,26 +1792,37 @@ export const App: React.FC = () => {
             invertYAxis={isQuickPosActive && quickConfig.invertYAxis}
             showInvertYAxisToggle={isQuickPosActive}
             onInvertYAxisChange={(invertYAxis) => handleQuickChange({ invertYAxis })}
-            lockEndAnchor={isQuickPosActive}
+            lockEndAnchor={isQuickPosActive && quickConfig.positionMode !== 'slide'}
             activeHighlightRange={
               isQuickPosActive
-                ? {
-                    spawnVal: quickConfig.spawnRadius,
-                    destroyVal: quickConfig.destroyRadius,
-                    appearVal:
-                      quickConfig.spawnRadius -
-                      (Math.abs(quickConfig.destroyRadius - quickConfig.spawnRadius) <= 1e-6
-                        ? 1
-                        : Math.sign(quickConfig.destroyRadius - quickConfig.spawnRadius)) *
-                        2.5,
-                    jlineNeg: -4.8,
-                    jlinePos: 4.8,
-                  }
+                ? quickConfig.positionMode === 'slide'
+                  ? {
+                      spawnVal: 0,
+                      destroyVal: 1,
+                      spawnLabel: 'HEAD 0',
+                      destroyLabel: 'TAIL 1',
+                      dashedOutside: true,
+                    }
+                  : {
+                      spawnVal: quickConfig.spawnRadius,
+                      destroyVal: quickConfig.destroyRadius,
+                      appearVal:
+                        quickConfig.spawnRadius -
+                        (Math.abs(quickConfig.destroyRadius - quickConfig.spawnRadius) <= 1e-6
+                          ? 1
+                          : Math.sign(quickConfig.destroyRadius - quickConfig.spawnRadius)) *
+                          2.5,
+                      jlineNeg: -4.8,
+                      jlinePos: 4.8,
+                    }
                 : null
             }
             playbackDurationOverrideSec={
               isQuickPosActive && quickDurRes.ok ? quickDurRes.actualDurationSec : null
             }
+            isNotePositionMode={isQuickPosActive}
+            notePositionBpm={quickConfig.bpm}
+            notePositionDurationSec={quickDurRes.ok ? quickDurRes.actualDurationSec : 0}
             onPlaybackBpmChange={setPlaybackBpm}
             onPlaybackDivChange={setPlaybackDiv}
             onAnchorsChange={handleAnchorsChange}
@@ -1765,11 +1852,12 @@ export const App: React.FC = () => {
               baseRingSpeed={baseRingSpeed}
               playbackRate={trackPlaybackRate}
               loop={trackLoop}
+              expandReachableBounds={isSpectrumActive}
               externalSync={isSpectrumActive ? externalTrackSync : null}
               lockPlaybackRate={isSpectrumActive && audioRateLocked}
               emptySubtitle={
                 isSpectrumActive
-                  ? '请先在左侧上传音频文件并生成 Hold 模拟频谱'
+                  ? '请先在左侧上传音频文件并生成频谱模拟'
                   : undefined
               }
               onBaseRingSpeedChange={setBaseRingSpeed}

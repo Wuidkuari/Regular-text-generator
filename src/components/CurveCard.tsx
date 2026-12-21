@@ -12,6 +12,7 @@ import {
   Play,
   RotateCcw,
   Slash,
+  SlidersHorizontal,
   Trash2,
   Undo2,
   Unlink2,
@@ -55,6 +56,7 @@ import {
   playToggle,
 } from '../utils/sound';
 import { NumericInput } from './NumericInput';
+import { BezierNodeParamDialog } from './BezierNodeParamDialog';
 
 interface CurveCardProps {
   config: GeneratorConfig;
@@ -72,8 +74,17 @@ interface CurveCardProps {
     appearVal?: number;
     jlineNeg?: number;
     jlinePos?: number;
+    spawnLabel?: string;
+    destroyLabel?: string;
+    dashedOutside?: boolean;
   } | null;
   playbackDurationOverrideSec?: number | null;
+  /** True when editing Note Position Control curve (enables beat-division X grid in fullscreen) */
+  isNotePositionMode?: boolean;
+  /** BPM used by fullscreen beat-division X grid in Note Position mode */
+  notePositionBpm?: number;
+  /** Realized duration (seconds) used by fullscreen beat-division X grid in Note Position mode */
+  notePositionDurationSec?: number;
   onPlaybackBpmChange: (next: number) => void;
   onPlaybackDivChange: (next: number) => void;
   onAnchorsChange: (
@@ -228,6 +239,18 @@ function getEvaluatableAnchors(anchors: BezierAnchor[]): BezierAnchor[] {
   return [start, ...middle, end];
 }
 
+interface SnapGridSpec {
+  xStep: number;
+  xOrigin: number;
+  yStep: number;
+  yOrigin: number;
+}
+
+function snapCoordToGrid(v: number, step: number, origin: number): number {
+  if (!(step > 0)) return v;
+  return origin + Math.round((v - origin) / step) * step;
+}
+
 function applyDragToAnchors(
   anchors: BezierAnchor[],
   target: DragTarget,
@@ -235,7 +258,7 @@ function applyDragToAnchors(
   dataY: number,
   altKey: boolean,
   lockEndAnchor = false,
-  snapStep?: { x: number; y: number } | null
+  snapGrid?: SnapGridSpec | null
 ): BezierAnchor[] {
   const idx = anchors.findIndex((a) => a.id === target.anchorId);
   if (idx === -1) return anchors;
@@ -254,11 +277,13 @@ function applyDragToAnchors(
   nextAnchors[idx] = updated;
 
   const snapX = (v: number) =>
-    snapStep && snapStep.x > 0 && v >= 0 && v <= 1
-      ? Math.round(v / snapStep.x) * snapStep.x
+    snapGrid && snapGrid.xStep > 0 && v >= 0 && v <= 1
+      ? Math.max(0, Math.min(1, snapCoordToGrid(v, snapGrid.xStep, snapGrid.xOrigin)))
       : v;
   const snapY = (v: number) =>
-    snapStep && snapStep.y > 0 ? Math.round(v / snapStep.y) * snapStep.y : v;
+    snapGrid && snapGrid.yStep > 0
+      ? snapCoordToGrid(v, snapGrid.yStep, snapGrid.yOrigin)
+      : v;
 
   if (target.kind === 'anchor') {
     if (lockEndAnchor && !hasNext) {
@@ -278,7 +303,10 @@ function applyDragToAnchors(
   } else if (target.kind === 'outHandle') {
     if (!hasNext) return anchors;
     const minDx = !hasPrev ? 0 : -1.5;
-    const targetX = snapStep && snapStep.x > 0 ? Math.round(dataX / snapStep.x) * snapStep.x : dataX;
+    const targetX =
+      snapGrid && snapGrid.xStep > 0
+        ? snapCoordToGrid(dataX, snapGrid.xStep, snapGrid.xOrigin)
+        : dataX;
     const targetY = snapY(dataY);
     const dx = Math.max(minDx, Math.min(1.5, targetX - anchor.x));
     const dy = targetY - anchor.y;
@@ -301,7 +329,10 @@ function applyDragToAnchors(
   } else if (target.kind === 'inHandle') {
     if (!hasPrev) return anchors;
     const maxDx = !hasNext ? 0 : 1.5;
-    const targetX = snapStep && snapStep.x > 0 ? Math.round(dataX / snapStep.x) * snapStep.x : dataX;
+    const targetX =
+      snapGrid && snapGrid.xStep > 0
+        ? snapCoordToGrid(dataX, snapGrid.xStep, snapGrid.xOrigin)
+        : dataX;
     const targetY = snapY(dataY);
     const dx = Math.max(-1.5, Math.min(maxDx, targetX - anchor.x));
     const dy = targetY - anchor.y;
@@ -338,6 +369,9 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
   lockEndAnchor = false,
   activeHighlightRange = null,
   playbackDurationOverrideSec = null,
+  isNotePositionMode = false,
+  notePositionBpm = 120,
+  notePositionDurationSec = 0,
   onPlaybackBpmChange,
   onPlaybackDivChange,
   onAnchorsChange,
@@ -400,8 +434,14 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
   const [selectedAnchorIds, setSelectedAnchorIds] = useState<string[]>([]);
   const [marquee, setMarquee] = useState<MarqueeBox | null>(null);
   const [nodeCtxMenu, setNodeCtxMenu] = useState<CurveNodeContextMenu | null>(null);
+  const [editingAnchorId, setEditingAnchorId] = useState<string | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [snapToGrid, setSnapToGrid] = useState(false);
+  const [fsGridCols, setFsGridCols] = useState<number>(0); // 0 = auto
+  const [fsGridRows, setFsGridRows] = useState<number>(0); // 0 = auto
+  const [fsGridNoteDiv, setFsGridNoteDiv] = useState<number>(0); // >0 = beat-division X grid (Note Position mode)
+  const [fsGridOffsetX, setFsGridOffsetX] = useState<number>(0); // 0..1 cell fraction
+  const [fsGridOffsetY, setFsGridOffsetY] = useState<number>(0); // 0..1 cell fraction
   const [fsStageSize, setFsStageSize] = useState<{ w: number; h: number }>({ w: 1080, h: 500 });
   const [clipboardTick, setClipboardTick] = useState(0);
 
@@ -782,15 +822,24 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
     return () => cancelAnimationFrame(rafId);
   }, [isPlaying]);
 
-  const handleTogglePlay = () => {
+  const handleTogglePlay = useCallback(() => {
     playTap();
-    if (isPlaying) {
-      setIsPlaying(false);
-    } else {
-      if (playT >= 0.999) setPlayT(0);
-      setIsPlaying(true);
-    }
-  };
+    setIsPlaying((prev) => {
+      if (prev) return false;
+      setPlayT((cur) => (cur >= 0.999 ? 0 : cur));
+      return true;
+    });
+  }, []);
+
+  useEffect(() => {
+    const onSpaceToggle = (ev: Event) => {
+      if (ev.defaultPrevented) return;
+      ev.preventDefault();
+      handleTogglePlay();
+    };
+    window.addEventListener('rtg:space-toggle-curve', onSpaceToggle);
+    return () => window.removeEventListener('rtg:space-toggle-curve', onSpaceToggle);
+  }, [handleTogglePlay]);
 
   /** Focus-scoped keyboard shortcuts (ONLY active when focus is inside the curve editor / fullscreen modal) */
   const handleCurveKeyDown = (e: React.KeyboardEvent) => {
@@ -957,7 +1006,19 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
   const plotH = Math.max(100, svgH - padT - padB);
 
   // Dense curve points & Y-axis domain + dynamic fine grid ticks (never crowds even when Y range is large)
-  const { densePoints, yMin, yMax, yTicks, yGridStep, xTicks, xGridStep } = useMemo(() => {
+  const {
+    densePoints,
+    yMin,
+    yMax,
+    yTicks,
+    yGridStep,
+    yGridOrigin,
+    yLabelStride,
+    xTicks,
+    xGridStep,
+    xGridOrigin,
+    xLabelStride,
+  } = useMemo(() => {
     const steps = isDragging ? 96 : isFullscreen ? 240 : 150;
     const pts: Array<{ t: number; y: number }> = [];
     const usesDirectValueAxis = isFormulaView;
@@ -1018,37 +1079,89 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
 
     let ticks: number[];
     let yStep = 0.25;
+    let yOrigin = 0;
+    let yStride = 1;
+    const clampedOffY = Math.max(0, Math.min(1, fsGridOffsetY));
     if (isFullscreen) {
-      // Dynamic fine Y grid: maintain at least ~34px spacing between labels so ticks never overlap
-      const maxYTicks = Math.max(4, Math.min(28, Math.floor(plotH / 34)));
-      const nice = buildNiceTicks(paddedMin, paddedMax, maxYTicks);
-      ticks = nice.ticks;
-      yStep = nice.step;
+      if (fsGridRows > 0) {
+        const rows = Math.max(1, Math.min(128, Math.round(fsGridRows)));
+        yStep = Math.max(1e-6, (paddedMax - paddedMin) / rows);
+        yOrigin = paddedMin + clampedOffY * yStep;
+        ticks = [];
+        const startK = Math.floor((paddedMin - yOrigin) / yStep) - 1;
+        const endK = Math.ceil((paddedMax - yOrigin) / yStep) + 1;
+        for (let k = startK; k <= endK; k++) {
+          const v = Number((yOrigin + k * yStep).toFixed(6));
+          if (v >= paddedMin - 1e-6 && v <= paddedMax + 1e-6) ticks.push(v);
+        }
+      } else {
+        // Dynamic fine Y grid: maintain at least ~34px spacing between labels so ticks never overlap
+        const maxYTicks = Math.max(4, Math.min(28, Math.floor(plotH / 34)));
+        const nice = buildNiceTicks(paddedMin, paddedMax, maxYTicks);
+        yStep = nice.step;
+        const baseTick = Math.floor(paddedMin / yStep) * yStep;
+        yOrigin = baseTick + clampedOffY * yStep;
+        ticks = [];
+        const startK = Math.floor((paddedMin - yOrigin) / yStep) - 1;
+        const endK = Math.ceil((paddedMax - yOrigin) / yStep) + 1;
+        for (let k = startK; k <= endK; k++) {
+          const v = Number((yOrigin + k * yStep).toFixed(6));
+          if (v >= paddedMin - 1e-6 && v <= paddedMax + 1e-6) ticks.push(v);
+        }
+      }
+      const pxPerYCell = (plotH * yStep) / Math.max(1e-6, paddedMax - paddedMin);
+      yStride = pxPerYCell < 20 ? Math.ceil(20 / Math.max(1, pxPerYCell)) : 1;
     } else if (usesDirectValueAxis) {
       ticks = [0, 0.25, 0.5, 0.75, 1].map((r) => paddedMin + (paddedMax - paddedMin) * r);
       yStep = (paddedMax - paddedMin) / 4;
+      yOrigin = paddedMin;
     } else {
       const set = new Set<number>([0, 0.25, 0.5, 0.75, 1]);
       if (paddedMax > 1.04) set.add(Number(paddedMax.toFixed(1)));
       if (paddedMin < -0.04) set.add(Number(paddedMin.toFixed(1)));
       ticks = Array.from(set).sort((a, b) => a - b);
       yStep = 0.25;
+      yOrigin = 0;
     }
 
-    // Dynamic X grid ticks (fine in fullscreen, clean 0/0.25/0.5/0.75/1 in normal mode)
+    // Dynamic / Custom / Beat-Division X grid ticks (with independent 0..1 cell offset in fullscreen)
     let xTickList: number[];
     let xStep = 0.25;
+    let xOrigin = 0;
+    let xStride = 1;
+    const clampedOffX = Math.max(0, Math.min(1, fsGridOffsetX));
     if (isFullscreen) {
-      const xCandidates = [0.025, 0.05, 0.1, 0.125, 0.2, 0.25];
-      xStep = xCandidates.find((s) => plotW * s >= 44) ?? 0.25;
-      xTickList = [];
-      const count = Math.round(1 / xStep);
-      for (let i = 0; i <= count; i++) {
-        xTickList.push(Number((i * xStep).toFixed(4)));
+      if (
+        isNotePositionMode &&
+        fsGridNoteDiv > 0 &&
+        notePositionBpm > 0 &&
+        notePositionDurationSec > 1e-6
+      ) {
+        const slotSec = 240 / (notePositionBpm * Math.max(1, Math.round(fsGridNoteDiv)));
+        xStep = Math.max(1 / 256, Math.min(1, slotSec / notePositionDurationSec));
+      } else if (fsGridCols > 0) {
+        const cols = Math.max(1, Math.min(128, Math.round(fsGridCols)));
+        xStep = 1 / cols;
+      } else {
+        const xCandidates = [0.025, 0.05, 0.1, 0.125, 0.2, 0.25];
+        xStep = xCandidates.find((s) => plotW * s >= 44) ?? 0.25;
       }
+      xOrigin = clampedOffX * xStep;
+      xTickList = [];
+      const startK = Math.floor(-xOrigin / xStep) - 1;
+      const endK = Math.ceil((1 - xOrigin) / xStep) + 1;
+      for (let k = startK; k <= endK; k++) {
+        const tVal = Number((xOrigin + k * xStep).toFixed(6));
+        if (tVal >= -1e-6 && tVal <= 1 + 1e-6) {
+          xTickList.push(Math.max(0, Math.min(1, tVal)));
+        }
+      }
+      const pxPerXCell = plotW * xStep;
+      xStride = pxPerXCell < 38 ? Math.ceil(38 / Math.max(1, pxPerXCell)) : 1;
     } else {
       xTickList = [0, 0.25, 0.5, 0.75, 1];
       xStep = 0.05;
+      xOrigin = 0;
     }
 
     return {
@@ -1057,12 +1170,24 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
       yMax: paddedMax,
       yTicks: ticks,
       yGridStep: yStep,
+      yGridOrigin: yOrigin,
+      yLabelStride: yStride,
       xTicks: xTickList,
       xGridStep: xStep,
+      xGridOrigin: xOrigin,
+      xLabelStride: xStride,
     };
   }, [
     isDragging,
     isFullscreen,
+    fsGridCols,
+    fsGridRows,
+    fsGridNoteDiv,
+    fsGridOffsetX,
+    fsGridOffsetY,
+    isNotePositionMode,
+    notePositionBpm,
+    notePositionDurationSec,
     plotW,
     plotH,
     isFormulaView,
@@ -1305,7 +1430,14 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
     const startPointerData = clientToDataWithRect(e.clientX, e.clientY, rect, lockedRange);
     const startClientX = e.clientX;
     const startClientY = e.clientY;
-    const snapStep = snapToGrid ? { x: xGridStep, y: yGridStep } : null;
+    const snapGrid: SnapGridSpec | null = snapToGrid
+      ? {
+          xStep: xGridStep,
+          xOrigin: xGridOrigin,
+          yStep: yGridStep,
+          yOrigin: yGridOrigin,
+        }
+      : null;
     let movedAny = false;
     lastDragMovedRef.current = false;
 
@@ -1377,11 +1509,13 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
           if (isEnd && lockEndAnchor) return a;
           const rawNextX = isStart ? 0 : isEnd ? 1 : Math.max(-0.4, Math.min(1.4, a.x + deltaX));
           const snappedX =
-            !isStart && !isEnd && snapStep && rawNextX >= 0 && rawNextX <= 1
-              ? Math.round(rawNextX / snapStep.x) * snapStep.x
+            !isStart && !isEnd && snapGrid && rawNextX >= 0 && rawNextX <= 1
+              ? Math.max(0, Math.min(1, snapCoordToGrid(rawNextX, snapGrid.xStep, snapGrid.xOrigin)))
               : rawNextX;
           const rawNextY = a.y + deltaY;
-          const snappedY = snapStep ? Math.round(rawNextY / snapStep.y) * snapStep.y : rawNextY;
+          const snappedY = snapGrid
+            ? snapCoordToGrid(rawNextY, snapGrid.yStep, snapGrid.yOrigin)
+            : rawNextY;
           return {
             ...a,
             x: snappedX,
@@ -1400,7 +1534,7 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
           y,
           ptr.altKey,
           lockEndAnchor,
-          snapStep
+          snapGrid
         );
       }
       dragAnchorsRef.current = next;
@@ -1553,8 +1687,11 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
           a.id === insertedId
             ? {
                 ...a,
-                x: Math.max(0.005, Math.min(0.995, Math.round(a.x / xGridStep) * xGridStep)),
-                y: Math.round(a.y / yGridStep) * yGridStep,
+                x: Math.max(
+                  0.005,
+                  Math.min(0.995, snapCoordToGrid(a.x, xGridStep, xGridOrigin))
+                ),
+                y: snapCoordToGrid(a.y, yGridStep, yGridOrigin),
               }
             : a
         )
@@ -2042,19 +2179,107 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
               </button>
             )}
             {fullscreenView && (
-              <button
-                type="button"
-                className={`mini-tool-btn ${snapToGrid ? 'active' : ''}`}
-                title="开启后拖动、添加节点将自动吸附到网格交点"
-                onClick={() => {
-                  const next = !snapToGrid;
-                  playToggle(next);
-                  setSnapToGrid(next);
-                }}
-              >
-                <Grid size={12} />
-                <span>{snapToGrid ? '网格吸附：开' : '吸附网格'}</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  className={`mini-tool-btn ${snapToGrid ? 'active' : ''}`}
+                  title="开启后拖动、添加节点将自动吸附到网格交点"
+                  onClick={() => {
+                    const next = !snapToGrid;
+                    playToggle(next);
+                    setSnapToGrid(next);
+                  }}
+                >
+                  <Grid size={12} />
+                  <span>{snapToGrid ? '网格吸附：开' : '吸附网格'}</span>
+                </button>
+                <div className="curve-fs-grid-controls" role="group" aria-label="全屏网格划分设置">
+                  <label className="curve-grid-field" title="横向网格分格数（留空为自动，不改变坐标或节点）">
+                    <span>横格</span>
+                    {isNotePositionMode && fsGridNoteDiv > 0 ? (
+                      <input
+                        id="input-fs-grid-cols"
+                        type="text"
+                        className="dark-input curve-grid-num-input locked-input"
+                        value={`{${fsGridNoteDiv}}`}
+                        disabled
+                        readOnly
+                        title="当前按分音网格划分横轴，清空右侧“分音”即可恢复自定义横格数"
+                      />
+                    ) : (
+                      <NumericInput
+                        id="input-fs-grid-cols"
+                        className="dark-input curve-grid-num-input"
+                        value={fsGridCols}
+                        mode="integer"
+                        allowNegative={false}
+                        emptyAsZero
+                        min={0}
+                        max={128}
+                        placeholder="自动"
+                        onCommit={(v) => setFsGridCols(Math.max(0, Math.min(128, Math.round(v))))}
+                      />
+                    )}
+                  </label>
+                  <label className="curve-grid-field" title="纵向网格分格数（留空为自动，不改变坐标或节点）">
+                    <span>纵格</span>
+                    <NumericInput
+                      id="input-fs-grid-rows"
+                      className="dark-input curve-grid-num-input"
+                      value={fsGridRows}
+                      mode="integer"
+                      allowNegative={false}
+                      emptyAsZero
+                      min={0}
+                      max={128}
+                      placeholder="自动"
+                      onCommit={(v) => setFsGridRows(Math.max(0, Math.min(128, Math.round(v))))}
+                    />
+                  </label>
+                  {isNotePositionMode && (
+                    <label
+                      className="curve-grid-field note-div-field"
+                      title="按谱面分音划分横轴网格（例如 16 表示十六分音，优先级高于横格数）"
+                    >
+                      <span>分音</span>
+                      <NumericInput
+                        id="input-fs-grid-notediv"
+                        className="dark-input curve-grid-num-input"
+                        value={fsGridNoteDiv}
+                        mode="integer"
+                        allowNegative={false}
+                        emptyAsZero
+                        min={0}
+                        max={256}
+                        placeholder="—"
+                        onCommit={(v) => setFsGridNoteDiv(Math.max(0, Math.min(256, Math.round(v))))}
+                      />
+                    </label>
+                  )}
+                  {(fsGridCols > 0 ||
+                    fsGridRows > 0 ||
+                    fsGridNoteDiv > 0 ||
+                    fsGridOffsetX > 1e-4 ||
+                    fsGridOffsetY > 1e-4) && (
+                    <button
+                      type="button"
+                      className="mini-tool-btn"
+                      title="重置网格分格与偏移"
+                      onClick={() => {
+                        playTap();
+                        setFsGridCols(0);
+                        setFsGridRows(0);
+                        setFsGridNoteDiv(0);
+                        setFsGridOffsetX(0);
+                        setFsGridOffsetY(0);
+                      }}
+                    >
+                      <RotateCcw size={11} />
+                      <span>网格重置</span>
+                    </button>
+                  )}
+                </div>
+              </>
             )}
             <button
               type="button"
@@ -2076,6 +2301,7 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
         </div>
       )}
 
+      <div className={fullscreenView ? 'curve-fs-stage-grid' : undefined}>
       <div
         ref={fullscreenView ? fsStageRef : stageRef}
         tabIndex={0}
@@ -2363,7 +2589,7 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                       fontFamily="var(--font-mono)"
                       fontWeight="700"
                     >
-                      SPAWN
+                      {activeHighlightRange?.spawnLabel ?? 'SPAWN'}
                     </text>
                   </>
                 )}
@@ -2391,7 +2617,9 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                       fontFamily="var(--font-mono)"
                       fontWeight="700"
                     >
-                      {destroyMatchesPosJl ? 'JLINE · DESTROY' : 'DESTROY'}
+                      {destroyMatchesPosJl
+                        ? 'JLINE · DESTROY'
+                        : activeHighlightRange?.destroyLabel ?? 'DESTROY'}
                     </text>
                   </>
                 )}
@@ -2426,27 +2654,31 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                   }
                   strokeWidth={1}
                 />
-                <text
-                  x={padL - 8}
-                  y={yPos + 3.5}
-                  textAnchor="end"
-                  fill="#64748b"
-                  fontSize="10"
-                  fontFamily="var(--font-mono)"
-                >
-                  {formatAxisTick(tick)}
-                </text>
-                <text
-                  x={svgW - padR + 8}
-                  y={yPos + 3.5}
-                  textAnchor="start"
-                  fill={rightAxisAccent}
-                  opacity={0.82}
-                  fontSize="10"
-                  fontFamily="var(--font-mono)"
-                >
-                  {formatAxisTick(mappedTick)}
-                </text>
+                {tIdx % yLabelStride === 0 && (
+                  <>
+                    <text
+                      x={padL - 8}
+                      y={yPos + 3.5}
+                      textAnchor="end"
+                      fill="#64748b"
+                      fontSize="10"
+                      fontFamily="var(--font-mono)"
+                    >
+                      {formatAxisTick(tick)}
+                    </text>
+                    <text
+                      x={svgW - padR + 8}
+                      y={yPos + 3.5}
+                      textAnchor="start"
+                      fill={rightAxisAccent}
+                      opacity={0.82}
+                      fontSize="10"
+                      fontFamily="var(--font-mono)"
+                    >
+                      {formatAxisTick(mappedTick)}
+                    </text>
+                  </>
+                )}
               </g>
             );
           })}
@@ -2476,11 +2708,11 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
             )}
 
           {/* Vertical Grid & X Labels */}
-          {xTicks.map((tick) => {
+          {xTicks.map((tick, xIdx) => {
             const xPos = toX(tick);
             const isEdge = Math.abs(tick) < 1e-6 || Math.abs(tick - 1) < 1e-6;
             return (
-              <g key={`x-${tick}`}>
+              <g key={`x-${xIdx}-${tick}`}>
                 <line
                   x1={xPos}
                   y1={padT}
@@ -2495,16 +2727,18 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                   }
                   strokeWidth={1}
                 />
-                <text
-                  x={xPos}
-                  y={svgH - 10}
-                  textAnchor="middle"
-                  fill="#64748b"
-                  fontSize="10"
-                  fontFamily="var(--font-mono)"
-                >
-                  {formatAxisTick(tick)}
-                </text>
+                {xIdx % xLabelStride === 0 && (
+                  <text
+                    x={xPos}
+                    y={svgH - 10}
+                    textAnchor="middle"
+                    fill="#64748b"
+                    fontSize="10"
+                    fontFamily="var(--font-mono)"
+                  >
+                    {formatAxisTick(tick)}
+                  </text>
+                )}
               </g>
             );
           })}
@@ -2548,9 +2782,11 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                     fill="none"
                     stroke={strokePaint}
                     strokeWidth={2.1}
-                    strokeDasharray={rgbValidClip ? '5 4' : undefined}
+                    strokeDasharray={
+                      rgbValidClip || activeHighlightRange?.dashedOutside ? '5 4' : undefined
+                    }
                     strokeLinecap="round"
-                    opacity={0.3}
+                    opacity={activeHighlightRange?.dashedOutside ? 0.42 : 0.3}
                   />
                 </g>
                 {/* In-bounds crisp glowing curve */}
@@ -2882,6 +3118,91 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
         )}
       </div>
 
+        {fullscreenView && (
+          <div
+            className="curve-grid-offset-y"
+            role="slider"
+            aria-label="纵向网格偏移"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={Math.round(fsGridOffsetY * 100)}
+            title={`纵向网格偏移：${(fsGridOffsetY * 100).toFixed(0)}%（拖动在 0~1 个纵格范围内平滑偏移网格，双击归零）`}
+            onDoubleClick={() => {
+              playTap();
+              setFsGridOffsetY(0);
+            }}
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              const el = e.currentTarget;
+              el.setPointerCapture(e.pointerId);
+              const rail = el.querySelector('.curve-grid-offset-rail-y') as HTMLElement | null;
+              const r = (rail ?? el).getBoundingClientRect();
+              const ratio = Math.max(0, Math.min(1, (e.clientY - r.top) / Math.max(1, r.height)));
+              setFsGridOffsetY(Number((invertYAxis ? ratio : 1 - ratio).toFixed(3)));
+            }}
+            onPointerMove={(e) => {
+              if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
+              const rail = e.currentTarget.querySelector('.curve-grid-offset-rail-y') as HTMLElement | null;
+              const r = (rail ?? e.currentTarget).getBoundingClientRect();
+              const ratio = Math.max(0, Math.min(1, (e.clientY - r.top) / Math.max(1, r.height)));
+              setFsGridOffsetY(Number((invertYAxis ? ratio : 1 - ratio).toFixed(3)));
+            }}
+          >
+            <div className="curve-grid-offset-rail-y">
+              <div
+                className="curve-grid-offset-thumb-y"
+                style={{
+                  top: `${((invertYAxis ? fsGridOffsetY : 1 - fsGridOffsetY) * 100).toFixed(1)}%`,
+                }}
+              />
+            </div>
+            <span className="curve-grid-offset-val">
+              Y {fsGridOffsetY.toFixed(2)}
+            </span>
+          </div>
+        )}
+
+        {fullscreenView && (
+          <div
+            className="curve-grid-offset-x"
+            role="slider"
+            aria-label="横向网格偏移"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={Math.round(fsGridOffsetX * 100)}
+            title={`横向网格偏移：${(fsGridOffsetX * 100).toFixed(0)}%（拖动在 0~1 个横格范围内平滑偏移网格，双击归零）`}
+            onDoubleClick={() => {
+              playTap();
+              setFsGridOffsetX(0);
+            }}
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              const el = e.currentTarget;
+              el.setPointerCapture(e.pointerId);
+              const rail = el.querySelector('.curve-grid-offset-rail-x') as HTMLElement | null;
+              const r = (rail ?? el).getBoundingClientRect();
+              const ratio = Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));
+              setFsGridOffsetX(Number(ratio.toFixed(3)));
+            }}
+            onPointerMove={(e) => {
+              if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
+              const rail = e.currentTarget.querySelector('.curve-grid-offset-rail-x') as HTMLElement | null;
+              const r = (rail ?? e.currentTarget).getBoundingClientRect();
+              const ratio = Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));
+              setFsGridOffsetX(Number(ratio.toFixed(3)));
+            }}
+          >
+            <span className="curve-grid-offset-val">X {fsGridOffsetX.toFixed(2)}</span>
+            <div className="curve-grid-offset-rail-x">
+              <div
+                className="curve-grid-offset-thumb-x"
+                style={{ left: `${(fsGridOffsetX * 100).toFixed(1)}%` }}
+              />
+            </div>
+          </div>
+        )}
+      </div>
+
       {/* Strictly Linear Time Playback Bar */}
       <div className="playback-row">
         <button
@@ -3005,6 +3326,32 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
     </>
   );
 
+  const handleUpdateEditedAnchor = useCallback(
+    (anchorId: string, nextAnchor: BezierAnchor) => {
+      const nextList = bezierAnchors.map((a) => (a.id === anchorId ? nextAnchor : a));
+      React.startTransition(() => {
+        commitAnchorsWithUndo(nextList);
+      });
+    },
+    [bezierAnchors, commitAnchorsWithUndo]
+  );
+
+  const handleSetEditedNodeMode = useCallback(
+    (anchorId: string, mode: 'aligned' | 'broken' | 'linear') => {
+      playTap();
+      handleBatchSetNodeMode(mode, [anchorId]);
+    },
+    [handleBatchSetNodeMode]
+  );
+
+  const handleCloseNodeEditor = useCallback(() => {
+    setEditingAnchorId(null);
+  }, []);
+
+  const editingAnchorIdx = editingAnchorId
+    ? bezierAnchors.findIndex((a) => a.id === editingAnchorId)
+    : -1;
+
   return (
     <>
       <section
@@ -3098,6 +3445,22 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                 {ctxCount > 1 ? `已选 ${ctxCount} 个节点` : '节点设置'}
               </div>
             )}
+            {ctxCount === 1 && (
+              <button
+                type="button"
+                role="menuitem"
+                className="var-context-menu-item"
+                onClick={() => {
+                  const targetId = nodeCtxMenu.targetIds[0];
+                  setNodeCtxMenu(null);
+                  playTap();
+                  setEditingAnchorId(targetId);
+                }}
+              >
+                <SlidersHorizontal size={12} />
+                <span>编辑节点参数...</span>
+              </button>
+            )}
             {ctxHasInterior && (
               <>
                 <button
@@ -3190,6 +3553,28 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
           </div>,
           document.body
         )}
+
+      {/* Single Bezier Node Precision Parameter Editor Modal (memoized, zero backdrop-blur GPU tax) */}
+      {editingAnchorIdx >= 0 && useBezierEdit && channelCfg && (
+        <BezierNodeParamDialog
+          anchor={bezierAnchors[editingAnchorIdx]}
+          anchorIdx={editingAnchorIdx}
+          totalAnchors={bezierAnchors.length}
+          prevX={editingAnchorIdx > 0 ? bezierAnchors[editingAnchorIdx - 1].x : 0}
+          nextX={
+            editingAnchorIdx < bezierAnchors.length - 1
+              ? bezierAnchors[editingAnchorIdx + 1].x
+              : 1
+          }
+          leftValue={channelCfg.leftValue}
+          rightValue={channelCfg.rightValue}
+          valLabel={activeRgbAxis ?? activeMeta.name}
+          lockEndAnchor={lockEndAnchor}
+          onUpdateAnchor={handleUpdateEditedAnchor}
+          onSetNodeMode={handleSetEditedNodeMode}
+          onClose={handleCloseNodeEditor}
+        />
+      )}
     </>
   );
 };

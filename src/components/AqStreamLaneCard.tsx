@@ -26,6 +26,7 @@ interface AqStreamLaneCardProps {
   playbackRate: number;
   loop: boolean;
   emptySubtitle?: string;
+  expandReachableBounds?: boolean;
   externalSync?: ExternalTrackSyncSignal | null;
   lockPlaybackRate?: boolean;
   onBaseRingSpeedChange: (next: number) => void;
@@ -93,6 +94,7 @@ export const AqStreamLaneCard: React.FC<AqStreamLaneCardProps> = ({
   playbackRate,
   loop,
   emptySubtitle,
+  expandReachableBounds = false,
   externalSync,
   lockPlaybackRate = false,
   onBaseRingSpeedChange,
@@ -110,7 +112,14 @@ export const AqStreamLaneCard: React.FC<AqStreamLaneCardProps> = ({
   const stageRef = useRef<HTMLDivElement>(null);
   const scrubberRef = useRef<HTMLDivElement>(null);
   const [stageSize, setStageSize] = useState<{ w: number; h: number }>({ w: 260, h: 480 });
-  const zoomStateRef = useRef({ zoom: 1, scrollTop: 0, h: 480, hasContent: false });
+  const zoomStateRef = useRef({
+    zoom: 1,
+    scrollTop: 0,
+    h: 480,
+    hasContent: false,
+    domainMinR: -PLAYFIELD_VISIBLE_RADIUS,
+    domainMaxR: PLAYFIELD_VISIBLE_RADIUS,
+  });
 
   const flashScrollbar = useCallback(() => {
     setShowScrollbar(true);
@@ -125,12 +134,32 @@ export const AqStreamLaneCard: React.FC<AqStreamLaneCardProps> = ({
   }, []);
 
   const previewEngine = useMemo(
-    () => buildAqPreviewEngine(parsedChart, baseRingSpeed),
-    [parsedChart, baseRingSpeed]
+    () => buildAqPreviewEngine(parsedChart, baseRingSpeed, { expandReachableBounds }),
+    [parsedChart, baseRingSpeed, expandReachableBounds]
   );
 
   const hasDZoneNotes = previewEngine.hasDZoneNotes;
   const totalNoteCount = previewEngine.noteCount;
+  const domainMinR = previewEngine.domainMinR;
+  const domainMaxR = previewEngine.domainMaxR;
+
+  // Keep the default viewport framed on [-5.4, +5.4] without auto-zooming when outer bounds open up
+  const prevDomainMinRef = useRef<number>(domainMinR);
+  useEffect(() => {
+    const prevMin = prevDomainMinRef.current;
+    prevDomainMinRef.current = domainMinR;
+    const baseSpanLocal = PLAYFIELD_VISIBLE_RADIUS * 2;
+    const fullSpanLocal = Math.max(baseSpanLocal, domainMaxR - domainMinR);
+    const minZoomLocal = baseSpanLocal / fullSpanLocal;
+    const baseTrackH = Math.max(120, stageSize.h - 36);
+    setTrackZoom((z) => clamp(z, minZoomLocal, 12));
+    if (Math.abs(prevMin - domainMinR) > 1e-4) {
+      const pxPerR = (baseTrackH / baseSpanLocal) * zoomStateRef.current.zoom;
+      const deltaPx = (prevMin - domainMinR) * pxPerR;
+      const maxSc = Math.max(0, fullSpanLocal * pxPerR - baseTrackH);
+      setTrackScrollTop((sc) => clamp(sc + deltaPx, 0, maxSc));
+    }
+  }, [domainMinR, domainMaxR, stageSize.h]);
 
   const chartBounds = useMemo(() => {
     const defaultAppear = DEFAULT_SPAWN_RADIUS - SPAWN_SCALE_DISTANCE;
@@ -200,40 +229,46 @@ export const AqStreamLaneCard: React.FC<AqStreamLaneCardProps> = ({
     scrollTop: trackScrollTop,
     h: stageSize.h,
     hasContent: totalNoteCount > 0,
+    domainMinR,
+    domainMaxR,
   };
 
   useEffect(() => {
     const el = stageRef.current;
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
-      const { zoom, scrollTop, h, hasContent } = zoomStateRef.current;
+      const { zoom, scrollTop, h, hasContent, domainMinR: dMin, domainMaxR: dMax } = zoomStateRef.current;
       if (!hasContent) return;
       const padTop = 26;
       const padBot = 10;
       const baseTrackH = Math.max(120, h - padTop - padBot);
+      const baseSpanLocal = PLAYFIELD_VISIBLE_RADIUS * 2;
+      const fullSpanLocal = Math.max(baseSpanLocal, dMax - dMin);
+      const minZoomLocal = baseSpanLocal / fullSpanLocal;
+      const curVirtH = baseTrackH * (fullSpanLocal / baseSpanLocal) * zoom;
+      const curMax = Math.max(0, curVirtH - baseTrackH);
       if (e.ctrlKey || e.metaKey) {
         e.preventDefault();
         const rect = el.getBoundingClientRect();
         const localY = clamp(e.clientY - rect.top, 0, h);
         const factor = e.deltaY < 0 ? 1.24 : 1 / 1.24;
-        let nextZoom = clamp(zoom * factor, 1, 12);
-        if (nextZoom < 1.03) nextZoom = 1;
+        let nextZoom = clamp(zoom * factor, minZoomLocal, 12);
+        if (Math.abs(nextZoom - minZoomLocal) < 0.015) nextZoom = minZoomLocal;
         if (Math.abs(nextZoom - zoom) < 1e-6) return;
-        const curMax = Math.max(0, baseTrackH * zoom - baseTrackH);
-        const curClamped = zoom > 1 ? clamp(scrollTop, 0, curMax) : 0;
-        const anchorNorm = (localY - padTop + curClamped) / (baseTrackH * zoom);
-        const nextMax = Math.max(0, baseTrackH * nextZoom - baseTrackH);
+        const curClamped = curMax > 0 ? clamp(scrollTop, 0, curMax) : 0;
+        const anchorNorm = (localY - padTop + curClamped) / Math.max(1, curVirtH);
+        const nextVirtH = baseTrackH * (fullSpanLocal / baseSpanLocal) * nextZoom;
+        const nextMax = Math.max(0, nextVirtH - baseTrackH);
         const nextScroll =
-          nextZoom <= 1
+          nextMax <= 0
             ? 0
-            : clamp(anchorNorm * (baseTrackH * nextZoom) - (localY - padTop), 0, nextMax);
+            : clamp(anchorNorm * nextVirtH - (localY - padTop), 0, nextMax);
         setTrackZoom(nextZoom);
         setTrackScrollTop(nextScroll);
         flashScrollbar();
-      } else if (zoom > 1.01) {
+      } else if (curMax > 1) {
         e.preventDefault();
-        const maxSc = Math.max(0, baseTrackH * zoom - baseTrackH);
-        setTrackScrollTop(clamp(scrollTop + e.deltaY * 0.85, 0, maxSc));
+        setTrackScrollTop(clamp(scrollTop + e.deltaY * 0.85, 0, curMax));
         flashScrollbar();
       }
     };
@@ -319,6 +354,24 @@ export const AqStreamLaneCard: React.FC<AqStreamLaneCardProps> = ({
     };
   }, [onActivePlaybackSlotChange]);
 
+  useEffect(() => {
+    if (expandReachableBounds) return;
+    const onSpaceToggle = (ev: Event) => {
+      if (ev.defaultPrevented) return;
+      if (chartBounds.windowEnd <= 1e-6) return;
+      ev.preventDefault();
+      playTap();
+      setIsPlaying((prev) => {
+        if (!prev && playTime >= chartBounds.windowEnd - 1e-4) {
+          setPlayTime(0);
+        }
+        return !prev;
+      });
+    };
+    window.addEventListener('rtg:space-toggle-play', onSpaceToggle);
+    return () => window.removeEventListener('rtg:space-toggle-play', onSpaceToggle);
+  }, [expandReachableBounds, chartBounds.windowEnd, playTime]);
+
   const scrubToClientX = useCallback(
     (clientX: number) => {
       if (!scrubberRef.current || chartBounds.windowEnd <= 1e-6) return;
@@ -330,16 +383,19 @@ export const AqStreamLaneCard: React.FC<AqStreamLaneCardProps> = ({
     [chartBounds.windowEnd]
   );
 
-  // SVG Layout: symmetric centered corridor + fixed [-5.4, +5.4] default viewport (bright zone edge-to-edge)
+  // SVG Layout: symmetric centered corridor + default [-5.4, +5.4] viewport (expands outer reachable area for manual zoom/scroll when enabled)
   const svgW = stageSize.w;
   const svgH = stageSize.h;
   const padTop = 26;
   const padBot = 10;
   const trackH = Math.max(120, svgH - padTop - padBot);
-  const virtualTrackH = trackH * trackZoom;
+  const baseSpan = PLAYFIELD_VISIBLE_RADIUS * 2; // 10.8 (-5.4 .. +5.4)
+  const fullSpan = Math.max(baseSpan, domainMaxR - domainMinR);
+  const pixelsPerRadius = (trackH / baseSpan) * trackZoom;
+  const virtualTrackH = fullSpan * pixelsPerRadius;
   const contentH = padTop + virtualTrackH + padBot;
   const maxScroll = Math.max(0, virtualTrackH - trackH);
-  const scrollOffset = trackZoom > 1 ? clamp(trackScrollTop, 0, maxScroll) : 0;
+  const scrollOffset = maxScroll > 0 ? clamp(trackScrollTop, 0, maxScroll) : 0;
 
   const corridorMargin = 42;
   const corridorLeft = corridorMargin;
@@ -358,10 +414,8 @@ export const AqStreamLaneCard: React.FC<AqStreamLaneCardProps> = ({
   };
 
   const { appearR, spawnR, destroyR } = chartBounds;
-  const baseSpan = PLAYFIELD_VISIBLE_RADIUS * 2; // 10.8 (-5.4 .. +5.4)
   const rToY = (r: number): number => {
-    const norm = (r + PLAYFIELD_VISIBLE_RADIUS) / baseSpan;
-    return padTop + norm * virtualTrackH - scrollOffset;
+    return padTop + (r - domainMinR) * pixelsPerRadius - scrollOffset;
   };
 
   const appearY = rToY(appearR);

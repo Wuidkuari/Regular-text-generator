@@ -62,9 +62,10 @@ interface HoldSpectrumSectionProps {
   onGenerate: () => void;
 }
 
-const DIV_PRESETS = [8, 16, 32, 64];
+const DIV_PRESETS = [32, 64, 128, 512, 1024];
 const WRAP_PRESETS = [2, 4, 8, 16];
 const FREQ_AXIS_TICKS = [20, 100, 500, 2000, 8000, 20000];
+const FREQ_AXIS_TICKS_FULL = [20, 40, 60, 100, 200, 400, 600, 1000, 2000, 4000, 6000, 8000, 12000, 16000, 20000];
 
 function clamp(v: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, v));
@@ -165,11 +166,16 @@ export const HoldSpectrumSection: React.FC<HoldSpectrumSectionProps> = ({
   const waveScrubElRef = useRef<HTMLDivElement | null>(null);
   const wasPlayingBeforeScrubRef = useRef<boolean>(false);
 
-  // Raw FFT spectrum canvas & frequency range handle drag state
+  // Raw FFT spectrum canvas & frequency range handle drag state (both inline & fullscreen modal)
   const rawSpecBoxRef = useRef<HTMLDivElement>(null);
   const rawSpecCanvasRef = useRef<HTMLCanvasElement>(null);
+  const fullSpecBoxRef = useRef<HTMLDivElement>(null);
+  const fullSpecCanvasRef = useRef<HTMLCanvasElement>(null);
+  const activeFreqBoxRef = useRef<HTMLDivElement | null>(null);
   const freqDragHandleRef = useRef<'start' | 'end' | null>(null);
+  const [fullSpecSize, setFullSpecSize] = useState<{ w: number; h: number }>({ w: 1200, h: 156 });
   const liveBarsBufRef = useRef<Float32Array>(new Float32Array(RAW_SPECTRUM_BAR_COUNT));
+  const fullLiveBarsBufRef = useRef<Float32Array>(new Float32Array(192));
 
   // Circular dial drag state
   const dialSvgRef = useRef<SVGSVGElement>(null);
@@ -244,14 +250,32 @@ export const HoldSpectrumSection: React.FC<HoldSpectrumSectionProps> = ({
     setDraftRange(null);
   }, [audioData, stopAudioPlayback]);
 
-  // Escape closes fullscreen waveform modal
+  // Escape closes fullscreen waveform modal; ResizeObserver measures fullscreen spectrum 1:1
   useEffect(() => {
     if (!isWaveExpanded) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setIsWaveExpanded(false);
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    const el = fullSpecBoxRef.current;
+    let ro: ResizeObserver | null = null;
+    if (el) {
+      const measure = () => {
+        const rect = el.getBoundingClientRect();
+        const w = Math.max(300, Math.round(rect.width));
+        const h = Math.max(96, Math.round(rect.height));
+        setFullSpecSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+      };
+      measure();
+      if (typeof ResizeObserver !== 'undefined') {
+        ro = new ResizeObserver(measure);
+        ro.observe(el);
+      }
+    }
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      if (ro) ro.disconnect();
+    };
   }, [isWaveExpanded]);
 
   // Animate yellow playhead while playing
@@ -355,6 +379,17 @@ export const HoldSpectrumSection: React.FC<HoldSpectrumSectionProps> = ({
     }
     void startAudioFromSec(audioPlayheadRef.current);
   }, [audioData, isPlayingAudio, stopAudioPlayback, startAudioFromSec]);
+
+  // Listen for global Spacebar play/pause shortcut dispatched from App (never triggers inside inputs)
+  useEffect(() => {
+    const onSpaceToggle = (e: Event) => {
+      if (!audioData || audioData.monoPcm.length === 0) return;
+      e.preventDefault();
+      handleTogglePlaySegment();
+    };
+    window.addEventListener('rtg:space-toggle-play', onSpaceToggle);
+    return () => window.removeEventListener('rtg:space-toggle-play', onSpaceToggle);
+  }, [audioData, handleTogglePlaySegment]);
 
   /** Restart playback cleanly from the start of the selected segment (■ button) */
   const handleRestartSegment = useCallback(() => {
@@ -570,14 +605,13 @@ export const HoldSpectrumSection: React.FC<HoldSpectrumSectionProps> = ({
     }
   };
 
-  // Raw FFT spectrum frequency-range handle drag (log frequency scale)
+  // Raw FFT spectrum frequency-range handle drag (log frequency scale; supports inline & fullscreen boxes)
   const rawMaxHz = audioData ? getRawSpectrumMaxHz(audioData.sampleRate) : 22050;
 
   const clientXToFreqHz = useCallback(
-    (clientX: number): number => {
-      const el = rawSpecBoxRef.current;
-      if (!el) return RAW_SPECTRUM_MIN_HZ;
-      const rect = el.getBoundingClientRect();
+    (clientX: number, boxEl: HTMLDivElement | null): number => {
+      if (!boxEl) return RAW_SPECTRUM_MIN_HZ;
+      const rect = boxEl.getBoundingClientRect();
       if (rect.width <= 0) return RAW_SPECTRUM_MIN_HZ;
       const ratio = clamp((clientX - rect.left) / rect.width, 0, 1);
       return logRatioToFreq(ratio, RAW_SPECTRUM_MIN_HZ, rawMaxHz);
@@ -587,13 +621,15 @@ export const HoldSpectrumSection: React.FC<HoldSpectrumSectionProps> = ({
 
   const handleFreqHandlePointerDown = (
     e: React.PointerEvent<HTMLDivElement>,
-    which: 'start' | 'end'
+    which: 'start' | 'end',
+    boxEl: HTMLDivElement | null
   ) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || !boxEl) return;
     e.preventDefault();
     e.stopPropagation();
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     freqDragHandleRef.current = which;
+    activeFreqBoxRef.current = boxEl;
     const init = { start: dispStartFreqHz, end: dispEndFreqHz };
     draftFreqRef.current = init;
     setDraftFreq(init);
@@ -602,8 +638,9 @@ export const HoldSpectrumSection: React.FC<HoldSpectrumSectionProps> = ({
   const handleFreqHandlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const which = freqDragHandleRef.current;
     const cur = draftFreqRef.current;
-    if (!which || !cur) return;
-    const hz = clientXToFreqHz(e.clientX);
+    const boxEl = activeFreqBoxRef.current;
+    if (!which || !cur || !boxEl) return;
+    const hz = clientXToFreqHz(e.clientX, boxEl);
     const minGap = 20;
     let next: { start: number; end: number };
     if (which === 'start') {
@@ -628,6 +665,7 @@ export const HoldSpectrumSection: React.FC<HoldSpectrumSectionProps> = ({
     }
     const committed = draftFreqRef.current;
     freqDragHandleRef.current = null;
+    activeFreqBoxRef.current = null;
     setDraftFreq(null);
     if (committed) {
       onSpectrumChange({
@@ -637,7 +675,7 @@ export const HoldSpectrumSection: React.FC<HoldSpectrumSectionProps> = ({
     }
   };
 
-  // Memoized average raw spectrum silhouette across selected audio segment
+  // Memoized average raw spectrum silhouettes (96 bars inline, 192 high-res bars in fullscreen!)
   const avgRawSpectrum = useMemo(() => {
     if (!audioData || audioData.monoPcm.length === 0) return null;
     return computeAverageRawLogSpectrum(
@@ -649,107 +687,153 @@ export const HoldSpectrumSection: React.FC<HoldSpectrumSectionProps> = ({
     );
   }, [audioData, spectrumConfig.segmentStartSec, spectrumConfig.segmentEndSec]);
 
-  // Paint high-resolution live raw FFT spectrum onto Canvas (60fps during playback & scrubbing!)
-  useEffect(() => {
-    const canvas = rawSpecCanvasRef.current;
-    if (!canvas || !audioData || audioData.monoPcm.length === 0) return;
-
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
-    const rect = canvas.getBoundingClientRect();
-    const cssW = Math.max(120, Math.round(rect.width || 300));
-    const cssH = Math.max(52, Math.round(rect.height || 72));
-    if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
-      canvas.width = Math.round(cssW * dpr);
-      canvas.height = Math.round(cssH * dpr);
-    }
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    ctx.save();
-    ctx.scale(dpr, dpr);
-    ctx.clearRect(0, 0, cssW, cssH);
-
-    // Subtle horizontal dB gridlines
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.1)';
-    ctx.lineWidth = 1;
-    for (const r of [0.25, 0.5, 0.75]) {
-      const gy = Math.round(cssH * r) + 0.5;
-      ctx.beginPath();
-      ctx.moveTo(0, gy);
-      ctx.lineTo(cssW, gy);
-      ctx.stroke();
-    }
-
-    const sampleT = audioPlayheadSec + spectrumConfig.audioOffsetSec;
-    const liveBars = computeRawLogSpectrumFrame(
+  const avgFullSpectrum = useMemo(() => {
+    if (!isWaveExpanded || !audioData || audioData.monoPcm.length === 0) return null;
+    return computeAverageRawLogSpectrum(
       audioData.monoPcm,
       audioData.sampleRate,
-      sampleT,
-      RAW_SPECTRUM_BAR_COUNT,
-      liveBarsBufRef.current
+      spectrumConfig.segmentStartSec,
+      spectrumConfig.segmentEndSec,
+      192
     );
+  }, [isWaveExpanded, audioData, spectrumConfig.segmentStartSec, spectrumConfig.segmentEndSec]);
 
-    const n = RAW_SPECTRUM_BAR_COUNT;
-    const startRatio = freqToLogRatio(dispStartFreqHz, RAW_SPECTRUM_MIN_HZ, rawMaxHz);
-    const endRatio = freqToLogRatio(dispEndFreqHz, RAW_SPECTRUM_MIN_HZ, rawMaxHz);
-    const stepW = cssW / n;
-    const barW = Math.max(1, stepW - 0.7);
-    const padBottom = 13; // reserve room for crisp Hz ticks
-    const usableH = Math.max(20, cssH - padBottom - 4);
+  // Shared 1:1 true-pixel raw FFT canvas painter (never stretches fonts or bars in fullscreen!)
+  const paintRawSpectrumCanvas = useCallback(
+    (
+      canvas: HTMLCanvasElement | null,
+      barCount: number,
+      barsBuf: Float32Array,
+      avgBars: Float32Array | null,
+      ticks: number[],
+      fallbackW: number,
+      fallbackH: number
+    ) => {
+      if (!canvas || !audioData || audioData.monoPcm.length === 0) return;
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const rect = canvas.getBoundingClientRect();
+      const cssW = Math.max(120, Math.round(rect.width || fallbackW));
+      const cssH = Math.max(52, Math.round(rect.height || fallbackH));
+      if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
+        canvas.width = Math.round(cssW * dpr);
+        canvas.height = Math.round(cssH * dpr);
+      }
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
 
-    // 1. Background average-spectrum silhouette (soft translucent bars)
-    if (avgRawSpectrum) {
-      for (let i = 0; i < n; i++) {
-        const midR = (i + 0.5) / n;
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      ctx.clearRect(0, 0, cssW, cssH);
+
+      const padBottom = 15;
+      const usableH = Math.max(20, cssH - padBottom - 4);
+
+      // Subtle horizontal dB gridlines
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.1)';
+      ctx.lineWidth = 1;
+      for (const r of [0.25, 0.5, 0.75]) {
+        const gy = Math.round(4 + usableH * r) + 0.5;
+        ctx.beginPath();
+        ctx.moveTo(0, gy);
+        ctx.lineTo(cssW, gy);
+        ctx.stroke();
+      }
+
+      const sampleT = audioPlayheadSec + spectrumConfig.audioOffsetSec;
+      const liveBars = computeRawLogSpectrumFrame(
+        audioData.monoPcm,
+        audioData.sampleRate,
+        sampleT,
+        barCount,
+        barsBuf
+      );
+
+      const startRatio = freqToLogRatio(dispStartFreqHz, RAW_SPECTRUM_MIN_HZ, rawMaxHz);
+      const endRatio = freqToLogRatio(dispEndFreqHz, RAW_SPECTRUM_MIN_HZ, rawMaxHz);
+      const stepW = cssW / barCount;
+      const barW = Math.max(1, stepW - (barCount > 120 ? 1.2 : 0.7));
+
+      // 1. Background average-spectrum silhouette
+      if (avgBars) {
+        for (let i = 0; i < barCount; i++) {
+          const midR = (i + 0.5) / barCount;
+          const inRange = midR >= startRatio && midR <= endRatio;
+          const h = Math.max(1, avgBars[i] * usableH);
+          const x = i * stepW;
+          const y = cssH - padBottom - h;
+          ctx.fillStyle = inRange ? 'rgba(56, 232, 255, 0.16)' : 'rgba(148, 163, 184, 0.1)';
+          ctx.fillRect(x, y, barW, h);
+        }
+      }
+
+      // 2. Live real-time FFT spectrum bars at current playhead
+      const grad = ctx.createLinearGradient(0, 4, 0, cssH - padBottom);
+      grad.addColorStop(0, '#f472b6');
+      grad.addColorStop(0.45, '#a855f7');
+      grad.addColorStop(1, '#38e8ff');
+
+      for (let i = 0; i < barCount; i++) {
+        const midR = (i + 0.5) / barCount;
         const inRange = midR >= startRatio && midR <= endRatio;
-        const h = Math.max(1, avgRawSpectrum[i] * usableH);
+        const val = liveBars[i];
+        if (val <= 0.005) continue;
+        const h = Math.max(1.5, val * usableH);
         const x = i * stepW;
         const y = cssH - padBottom - h;
-        ctx.fillStyle = inRange ? 'rgba(56, 232, 255, 0.16)' : 'rgba(148, 163, 184, 0.1)';
+        ctx.fillStyle = inRange ? grad : 'rgba(148, 163, 184, 0.34)';
         ctx.fillRect(x, y, barW, h);
       }
+
+      // 3. Bottom log-frequency scale ticks (strictly 1:1 unscaled 9.5px crisp text)
+      ctx.fillStyle = 'rgba(148, 163, 184, 0.68)';
+      ctx.font = '9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.textBaseline = 'bottom';
+      let lastLabelRight = -999;
+      for (const tickHz of ticks) {
+        if (tickHz > rawMaxHz) continue;
+        const r = freqToLogRatio(tickHz, RAW_SPECTRUM_MIN_HZ, rawMaxHz);
+        const tx = r * cssW;
+        if (tx - lastLabelRight < 26) continue;
+        ctx.textAlign = r < 0.05 ? 'left' : r > 0.95 ? 'right' : 'center';
+        ctx.fillText(formatHzShort(tickHz), tx, cssH - 1);
+        lastLabelRight = tx + 10;
+      }
+
+      ctx.restore();
+    },
+    [
+      audioData,
+      audioPlayheadSec,
+      spectrumConfig.audioOffsetSec,
+      dispStartFreqHz,
+      dispEndFreqHz,
+      rawMaxHz,
+    ]
+  );
+
+  // Paint inline & fullscreen raw FFT canvases
+  useEffect(() => {
+    paintRawSpectrumCanvas(
+      rawSpecCanvasRef.current,
+      RAW_SPECTRUM_BAR_COUNT,
+      liveBarsBufRef.current,
+      avgRawSpectrum,
+      FREQ_AXIS_TICKS,
+      300,
+      76
+    );
+    if (isWaveExpanded) {
+      paintRawSpectrumCanvas(
+        fullSpecCanvasRef.current,
+        192,
+        fullLiveBarsBufRef.current,
+        avgFullSpectrum,
+        FREQ_AXIS_TICKS_FULL,
+        fullSpecSize.w,
+        fullSpecSize.h
+      );
     }
-
-    // 2. Live real-time FFT spectrum bars at current playhead
-    const grad = ctx.createLinearGradient(0, 4, 0, cssH - padBottom);
-    grad.addColorStop(0, '#f472b6');
-    grad.addColorStop(0.45, '#a855f7');
-    grad.addColorStop(1, '#38e8ff');
-
-    for (let i = 0; i < n; i++) {
-      const midR = (i + 0.5) / n;
-      const inRange = midR >= startRatio && midR <= endRatio;
-      const val = liveBars[i];
-      if (val <= 0.005) continue;
-      const h = Math.max(1.5, val * usableH);
-      const x = i * stepW;
-      const y = cssH - padBottom - h;
-      ctx.fillStyle = inRange ? grad : 'rgba(148, 163, 184, 0.34)';
-      ctx.fillRect(x, y, barW, h);
-    }
-
-    // 3. Bottom log-frequency scale ticks
-    ctx.fillStyle = 'rgba(148, 163, 184, 0.65)';
-    ctx.font = '9px ui-monospace, SFMono-Regular, Menlo, monospace';
-    ctx.textBaseline = 'bottom';
-    for (const tickHz of FREQ_AXIS_TICKS) {
-      if (tickHz > rawMaxHz) continue;
-      const r = freqToLogRatio(tickHz, RAW_SPECTRUM_MIN_HZ, rawMaxHz);
-      const tx = r * cssW;
-      ctx.textAlign = r < 0.06 ? 'left' : r > 0.94 ? 'right' : 'center';
-      ctx.fillText(formatHzShort(tickHz), tx, cssH - 1);
-    }
-
-    ctx.restore();
-  }, [
-    audioData,
-    audioPlayheadSec,
-    spectrumConfig.audioOffsetSec,
-    dispStartFreqHz,
-    dispEndFreqHz,
-    rawMaxHz,
-    avgRawSpectrum,
-  ]);
+  }, [paintRawSpectrumCanvas, avgRawSpectrum, isWaveExpanded, avgFullSpectrum, fullSpecSize]);
 
   // Circular dial pointer interaction: smooth local draft during drag, commit on pointerup!
   const pickLaneFromDialClient = useCallback((clientX: number, clientY: number): SpectrumLaneId | null => {
@@ -929,6 +1013,39 @@ export const HoldSpectrumSection: React.FC<HoldSpectrumSectionProps> = ({
 
   return (
     <div className="spectrum-config-root">
+      {/* 0. Note Mode Selector: Hold Mode vs Tap Mode (matches 音符位置调控 style) */}
+      <div className="field-group">
+        <div className="field-label-row">
+          <span className="field-label">音符模式</span>
+          <div className="mini-segment" role="tablist" aria-label="频谱模拟音符模式">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={spectrumConfig.noteMode !== 'tap'}
+              className={`mini-seg-btn seg-cyan ${spectrumConfig.noteMode !== 'tap' ? 'active' : ''}`}
+              onClick={() => {
+                if (spectrumConfig.noteMode !== 'hold') playToggle(false);
+                onSpectrumChange({ noteMode: 'hold' });
+              }}
+            >
+              Hold 模式
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={spectrumConfig.noteMode === 'tap'}
+              className={`mini-seg-btn seg-cyan ${spectrumConfig.noteMode === 'tap' ? 'active' : ''}`}
+              onClick={() => {
+                if (spectrumConfig.noteMode !== 'tap') playToggle(true);
+                onSpectrumChange({ noteMode: 'tap' });
+              }}
+            >
+              Tap 模式
+            </button>
+          </div>
+        </div>
+      </div>
+
       {/* 1. Audio File Module (Waveform + Raw Live Spectrum + Frequency Range Picker) */}
       <div className="field-group">
         <div className="field-label-row">
@@ -1203,7 +1320,7 @@ export const HoldSpectrumSection: React.FC<HoldSpectrumSectionProps> = ({
                 <div
                   className="spectrum-wave-handle left"
                   style={{ left: `${freqLeftPct}%` }}
-                  onPointerDown={(e) => handleFreqHandlePointerDown(e, 'start')}
+                  onPointerDown={(e) => handleFreqHandlePointerDown(e, 'start', rawSpecBoxRef.current)}
                   onPointerMove={handleFreqHandlePointerMove}
                   onPointerUp={handleFreqHandlePointerUp}
                   onPointerCancel={handleFreqHandlePointerUp}
@@ -1212,7 +1329,7 @@ export const HoldSpectrumSection: React.FC<HoldSpectrumSectionProps> = ({
                 <div
                   className="spectrum-wave-handle right"
                   style={{ left: `${freqRightPct}%` }}
-                  onPointerDown={(e) => handleFreqHandlePointerDown(e, 'end')}
+                  onPointerDown={(e) => handleFreqHandlePointerDown(e, 'end', rawSpecBoxRef.current)}
                   onPointerMove={handleFreqHandlePointerMove}
                   onPointerUp={handleFreqHandlePointerUp}
                   onPointerCancel={handleFreqHandlePointerUp}
@@ -1562,7 +1679,7 @@ export const HoldSpectrumSection: React.FC<HoldSpectrumSectionProps> = ({
         </div>
       </div>
 
-      {/* 5. Max Height, Duration Averaging, Fade In / Out (stay right here in place!) */}
+      {/* 5. Max Height, Duration Averaging, Fade In / Out */}
       <div className="spectrum-grid-2">
         <div className="field-group">
           <label
@@ -1647,6 +1764,53 @@ export const HoldSpectrumSection: React.FC<HoldSpectrumSectionProps> = ({
             : `渐出时长不能超过所选音频片段长度（${segDurSec.toFixed(2)}s）`}
         </div>
       )}
+
+      {/* 5b. Frequency Mapping (Linear/Log) & Unified Max Height (between Fade In/Out and Initial Effects) */}
+      <div className="field-group spectrum-mapping-group">
+        <div className="field-label-row">
+          <span className="field-label">轨道频率映射</span>
+          <div className="mini-segment" role="group" aria-label="轨道频率映射方式">
+            <button
+              type="button"
+              className={`mini-seg-btn seg-cyan ${!spectrumConfig.logFreqMapping ? 'active' : ''}`}
+              onClick={() => {
+                if (spectrumConfig.logFreqMapping) playTap();
+                onSpectrumChange({ logFreqMapping: false });
+              }}
+            >
+              线性映射
+            </button>
+            <button
+              type="button"
+              className={`mini-seg-btn seg-cyan ${spectrumConfig.logFreqMapping ? 'active' : ''}`}
+              title="在所选起止频率区间内按对数均匀划分 16 频段映射到始末轨道，低中频分辨更细"
+              onClick={() => {
+                if (!spectrumConfig.logFreqMapping) playTap();
+                onSpectrumChange({ logFreqMapping: true });
+              }}
+            >
+              对数映射
+            </button>
+          </div>
+        </div>
+        <label
+          className="preserve-check"
+          title="开启后将独立缩放每个有声轨道的幅度，使其运动可达区间刚好触及最大高度（放大原本跳动幅度较小的轨道）"
+        >
+          <input
+            type="checkbox"
+            checked={spectrumConfig.normalizePerLane}
+            onChange={(e) => {
+              playToggle(e.target.checked);
+              onSpectrumChange({ normalizePerLane: e.target.checked });
+            }}
+          />
+          <span className="preserve-check-box" aria-hidden="true">
+            {spectrumConfig.normalizePerLane && <Check size={11} strokeWidth={3} />}
+          </span>
+          <span className="preserve-check-label">统一所有轨道最大高度</span>
+        </label>
+      </div>
 
       {/* 6. Initial Effects (inserted AFTER div; forbids nested note streams) */}
       <div className="field-group">
@@ -1828,7 +1992,7 @@ export const HoldSpectrumSection: React.FC<HoldSpectrumSectionProps> = ({
           onClick={onGenerate}
         >
           <Wand2 size={15} strokeWidth={2.4} />
-          <span>生成 Hold 模拟频谱</span>
+          <span>生成频谱模拟</span>
           <span className="kbd-badge">Ctrl+Enter</span>
         </button>
       </div>
@@ -1877,7 +2041,7 @@ export const HoldSpectrumSection: React.FC<HoldSpectrumSectionProps> = ({
                   type="button"
                   className={`note-ctrl-play ${isPlayingAudio ? 'playing' : ''}`}
                   onClick={handleTogglePlaySegment}
-                  title={isPlayingAudio ? '暂停试听' : '从黄色进度线位置开始试听'}
+                  title={isPlayingAudio ? '暂停试听 (Space)' : '从黄色进度线位置开始试听 (Space)'}
                   aria-label={isPlayingAudio ? '暂停试听' : '播放试听'}
                 >
                   {isPlayingAudio ? <Pause size={13} /> : <Play size={13} />}
@@ -1893,7 +2057,7 @@ export const HoldSpectrumSection: React.FC<HoldSpectrumSectionProps> = ({
                 </button>
                 <span className="spectrum-seg-readout">
                   当前进度 {formatSec(audioPlayheadSec)}
-                  <em>（拖动两侧滑柄调节区间；选区内按住拖动追踪播放头）</em>
+                  <em>（空格播放/暂停；拖动两侧滑柄调节区间；选区内按住拖动追踪播放头）</em>
                 </span>
                 <div className="spectrum-wave-modal-inputs">
                   <span className="wrap-affix">起点</span>
@@ -1919,6 +2083,79 @@ export const HoldSpectrumSection: React.FC<HoldSpectrumSectionProps> = ({
                     onCommit={(v) => commitSegmentBounds(dispStartSec, v)}
                   />
                   <span className="wrap-affix">s</span>
+                </div>
+              </div>
+
+              {/* Fullscreen High-Resolution 192-Band Raw FFT Spectrum & Interactive Frequency Range Selector */}
+              <div className="spectrum-raw-section spectrum-raw-full-section">
+                <div className="spectrum-raw-header">
+                  <span className="field-label">原始频谱（192 频段实时视图）</span>
+                  <div className="spectrum-wave-modal-inputs">
+                    <span className="wrap-affix">起始频率</span>
+                    <NumericInput
+                      className="dark-input wrap-num-input"
+                      value={dispStartFreqHz}
+                      mode="integer"
+                      allowNegative={false}
+                      min={10}
+                      max={Math.max(10, dispEndFreqHz - 10)}
+                      fallback={60}
+                      onCommit={(startFreqHz) => onSpectrumChange({ startFreqHz })}
+                    />
+                    <span className="wrap-affix">Hz · 结束频率</span>
+                    <NumericInput
+                      className="dark-input wrap-num-input"
+                      value={dispEndFreqHz}
+                      mode="integer"
+                      allowNegative={false}
+                      min={Math.min(rawMaxHz, dispStartFreqHz + 10)}
+                      max={rawMaxHz}
+                      fallback={8000}
+                      onCommit={(endFreqHz) => onSpectrumChange({ endFreqHz })}
+                    />
+                    <span className="wrap-affix">Hz</span>
+                  </div>
+                </div>
+
+                <div
+                  ref={fullSpecBoxRef}
+                  className="spectrum-raw-freq-box fullscreen-raw-freq-box"
+                  title="拖动左右两端滑柄调节起止频率（真分辨率 1:1 重绘）"
+                >
+                  <canvas
+                    ref={fullSpecCanvasRef}
+                    className="spectrum-raw-freq-canvas"
+                    aria-label="全屏实时原始音频频谱图"
+                  />
+                  <div
+                    className="spectrum-wave-selection"
+                    style={{
+                      left: `${freqLeftPct}%`,
+                      width: `${Math.max(0.3, freqRightPct - freqLeftPct)}%`,
+                    }}
+                  />
+                  <div
+                    className="spectrum-wave-handle left"
+                    style={{ left: `${freqLeftPct}%` }}
+                    onPointerDown={(e) =>
+                      handleFreqHandlePointerDown(e, 'start', fullSpecBoxRef.current)
+                    }
+                    onPointerMove={handleFreqHandlePointerMove}
+                    onPointerUp={handleFreqHandlePointerUp}
+                    onPointerCancel={handleFreqHandlePointerUp}
+                    title="拖动调节起始频率"
+                  />
+                  <div
+                    className="spectrum-wave-handle right"
+                    style={{ left: `${freqRightPct}%` }}
+                    onPointerDown={(e) =>
+                      handleFreqHandlePointerDown(e, 'end', fullSpecBoxRef.current)
+                    }
+                    onPointerMove={handleFreqHandlePointerMove}
+                    onPointerUp={handleFreqHandlePointerUp}
+                    onPointerCancel={handleFreqHandlePointerUp}
+                    title="拖动调节结束频率"
+                  />
                 </div>
               </div>
             </div>
