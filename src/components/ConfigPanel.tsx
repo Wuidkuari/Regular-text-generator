@@ -60,6 +60,8 @@ import { NumericInput } from './NumericInput';
 import { QuickConfigSection } from './QuickConfigSection';
 import { AppWorkspaceMode, QuickPositionConfig, QuickSubFeature } from '../core/quickGen';
 import { AqConvertConfig } from '../core/aqConverter';
+import { BeatSwapConfig } from '../core/beatSwap';
+import { FakeFixConfig } from '../core/fakeOverflowFix';
 import { ChartOrganizeConfig } from '../core/chartOrganizer';
 import { DecodedAudioState, HoldSpectrumConfig } from '../core/holdSpectrum';
 import { SpectrumAudioSyncEvent } from './HoldSpectrumSection';
@@ -73,6 +75,8 @@ interface ConfigPanelProps {
   spectrumConfig: HoldSpectrumConfig;
   audioData: DecodedAudioState | null;
   organizeConfig: ChartOrganizeConfig;
+  beatSwapConfig: BeatSwapConfig;
+  fakeFixConfig: FakeFixConfig;
   baseRingSpeed: number;
   formulaErrors: Record<string, string>;
   alphaTemplateReport: AlphaAnalysisReport | null;
@@ -86,6 +90,8 @@ interface ConfigPanelProps {
   onAudioDataChange: (next: DecodedAudioState | null) => void;
   onSpectrumAudioSync?: (event: SpectrumAudioSyncEvent) => void;
   onOrganizeChange: (patch: Partial<ChartOrganizeConfig>) => void;
+  onBeatSwapChange: (patch: Partial<BeatSwapConfig>) => void;
+  onFakeFixChange: (patch: Partial<FakeFixConfig>) => void;
   onChange: (patch: Partial<GeneratorConfig>) => void;
   onToggleAlphaMode: (next: boolean) => void;
   onAddVariable: (category: VarCategory) => void;
@@ -234,6 +240,8 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
   spectrumConfig,
   audioData,
   organizeConfig,
+  beatSwapConfig,
+  fakeFixConfig,
   baseRingSpeed,
   formulaErrors,
   alphaTemplateReport,
@@ -247,6 +255,8 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
   onAudioDataChange,
   onSpectrumAudioSync,
   onOrganizeChange,
+  onBeatSwapChange,
+  onFakeFixChange,
   onChange,
   onToggleAlphaMode,
   onAddVariable,
@@ -999,6 +1009,8 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
           spectrumConfig={spectrumConfig}
           audioData={audioData}
           organizeConfig={organizeConfig}
+          beatSwapConfig={beatSwapConfig}
+          fakeFixConfig={fakeFixConfig}
           baseRingSpeed={baseRingSpeed}
           formulaErrors={formulaErrors}
           pulseGenerate={pulseGenerate}
@@ -1010,6 +1022,8 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
           onAudioDataChange={onAudioDataChange}
           onSpectrumAudioSync={onSpectrumAudioSync}
           onOrganizeChange={onOrganizeChange}
+          onBeatSwapChange={onBeatSwapChange}
+          onFakeFixChange={onFakeFixChange}
           onGenerate={onGenerate}
         />
       ) : (

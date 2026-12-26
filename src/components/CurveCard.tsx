@@ -3326,6 +3326,8 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
     </>
   );
 
+  const fsOverlayBackdropDownRef = useRef(false);
+
   const handleUpdateEditedAnchor = useCallback(
     (anchorId: string, nextAnchor: BezierAnchor) => {
       const nextList = bezierAnchors.map((a) => (a.id === anchorId ? nextAnchor : a));
@@ -3380,7 +3382,7 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
         )}
       </section>
 
-      {/* Fullscreen Curve Editor Modal (portaled to document.body) */}
+      {/* Fullscreen Curve Editor Modal (portaled to document.body; closes ONLY on explicit backdrop click, never on drag-release outside!) */}
       {isFullscreen &&
         typeof document !== 'undefined' &&
         createPortal(
@@ -3389,7 +3391,19 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
             role="dialog"
             aria-modal="true"
             aria-label="全屏曲线编辑器"
-            onClick={() => setIsFullscreen(false)}
+            onPointerDown={(e) => {
+              fsOverlayBackdropDownRef.current = e.target === e.currentTarget && !isDragging;
+            }}
+            onClick={(e) => {
+              if (
+                fsOverlayBackdropDownRef.current &&
+                e.target === e.currentTarget &&
+                !isDragging
+              ) {
+                setIsFullscreen(false);
+              }
+              fsOverlayBackdropDownRef.current = false;
+            }}
           >
             <div
               ref={fsShellRef}

@@ -2701,7 +2701,7 @@ function validateOutsideChartSlot(
       continue;
     }
 
-    const isTouch = /^(?:[ABDE][1-8]|C[12]?)(?:[fhm]|\[[^\]]+\])*$/.test(tok);
+    const isTouch = /^(?:[ABDE][1-8]|C[12]?)(?:[fhmxb]|\[[^\]]+\])*$/.test(tok);
     const isMultiTap = /^[1-8]{2,8}$/.test(tok);
     // Modifiers (b/x/h/f/$/!/?/@/m/d) are valid both before and after [duration] on holds & slides
     const isButtonNote =
@@ -2882,7 +2882,15 @@ function analyzeSerializedChart(
     let curLine = entry.line;
     let outsideLineBuf = '';
     let outsideStartIdx = -1;
+    let lineHasNonWs = false;
+    let onSingleLineOverlay = false;
     let i = 0;
+
+    const resetStreamScope = () => {
+      seenScopes.clear();
+      reportedOverlaps.clear();
+      slotHadNonMarkerContent = false;
+    };
 
     const flushOutsideLine = (lineNum: number, nextRestInSlot = '') => {
       const rawBuf = outsideLineBuf;
@@ -2917,12 +2925,43 @@ function analyzeSerializedChart(
       const ch = slot[i];
       if (ch === '\n') {
         flushOutsideLine(curLine, slot.slice(i + 1));
+        if (onSingleLineOverlay) {
+          onSingleLineOverlay = false;
+          resetStreamScope();
+        }
         curLine++;
+        lineHasNonWs = false;
+        i++;
+        continue;
+      }
+
+      // Multi-line note stream boundary `@*` or `*@`: separate streams NEVER overlap each other's effects
+      if ((ch === '@' && slot[i + 1] === '*') || (ch === '*' && slot[i + 1] === '@')) {
+        flushOutsideLine(curLine);
+        resetStreamScope();
+        lineHasNonWs = true;
+        i += 2;
+        continue;
+      }
+
+      // Single-line note stream entry `@` at line start (excluding section markers @NULL / @RRGGBB)
+      if (
+        ch === '@' &&
+        !lineHasNonWs &&
+        !/^(?:NULL\b|[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?(?![0-9a-fA-F]))/.test(slot.slice(i + 1))
+      ) {
+        flushOutsideLine(curLine);
+        resetStreamScope();
+        onSingleLineOverlay = true;
+        lineHasNonWs = true;
+        if (outsideStartIdx === -1) outsideStartIdx = i;
+        outsideLineBuf += ch;
         i++;
         continue;
       }
 
       if (ch === '<' && !isSimaiSlideAngle(slot, i)) {
+        lineHasNonWs = true;
         const close = slot.indexOf('>', i + 1);
         const nextOpen = findNextAlphaOpen(slot, i + 1);
         const nextNl = slot.indexOf('\n', i + 1);
@@ -3018,6 +3057,7 @@ function analyzeSerializedChart(
         });
         i++;
       } else {
+        if (ch !== ' ' && ch !== '\t' && ch !== '\r') lineHasNonWs = true;
         if (outsideStartIdx === -1) outsideStartIdx = i;
         outsideLineBuf += ch;
         i++;

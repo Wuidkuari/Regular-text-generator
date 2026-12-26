@@ -29,6 +29,10 @@ interface AqStreamLaneCardProps {
   expandReachableBounds?: boolean;
   externalSync?: ExternalTrackSyncSignal | null;
   lockPlaybackRate?: boolean;
+  previewModeToggle?: {
+    mode: 'single' | 'all_lanes';
+    onChange: (next: 'single' | 'all_lanes') => void;
+  };
   onBaseRingSpeedChange: (next: number) => void;
   onPlaybackRateChange: (next: number) => void;
   onLoopChange: (next: boolean) => void;
@@ -97,6 +101,7 @@ export const AqStreamLaneCard: React.FC<AqStreamLaneCardProps> = ({
   expandReachableBounds = false,
   externalSync,
   lockPlaybackRate = false,
+  previewModeToggle,
   onBaseRingSpeedChange,
   onPlaybackRateChange,
   onLoopChange,
@@ -446,6 +451,44 @@ export const AqStreamLaneCard: React.FC<AqStreamLaneCardProps> = ({
           <h2 className="panel-title">音符流预览</h2>
         </div>
       </div>
+
+      {/* Optional Single / All-Lanes Preview Mode Switch (e.g. Chart Organizer) */}
+      {previewModeToggle && (
+        <div
+          className="mini-segment note-track-mode-seg"
+          role="tablist"
+          aria-label="预览模式切换"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={previewModeToggle.mode === 'single'}
+            className={`mini-seg-btn seg-cyan ${
+              previewModeToggle.mode === 'single' ? 'active' : ''
+            }`}
+            onClick={() => {
+              if (previewModeToggle.mode !== 'single') playTap();
+              previewModeToggle.onChange('single');
+            }}
+          >
+            单音符
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={previewModeToggle.mode === 'all_lanes'}
+            className={`mini-seg-btn seg-pink ${
+              previewModeToggle.mode === 'all_lanes' ? 'active' : ''
+            }`}
+            onClick={() => {
+              if (previewModeToggle.mode !== 'all_lanes') playTap();
+              previewModeToggle.onChange('all_lanes');
+            }}
+          >
+            全轨道
+          </button>
+        </div>
+      )}
 
       {/* Meta: Whole-chart pill + View Speed */}
       <div className="note-track-meta">

@@ -33,6 +33,18 @@ import {
   createDefaultAqConvertConfig,
 } from './aqConverter';
 import {
+  BeatSwapConfig,
+  BeatSwapPattern,
+  BeatSwapSvScope,
+  BeatSwapSvStyle,
+  BeatSwapVisualFx,
+  createDefaultBeatSwapConfig,
+} from './beatSwap';
+import {
+  FakeFixConfig,
+  createDefaultFakeFixConfig,
+} from './fakeOverflowFix';
+import {
   ChartOrganizeAction,
   ChartOrganizeConfig,
   createDefaultChartOrganizeConfig,
@@ -52,6 +64,8 @@ export interface AppExportState {
   aqConfig: AqConvertConfig;
   spectrumConfig: HoldSpectrumConfig;
   organizeConfig: ChartOrganizeConfig;
+  beatSwapConfig?: BeatSwapConfig;
+  fakeFixConfig?: FakeFixConfig;
   playbackBpm: number;
   playbackDiv: number;
   baseRingSpeed: number;
@@ -152,6 +166,11 @@ interface CompactOrganizeDelta {
   ra?: string[];
   md?: 0;
   ad?: number;
+  bm?: 'double' | 'half' | 'custom';
+  bt?: number;
+  bmd?: number;
+  bd?: 0;
+  bw?: 0;
   wm?: 1;
   w?: number;
   wc?: number;
@@ -185,6 +204,38 @@ interface CompactSpectrumDelta {
   wp?: 0;
 }
 
+interface CompactBeatSwapDelta {
+  src?: string;
+  b?: number;
+  d?: number;
+  pat?: BeatSwapPattern;
+  off?: number;
+  me?: 0;
+  th?: 1;
+  thi?: string;
+  sv?: BeatSwapSvStyle;
+  es?: 0;
+  si?: number;
+  sc?: BeatSwapSvScope;
+  fx?: BeatSwapVisualFx | 'chromatic';
+  rs?: 0;
+  p?: number;
+  wm?: 0;
+  wc?: number;
+  wp?: 0;
+}
+
+interface CompactFakeFixDelta {
+  src?: string;
+  vs?: number;
+  b?: number;
+  d?: number;
+  wm?: 1;
+  w?: number;
+  wc?: number;
+  wp?: 0;
+}
+
 interface CompactPayloadV2 {
   /** Format version 3 = full-app diff-encoded state; omitted = legacy V2 template-only */
   v?: 3;
@@ -193,8 +244,8 @@ interface CompactPayloadV2 {
   al?: 1;
   /** Workspace mode: 1 = quick ("写谱妙妙工具") */
   m?: 1;
-  /** Quick sub-feature: 1 = aq_sv, 2 = chart_organize, 3 = hold_spectrum */
-  qs?: 1 | 2 | 3;
+  /** Quick sub-feature: 1 = aq_sv, 2 = chart_organize, 3 = hold_spectrum, 4 = beat_swap, 5 = fake_fix */
+  qs?: 1 | 2 | 3 | 4 | 5;
   cl?: 0;
   n?: number;
   p?: number;
@@ -216,6 +267,10 @@ interface CompactPayloadV2 {
   sp?: CompactSpectrumDelta;
   /** Chart Organizer ("一键整理谱面") non-default diff */
   org?: CompactOrganizeDelta;
+  /** Beat Swap & Preset SV/FX ("拍位互换以及更多预制SV/特效") non-default diff */
+  bs?: CompactBeatSwapDelta;
+  /** Fake Overflow Fixer ("fake超界修复") non-default diff */
+  ff?: CompactFakeFixDelta;
   /** Scattered page parameters (omitted when default) */
   pb?: number;
   pd?: number;
@@ -620,6 +675,13 @@ function encodeOrganizeDelta(org: ChartOrganizeConfig): CompactOrganizeDelta | u
   if (org.removeNoteAttrs.length > 0) d.ra = [...org.removeNoteAttrs];
   if (!org.moveDivToLineStart) d.md = 0;
   if (org.maxApproxDiv > 0) d.ad = Math.round(org.maxApproxDiv);
+  if (org.bpmTransformMode !== 'none') d.bm = org.bpmTransformMode;
+  if (org.bpmTransformMode === 'custom' && Math.abs(org.bpmTargetValue - def.bpmTargetValue) > 1e-6) {
+    d.bt = round4(org.bpmTargetValue);
+  }
+  if (Math.round(org.bpmMaxDiv) !== def.bpmMaxDiv) d.bmd = Math.round(org.bpmMaxDiv);
+  if (!org.bpmAdjustDurations) d.bd = 0;
+  if (!org.bpmAdjustSlideWait) d.bw = 0;
   if (org.wrapMode === 'chars') d.wm = 1;
   if (org.wrapEvery > 0) d.w = Math.round(org.wrapEvery);
   if (org.wrapChars > 0) d.wc = Math.round(org.wrapChars);
@@ -657,6 +719,18 @@ function decodeOrganizeDelta(raw: unknown): ChartOrganizeConfig {
     moveDivToLineStart: d.md !== 0,
     maxApproxDiv:
       typeof d.ad === 'number' && Number.isFinite(d.ad) ? Math.max(0, Math.round(d.ad)) : 0,
+    bpmTransformMode:
+      d.bm === 'double' || d.bm === 'half' || d.bm === 'custom' ? d.bm : 'none',
+    bpmTargetValue:
+      typeof d.bt === 'number' && Number.isFinite(d.bt) && d.bt >= 1
+        ? d.bt
+        : base.bpmTargetValue,
+    bpmMaxDiv:
+      typeof d.bmd === 'number' && Number.isFinite(d.bmd) && d.bmd >= 4
+        ? Math.max(4, Math.min(4096, Math.round(d.bmd)))
+        : base.bpmMaxDiv,
+    bpmAdjustDurations: d.bd !== 0,
+    bpmAdjustSlideWait: d.bw !== 0,
     wrapMode: d.wm === 1 ? 'chars' : 'items',
     wrapEvery:
       typeof d.w === 'number' && Number.isFinite(d.w) ? Math.max(0, Math.round(d.w)) : 0,
@@ -770,6 +844,140 @@ function decodeSpectrumDelta(raw: unknown): HoldSpectrumConfig {
   };
 }
 
+function encodeBeatSwapDelta(bs?: BeatSwapConfig): CompactBeatSwapDelta | undefined {
+  if (!bs) return undefined;
+  const def = createDefaultBeatSwapConfig();
+  const d: CompactBeatSwapDelta = {};
+  if (bs.sourceChart !== def.sourceChart) d.src = bs.sourceChart;
+  if (Math.abs(bs.fallbackBpm - def.fallbackBpm) > 1e-6) d.b = round4(bs.fallbackBpm);
+  if (Math.round(bs.fallbackDiv) !== def.fallbackDiv) d.d = Math.round(bs.fallbackDiv);
+  if (bs.pattern !== def.pattern) d.pat = bs.pattern;
+  if (Math.round(bs.startBeatOffset) !== def.startBeatOffset) d.off = Math.round(bs.startBeatOffset);
+  if (!bs.moveEffectsWithBeat) d.me = 0;
+  if (bs.truncateHoldAtBeat) d.th = 1;
+  if (bs.truncateHoldIndentExpr !== def.truncateHoldIndentExpr) {
+    d.thi = bs.truncateHoldIndentExpr;
+  }
+  if (bs.svStyle !== def.svStyle) d.sv = bs.svStyle;
+  if (!bs.earlyStreamSwitch) d.es = 0;
+  if (Math.abs(bs.svIntensity - def.svIntensity) > 1e-6) d.si = round4(bs.svIntensity);
+  if (bs.svScope !== def.svScope) d.sc = bs.svScope;
+  if (bs.visualFx !== def.visualFx) d.fx = bs.visualFx;
+  if (!bs.restoreSvAtEnd) d.rs = 0;
+  if (Math.round(bs.precision) !== def.precision) d.p = Math.round(bs.precision);
+  if (!bs.wrapPerMeasure) d.wm = 0;
+  if (bs.wrapMaxCharsPerLine > 0) d.wc = Math.round(bs.wrapMaxCharsPerLine);
+  if (!bs.wrapPreserveItems) d.wp = 0;
+  return Object.keys(d).length > 0 ? d : undefined;
+}
+
+function decodeBeatSwapDelta(raw: unknown): BeatSwapConfig {
+  const base = createDefaultBeatSwapConfig();
+  if (!raw || typeof raw !== 'object') return base;
+  const d = raw as CompactBeatSwapDelta;
+  return {
+    sourceChart: typeof d.src === 'string' ? d.src : base.sourceChart,
+    fallbackBpm:
+      typeof d.b === 'number' && Number.isFinite(d.b) && d.b >= 1 ? d.b : base.fallbackBpm,
+    fallbackDiv:
+      typeof d.d === 'number' && Number.isFinite(d.d) && d.d >= 1
+        ? Math.round(d.d)
+        : base.fallbackDiv,
+    pattern:
+      d.pat === 'swap_1_3' ||
+      d.pat === 'reverse_4' ||
+      d.pat === 'swap_2_4' ||
+      d.pat === 'none'
+        ? d.pat
+        : base.pattern,
+    startBeatOffset:
+      typeof d.off === 'number' && Number.isFinite(d.off)
+        ? Math.max(0, Math.min(3, Math.round(d.off)))
+        : base.startBeatOffset,
+    moveEffectsWithBeat: d.me !== 0,
+    truncateHoldAtBeat: d.th === 1,
+    truncateHoldIndentExpr:
+      typeof d.thi === 'string' ? d.thi : base.truncateHoldIndentExpr,
+    svStyle:
+      d.sv === 'none' ||
+      d.sv === 'snap_freeze' ||
+      d.sv === 'tape_rewind' ||
+      d.sv === 'quantum_blink' ||
+      d.sv === 'offbeat_surge' ||
+      d.sv === 'bait_ambush' ||
+      d.sv === 'glitch_stutter' ||
+      d.sv === 'alphav_switch'
+        ? d.sv
+        : base.svStyle,
+    earlyStreamSwitch: d.es !== 0,
+    svIntensity:
+      typeof d.si === 'number' && Number.isFinite(d.si)
+        ? Math.max(0.5, Math.min(3, d.si))
+        : base.svIntensity,
+    svScope:
+      d.sc === 'every_measure' || d.sc === 'first_measure' || d.sc === 'odd_measures'
+        ? d.sc
+        : base.svScope,
+    visualFx:
+      d.fx === 'none' || d.fx === 'flash' || d.fx === 'glitch' || d.fx === 'neon'
+        ? d.fx
+        : d.fx === 'chromatic'
+        ? 'neon'
+        : base.visualFx,
+    restoreSvAtEnd: d.rs !== 0,
+    precision:
+      typeof d.p === 'number' && Number.isFinite(d.p)
+        ? Math.max(0, Math.min(4, Math.round(d.p)))
+        : base.precision,
+    wrapPerMeasure: d.wm !== 0,
+    wrapMaxCharsPerLine:
+      typeof d.wc === 'number' && Number.isFinite(d.wc)
+        ? Math.max(0, Math.round(d.wc))
+        : base.wrapMaxCharsPerLine,
+    wrapPreserveItems: d.wp !== 0,
+  };
+}
+
+function encodeFakeFixDelta(ff?: FakeFixConfig): CompactFakeFixDelta | undefined {
+  if (!ff) return undefined;
+  const def = createDefaultFakeFixConfig();
+  const d: CompactFakeFixDelta = {};
+  if (ff.sourceChart !== def.sourceChart) d.src = ff.sourceChart;
+  if (Math.abs(ff.viewRingSpeed - def.viewRingSpeed) > 1e-4) d.vs = round4(ff.viewRingSpeed);
+  if (Math.abs(ff.fallbackBpm - def.fallbackBpm) > 1e-6) d.b = round4(ff.fallbackBpm);
+  if (Math.round(ff.fallbackDiv) !== def.fallbackDiv) d.d = Math.round(ff.fallbackDiv);
+  if (ff.wrapMode === 'chars') d.wm = 1;
+  if (ff.wrapEvery > 0) d.w = Math.round(ff.wrapEvery);
+  if (ff.wrapChars > 0) d.wc = Math.round(ff.wrapChars);
+  if (!ff.wrapPreserveItems) d.wp = 0;
+  return Object.keys(d).length > 0 ? d : undefined;
+}
+
+function decodeFakeFixDelta(raw: unknown): FakeFixConfig {
+  const base = createDefaultFakeFixConfig();
+  if (!raw || typeof raw !== 'object') return base;
+  const d = raw as CompactFakeFixDelta;
+  return {
+    sourceChart: typeof d.src === 'string' ? d.src : base.sourceChart,
+    viewRingSpeed:
+      typeof d.vs === 'number' && Number.isFinite(d.vs) && d.vs >= 0.5 && d.vs <= 20
+        ? d.vs
+        : base.viewRingSpeed,
+    fallbackBpm:
+      typeof d.b === 'number' && Number.isFinite(d.b) && d.b >= 1 ? d.b : base.fallbackBpm,
+    fallbackDiv:
+      typeof d.d === 'number' && Number.isFinite(d.d) && d.d >= 1
+        ? Math.round(d.d)
+        : base.fallbackDiv,
+    wrapMode: d.wm === 1 ? 'chars' : 'items',
+    wrapEvery:
+      typeof d.w === 'number' && Number.isFinite(d.w) ? Math.max(0, Math.round(d.w)) : 0,
+    wrapChars:
+      typeof d.wc === 'number' && Number.isFinite(d.wc) ? Math.max(0, Math.round(d.wc)) : 0,
+    wrapPreserveItems: d.wp !== 0,
+  };
+}
+
 export function exportAppStateCode(state: AppExportState): string {
   const { config } = state;
   const defCfg = createDefaultConfig();
@@ -811,6 +1019,8 @@ export function exportAppStateCode(state: AppExportState): string {
   if (state.quickSubFeature === 'aq_sv') payload.qs = 1;
   else if (state.quickSubFeature === 'chart_organize') payload.qs = 2;
   else if (state.quickSubFeature === 'hold_spectrum') payload.qs = 3;
+  else if (state.quickSubFeature === 'beat_swap') payload.qs = 4;
+  else if (state.quickSubFeature === 'fake_fix') payload.qs = 5;
   if (!config.alphaClampBounds) payload.cl = 0;
   if (config.sampleCount !== defCfg.sampleCount) payload.n = config.sampleCount;
   if (config.precision !== defCfg.precision) payload.p = config.precision;
@@ -835,6 +1045,10 @@ export function exportAppStateCode(state: AppExportState): string {
   if (spDelta) payload.sp = spDelta;
   const orgDelta = encodeOrganizeDelta(state.organizeConfig);
   if (orgDelta) payload.org = orgDelta;
+  const bsDelta = encodeBeatSwapDelta(state.beatSwapConfig);
+  if (bsDelta) payload.bs = bsDelta;
+  const ffDelta = encodeFakeFixDelta(state.fakeFixConfig);
+  if (ffDelta) payload.ff = ffDelta;
 
   if (Math.abs(state.playbackBpm - 120) > 1e-6) payload.pb = round4(state.playbackBpm);
   if (Math.round(state.playbackDiv) !== 16) payload.pd = Math.round(state.playbackDiv);
@@ -1131,7 +1345,11 @@ export function importAppStateCode(
     const workspaceMode: AppWorkspaceMode =
       isV3 && alphaMode && data.m === 1 ? 'quick' : 'template';
     const quickSubFeature: QuickSubFeature =
-      isV3 && data.qs === 3
+      isV3 && data.qs === 5
+        ? 'fake_fix'
+        : isV3 && data.qs === 4
+        ? 'beat_swap'
+        : isV3 && data.qs === 3
         ? 'hold_spectrum'
         : isV3 && data.qs === 2
         ? 'chart_organize'
@@ -1142,6 +1360,8 @@ export function importAppStateCode(
     const aqConfig = isV3 ? decodeAqDelta(data.aq) : createDefaultAqConvertConfig();
     const spectrumConfig = isV3 ? decodeSpectrumDelta(data.sp) : createDefaultHoldSpectrumConfig();
     const organizeConfig = isV3 ? decodeOrganizeDelta(data.org) : createDefaultChartOrganizeConfig();
+    const beatSwapConfig = isV3 ? decodeBeatSwapDelta(data.bs) : createDefaultBeatSwapConfig();
+    const fakeFixConfig = isV3 ? decodeFakeFixDelta(data.ff) : createDefaultFakeFixConfig();
     const playbackBpm =
       isV3 && typeof data.pb === 'number' && Number.isFinite(data.pb) && data.pb >= 1
         ? data.pb
@@ -1170,6 +1390,8 @@ export function importAppStateCode(
         aqConfig,
         spectrumConfig,
         organizeConfig,
+        beatSwapConfig,
+        fakeFixConfig,
         playbackBpm,
         playbackDiv,
         baseRingSpeed,

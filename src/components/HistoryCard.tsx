@@ -26,6 +26,8 @@ import {
   resolveQuickDuration,
 } from '../core/quickGen';
 import { AqConvertConfig } from '../core/aqConverter';
+import { BEAT_SWAP_PATTERNS, BEAT_SWAP_SV_PRESETS, BeatSwapConfig } from '../core/beatSwap';
+import { FakeFixConfig } from '../core/fakeOverflowFix';
 import { ChartOrganizeConfig, describeOrganizeAction } from '../core/chartOrganizer';
 import { HoldSpectrumConfig, getEndLaneForStart } from '../core/holdSpectrum';
 import { UI_TEXT } from '../config/uiText';
@@ -48,6 +50,8 @@ export interface HistoryEntry {
   aqConfig?: AqConvertConfig;
   spectrumConfig?: HoldSpectrumConfig;
   organizeConfig?: ChartOrganizeConfig;
+  beatSwapConfig?: BeatSwapConfig;
+  fakeFixConfig?: FakeFixConfig;
   baseRingSpeed?: number;
   seedRefreshCount?: number;
 }
@@ -447,7 +451,34 @@ const HistoryCardInner: React.FC<HistoryCardProps> = ({
                     isQuick && item.quickSubFeature === 'hold_spectrum' && Boolean(item.spectrumConfig);
                   const isOrganize =
                     isQuick && item.quickSubFeature === 'chart_organize' && Boolean(item.organizeConfig);
-                  const varChips = isOrganize && item.organizeConfig
+                  const isBeatSwap =
+                    isQuick && item.quickSubFeature === 'beat_swap' && Boolean(item.beatSwapConfig);
+                  const isFakeFix =
+                    isQuick && item.quickSubFeature === 'fake_fix' && Boolean(item.fakeFixConfig);
+                  const varChips = isFakeFix && item.fakeFixConfig
+                    ? [
+                        {
+                          label: `View 流速 ${item.fakeFixConfig.viewRingSpeed}`,
+                          cls: 'chip-x',
+                        },
+                      ]
+                    : isBeatSwap && item.beatSwapConfig
+                    ? [
+                        {
+                          label:
+                            BEAT_SWAP_PATTERNS.find((p) => p.id === item.beatSwapConfig?.pattern)
+                              ?.label ?? '2 ↔ 4 拍对换',
+                          cls: 'chip-x',
+                        },
+                        {
+                          label: `SV: ${
+                            BEAT_SWAP_SV_PRESETS.find((p) => p.id === item.beatSwapConfig?.svStyle)
+                              ?.name ?? item.beatSwapConfig.svStyle
+                          }${item.beatSwapConfig.svStyle !== 'none' ? ` ${item.beatSwapConfig.svIntensity.toFixed(1)}×` : ''}`,
+                          cls: 'chip-rgb',
+                        },
+                      ]
+                    : isOrganize && item.organizeConfig
                     ? [
                         { label: describeOrganizeAction(item.organizeConfig), cls: 'chip-x' },
                         ...(item.organizeConfig.action === 'clear_effects' &&
@@ -548,7 +579,13 @@ const HistoryCardInner: React.FC<HistoryCardProps> = ({
                         </div>
                       </div>
 
-                      {isOrganize && item.organizeConfig ? (
+                      {isFakeFix && item.fakeFixConfig ? (
+                        <div className="history-detail-stats">
+                          <span>fake超界修复</span>
+                          <span>流速 {item.fakeFixConfig.viewRingSpeed}</span>
+                          <span>{item.charCount} 字</span>
+                        </div>
+                      ) : isOrganize && item.organizeConfig ? (
                         <div className="history-detail-stats">
                           <span>一键整理谱面</span>
                           <span>{describeOrganizeAction(item.organizeConfig)}</span>

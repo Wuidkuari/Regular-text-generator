@@ -1,4 +1,4 @@
-import React, { useCallback } from 'react';
+import React, { useCallback, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { SlidersHorizontal, X } from 'lucide-react';
 import { BezierAnchor } from '../easings/easings';
@@ -149,6 +149,8 @@ const BezierNodeParamDialogInner: React.FC<BezierNodeParamDialogProps> = ({
     [anchor, isStart, isInterior, onUpdateAnchor]
   );
 
+  const backdropDownRef = useRef(false);
+
   if (typeof document === 'undefined') return null;
 
   return createPortal(
@@ -157,7 +159,15 @@ const BezierNodeParamDialogInner: React.FC<BezierNodeParamDialogProps> = ({
       role="dialog"
       aria-modal="true"
       aria-label="编辑贝塞尔节点参数"
-      onClick={onClose}
+      onPointerDown={(e) => {
+        backdropDownRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (backdropDownRef.current && e.target === e.currentTarget) {
+          onClose();
+        }
+        backdropDownRef.current = false;
+      }}
     >
       <div
         className="curve-node-editor-dialog"
@@ -178,8 +188,9 @@ const BezierNodeParamDialogInner: React.FC<BezierNodeParamDialogProps> = ({
           </div>
           <button
             type="button"
-            className="icon-btn"
+            className="curve-node-close-btn"
             aria-label="关闭"
+            title="关闭"
             onClick={onClose}
           >
             <X size={14} />

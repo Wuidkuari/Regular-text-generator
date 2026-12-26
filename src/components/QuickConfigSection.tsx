@@ -1,5 +1,19 @@
-import React, { useMemo } from 'react';
-import { AlertTriangle, AlignLeft, AudioWaveform, Check, ChevronDown, RotateCcw, Sparkles, Wand2, Zap } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import {
+  AlertTriangle,
+  AlignLeft,
+  ArrowLeftRight,
+  AudioWaveform,
+  Check,
+  ChevronDown,
+  EyeOff,
+  MoreHorizontal,
+  RotateCcw,
+  Sparkles,
+  Wand2,
+  Zap,
+} from 'lucide-react';
 import {
   EASING_GROUPS,
   EASING_MAP,
@@ -20,12 +34,16 @@ import {
   toggleQuickTarget,
 } from '../core/quickGen';
 import { AqConvertConfig } from '../core/aqConverter';
+import { BeatSwapConfig } from '../core/beatSwap';
+import { FakeFixConfig } from '../core/fakeOverflowFix';
 import { ChartOrganizeConfig } from '../core/chartOrganizer';
 import { DecodedAudioState, HoldSpectrumConfig } from '../core/holdSpectrum';
 import { UI_TEXT } from '../config/uiText';
 import { playTap, playToggle } from '../utils/sound';
 import { AqConfigSection } from './AqConfigSection';
+import { BeatSwapSection } from './BeatSwapSection';
 import { ChartOrganizeSection } from './ChartOrganizeSection';
+import { FakeFixSection } from './FakeFixSection';
 import { HoldSpectrumSection, SpectrumAudioSyncEvent } from './HoldSpectrumSection';
 import { FormulaEditor } from './FormulaEditor';
 import { NumericInput } from './NumericInput';
@@ -37,6 +55,8 @@ interface QuickConfigSectionProps {
   spectrumConfig: HoldSpectrumConfig;
   audioData: DecodedAudioState | null;
   organizeConfig: ChartOrganizeConfig;
+  beatSwapConfig: BeatSwapConfig;
+  fakeFixConfig: FakeFixConfig;
   baseRingSpeed: number;
   formulaErrors: Record<string, string>;
   pulseGenerate: boolean;
@@ -48,6 +68,8 @@ interface QuickConfigSectionProps {
   onAudioDataChange: (next: DecodedAudioState | null) => void;
   onSpectrumAudioSync?: (event: SpectrumAudioSyncEvent) => void;
   onOrganizeChange: (patch: Partial<ChartOrganizeConfig>) => void;
+  onBeatSwapChange: (patch: Partial<BeatSwapConfig>) => void;
+  onFakeFixChange: (patch: Partial<FakeFixConfig>) => void;
   onGenerate: () => void;
 }
 
@@ -63,6 +85,8 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
   spectrumConfig,
   audioData,
   organizeConfig,
+  beatSwapConfig,
+  fakeFixConfig,
   baseRingSpeed,
   formulaErrors,
   pulseGenerate,
@@ -74,8 +98,55 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
   onAudioDataChange,
   onSpectrumAudioSync,
   onOrganizeChange,
+  onBeatSwapChange,
+  onFakeFixChange,
   onGenerate,
 }) => {
+  const [moreToolsOpen, setMoreToolsOpen] = useState(false);
+  const [moreMenuPos, setMoreMenuPos] = useState<{ top: number; left: number } | null>(null);
+  const moreToolsRef = useRef<HTMLDivElement>(null);
+  const moreBtnRef = useRef<HTMLButtonElement>(null);
+  const moreDropdownRef = useRef<HTMLDivElement>(null);
+  const isMoreToolActive = quickSubFeature === 'beat_swap' || quickSubFeature === 'fake_fix';
+
+  const updateMoreMenuPos = () => {
+    const btn = moreBtnRef.current;
+    if (!btn) return;
+    const rect = btn.getBoundingClientRect();
+    const menuW = 276;
+    const left = Math.max(8, Math.min(window.innerWidth - menuW - 8, rect.left));
+    const top = Math.min(window.innerHeight - 90, rect.bottom + 6);
+    setMoreMenuPos({ top, left });
+  };
+
+  useEffect(() => {
+    if (!moreToolsOpen) return;
+    updateMoreMenuPos();
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (
+        moreToolsRef.current?.contains(target) ||
+        moreDropdownRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setMoreToolsOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMoreToolsOpen(false);
+    };
+    const onScrollOrResize = () => updateMoreMenuPos();
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('resize', onScrollOrResize);
+    window.addEventListener('scroll', onScrollOrResize, true);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('resize', onScrollOrResize);
+      window.removeEventListener('scroll', onScrollOrResize, true);
+    };
+  }, [moreToolsOpen]);
   const ch = quickConfig.channel;
   const isSlide = quickConfig.positionMode === 'slide';
   const easing = EASING_MAP[ch.easingId] ?? EASINGS[0];
@@ -218,12 +289,94 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
           className={`quick-subfeature-pill org-pill ${quickSubFeature === 'chart_organize' ? 'active' : ''}`}
           onClick={() => {
             if (quickSubFeature !== 'chart_organize') playTap();
+            setMoreToolsOpen(false);
             onQuickSubFeatureChange('chart_organize');
           }}
         >
           <AlignLeft size={11} />
           <span>一键整理谱面</span>
         </button>
+
+        {/* Collapsible "更多工具" dropdown (portaled to document.body so it ALWAYS floats on top) */}
+        <div className="quick-more-tools-wrap" ref={moreToolsRef}>
+          <button
+            ref={moreBtnRef}
+            type="button"
+            className={`quick-subfeature-pill more-pill ${isMoreToolActive ? 'active' : ''} ${
+              moreToolsOpen ? 'open' : ''
+            }`}
+            aria-haspopup="menu"
+            aria-expanded={moreToolsOpen}
+            title="展开更多小众整活/特化制谱小工具"
+            onClick={() => {
+              playTap();
+              setMoreToolsOpen((v) => !v);
+            }}
+          >
+            <MoreHorizontal size={12} />
+            <span>
+              {quickSubFeature === 'beat_swap'
+                ? '更多 · 拍位互换/特效'
+                : quickSubFeature === 'fake_fix'
+                ? '更多 · fake超界修复'
+                : '更多工具'}
+            </span>
+            <ChevronDown
+              size={11}
+              className={`quick-more-chevron ${moreToolsOpen ? 'open' : ''}`}
+            />
+          </button>
+          {moreToolsOpen &&
+            moreMenuPos &&
+            typeof document !== 'undefined' &&
+            createPortal(
+              <div
+                ref={moreDropdownRef}
+                className="quick-more-dropdown"
+                role="menu"
+                aria-label="更多妙妙小工具"
+                style={{
+                  position: 'fixed',
+                  top: `${moreMenuPos.top}px`,
+                  left: `${moreMenuPos.left}px`,
+                }}
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`quick-more-item ${quickSubFeature === 'beat_swap' ? 'active' : ''}`}
+                  onClick={() => {
+                    playTap();
+                    setMoreToolsOpen(false);
+                    onQuickSubFeatureChange('beat_swap');
+                  }}
+                >
+                  <span className="quick-more-item-head">
+                    <ArrowLeftRight size={12} />
+                    <span>拍位互换以及更多预制SV/特效</span>
+                  </span>
+                  <span className="quick-more-item-sub">拍位互换 · 突变 SV · 交替切换音符流</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`quick-more-item ${quickSubFeature === 'fake_fix' ? 'active' : ''}`}
+                  onClick={() => {
+                    playTap();
+                    setMoreToolsOpen(false);
+                    onQuickSubFeatureChange('fake_fix');
+                  }}
+                >
+                  <span className="quick-more-item-head">
+                    <EyeOff size={12} />
+                    <span>fake超界修复</span>
+                  </span>
+                  <span className="quick-more-item-sub">自动 ALPHAV 隐藏与并行流分流，消除 FAKE 滞留</span>
+                </button>
+              </div>,
+              document.body
+            )}
+        </div>
         {quickSubFeature === 'note_position' && (
           <button
             type="button"
@@ -263,6 +416,20 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
           organizeConfig={organizeConfig}
           pulseGenerate={pulseGenerate}
           onOrganizeChange={onOrganizeChange}
+          onGenerate={onGenerate}
+        />
+      ) : quickSubFeature === 'beat_swap' ? (
+        <BeatSwapSection
+          beatSwapConfig={beatSwapConfig}
+          pulseGenerate={pulseGenerate}
+          onBeatSwapChange={onBeatSwapChange}
+          onGenerate={onGenerate}
+        />
+      ) : quickSubFeature === 'fake_fix' ? (
+        <FakeFixSection
+          fakeFixConfig={fakeFixConfig}
+          pulseGenerate={pulseGenerate}
+          onFakeFixChange={onFakeFixChange}
           onGenerate={onGenerate}
         />
       ) : (

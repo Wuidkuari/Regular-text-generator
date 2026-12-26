@@ -36,7 +36,13 @@ import {
 } from './quickSvFuncFitter';
 
 export type AppWorkspaceMode = 'template' | 'quick';
-export type QuickSubFeature = 'note_position' | 'aq_sv' | 'hold_spectrum' | 'chart_organize';
+export type QuickSubFeature =
+  | 'note_position'
+  | 'aq_sv'
+  | 'hold_spectrum'
+  | 'chart_organize'
+  | 'beat_swap'
+  | 'fake_fix';
 export type QuickNoteTarget = 'tap' | 'hold' | 'star' | 'slide' | 'break' | 'each' | 'mine';
 export type QuickPositionMode = 'tap' | 'hold_tail' | 'slide';
 

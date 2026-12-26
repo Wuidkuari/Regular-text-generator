@@ -12,7 +12,9 @@
     "build:exe": "npm run build && python desktop/build_exe.py"
   },
   "dependencies": {
+    "@breezystack/lamejs": "^1.2.7",
     "lucide-react": "^0.511.0",
+    "mp4-muxer": "^5.2.2",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
   },

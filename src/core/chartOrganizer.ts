@@ -27,12 +27,16 @@ import {
   filterChartNotesSelective,
 } from './chartNoteFilter';
 import { approximateHighDivisionsInChart } from './chartDivApprox';
+import {
+  ChartBpmTransformMode,
+  transformChartBpm,
+} from './chartBpmConvert';
 
 export {
   ORGANIZE_NOTE_ATTR_OPTIONS,
   ORGANIZE_NOTE_CATEGORY_OPTIONS,
 };
-export type { OrganizeNoteAttr, OrganizeNoteCategory };
+export type { OrganizeNoteAttr, OrganizeNoteCategory, ChartBpmTransformMode };
 
 export type ChartOrganizeAction =
   | 'clear_all'
@@ -76,6 +80,16 @@ export interface ChartOrganizeConfig {
   moveDivToLineStart: boolean;
   /** In 'format_chart' mode: approximate subdivisions exceeding this value (0 = disabled) */
   maxApproxDiv: number;
+  /** In 'format_chart' mode: BPM transform ('none' | 'double' | 'half' | 'custom') */
+  bpmTransformMode: ChartBpmTransformMode;
+  /** Target BPM when bpmTransformMode === 'custom' */
+  bpmTargetValue: number;
+  /** Max subdivision allowed during BPM conversion */
+  bpmMaxDiv: number;
+  /** Update Hold / TouchHold / Slide durations to keep real duration under new BPM (default true) */
+  bpmAdjustDurations: boolean;
+  /** Update Slide start wait timing to keep original launch time under new BPM (default true) */
+  bpmAdjustSlideWait: boolean;
   /** In 'format_chart' mode: per-line wrap mode ('items' = slots per line, 'chars' = chars per line) */
   wrapMode: WrapMode;
   /** In 'format_chart' mode: slots per line when wrapMode === 'items' (0 = disabled) */
@@ -101,6 +115,11 @@ export function createDefaultChartOrganizeConfig(): ChartOrganizeConfig {
     removeNoteAttrs: [],
     moveDivToLineStart: true,
     maxApproxDiv: 0,
+    bpmTransformMode: 'none',
+    bpmTargetValue: 120,
+    bpmMaxDiv: 256,
+    bpmAdjustDurations: true,
+    bpmAdjustSlideWait: true,
     wrapMode: 'items',
     wrapEvery: 0,
     wrapChars: 0,
@@ -729,6 +748,7 @@ export function runChartOrganize(cfg: ChartOrganizeConfig): GenerationResult {
   let outputText = cfg.sourceChart;
   const validations: Array<{ label: string; passed: boolean }> = [];
 
+  let bpmWarningMsg: string | null = null;
   if (cfg.action === 'clear_all') {
     outputText = stripNotesAndOptionallyEffects(cfg.sourceChart, false);
     validations.push({ label: '操作: 一键清空谱面', passed: true });
@@ -776,6 +796,39 @@ export function runChartOrganize(cfg: ChartOrganizeConfig): GenerationResult {
     let formatted = cfg.sourceChart;
     const parts: string[] = [];
     let approxInfo: { maxNoteOffsetMs: number; runsSimplified: number } | null = null;
+
+    if (cfg.bpmTransformMode !== 'none') {
+      // Reuse the preceding "过高分音近似至 ... 以下" cap directly (no redundant BPM max-div setting)
+      const effectiveBpmMaxDiv =
+        cfg.maxApproxDiv > 0
+          ? Math.max(4, Math.round(cfg.maxApproxDiv))
+          : cfg.bpmTransformMode === 'custom'
+          ? 256
+          : 4096;
+      const bpmRes = transformChartBpm(formatted, {
+        mode: cfg.bpmTransformMode,
+        targetBpm: cfg.bpmTargetValue,
+        maxDiv: effectiveBpmMaxDiv,
+        adjustHoldSlideDuration: cfg.bpmAdjustDurations,
+        adjustSlideWait: cfg.bpmAdjustSlideWait,
+      });
+      formatted = bpmRes.output;
+      bpmWarningMsg = bpmRes.warningMessage;
+      parts.push(
+        cfg.bpmTransformMode === 'double'
+          ? 'BPM×2'
+          : cfg.bpmTransformMode === 'half'
+          ? 'BPM÷2'
+          : `BPM→${cfg.bpmTargetValue}`
+      );
+      if (bpmRes.inexact || bpmRes.exceededMaxDiv) {
+        validations.push({
+          label: `BPM近似最大偏移 ${bpmRes.maxOffsetMs.toFixed(2)} ms`,
+          passed: true,
+        });
+      }
+    }
+
     if (cfg.maxApproxDiv > 0) {
       const approx = approximateHighDivisionsInChart(formatted, cfg.maxApproxDiv);
       formatted = approx.output;
@@ -811,6 +864,14 @@ export function runChartOrganize(cfg: ChartOrganizeConfig): GenerationResult {
   }
 
   const alphaOutputReport = analyzeAlphaOutput(outputText);
+  if (bpmWarningMsg) {
+    alphaOutputReport.issues.unshift({
+      severity: 'warning',
+      code: 'syntax',
+      message: bpmWarningMsg,
+    });
+    alphaOutputReport.hasWarnings = true;
+  }
   return {
     ok: true,
     allValid: true,
@@ -843,6 +904,9 @@ export function describeOrganizeAction(cfg: ChartOrganizeConfig): string {
     return `清空特效(${cmdLabel})`;
   }
   const parts: string[] = [];
+  if (cfg.bpmTransformMode === 'double') parts.push('BPM×2');
+  else if (cfg.bpmTransformMode === 'half') parts.push('BPM÷2');
+  else if (cfg.bpmTransformMode === 'custom') parts.push(`BPM→${cfg.bpmTargetValue}`);
   if (cfg.moveDivToLineStart) parts.push('分音至段首');
   if (cfg.wrapMode === 'items' && cfg.wrapEvery > 0) parts.push(`每${cfg.wrapEvery}槽`);
   else if (cfg.wrapMode === 'chars' && cfg.wrapChars > 0) parts.push(`每${cfg.wrapChars}字`);

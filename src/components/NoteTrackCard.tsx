@@ -30,6 +30,10 @@ interface NoteTrackCardProps {
   baseRingSpeed: number;
   playbackRate: number;
   loop: boolean;
+  previewModeToggle?: {
+    mode: 'single' | 'all_lanes';
+    onChange: (next: 'single' | 'all_lanes') => void;
+  };
   onBaseRingSpeedChange: (next: number) => void;
   onPlaybackRateChange: (next: number) => void;
   onLoopChange: (next: boolean) => void;
@@ -134,6 +138,7 @@ const NoteTrackCardInner: React.FC<NoteTrackCardProps> = ({
   baseRingSpeed,
   playbackRate,
   loop,
+  previewModeToggle,
   onBaseRingSpeedChange,
   onPlaybackRateChange,
   onLoopChange,
@@ -752,6 +757,44 @@ const NoteTrackCardInner: React.FC<NoteTrackCardProps> = ({
           </div>
         )}
       </div>
+
+      {/* Optional Single / All-Lanes Preview Mode Switch (e.g. Chart Organizer) */}
+      {previewModeToggle && (
+        <div
+          className="mini-segment note-track-mode-seg"
+          role="tablist"
+          aria-label="预览模式切换"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={previewModeToggle.mode === 'single'}
+            className={`mini-seg-btn seg-cyan ${
+              previewModeToggle.mode === 'single' ? 'active' : ''
+            }`}
+            onClick={() => {
+              if (previewModeToggle.mode !== 'single') playTap();
+              previewModeToggle.onChange('single');
+            }}
+          >
+            单音符
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={previewModeToggle.mode === 'all_lanes'}
+            className={`mini-seg-btn seg-pink ${
+              previewModeToggle.mode === 'all_lanes' ? 'active' : ''
+            }`}
+            onClick={() => {
+              if (previewModeToggle.mode !== 'all_lanes') playTap();
+              previewModeToggle.onChange('all_lanes');
+            }}
+          >
+            全轨道
+          </button>
+        </div>
+      )}
 
       {/* Selected Note Pill & Ring Speed Setting */}
       <div className="note-track-meta">
@@ -1662,10 +1705,10 @@ const NoteTrackCardInner: React.FC<NoteTrackCardProps> = ({
         )}
       </div>
 
-      {/* Playback Controls, Speed Rate & Scrubber (synced to full output chart duration) */}
+      {/* Playback Controls, Speed Rate & Scrubber (clamped to selected note hit-complete time) */}
       <div className="note-track-controls">
         <div className="note-track-time-row">
-          <span className="note-time-range" title="当前谱面时刻 / 输出谱面总时长">
+          <span className="note-time-range" title="当前谱面时刻 / 选中音符击打完毕时刻">
             {sim
               ? `${playTime.toFixed(2)}s / ${sim.windowEnd.toFixed(2)}s`
               : `0.00s / ${parsedChart.totalDuration.toFixed(2)}s`}

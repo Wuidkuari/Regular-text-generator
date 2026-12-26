@@ -70,6 +70,21 @@ import {
   createDefaultAqConvertConfig,
 } from './core/aqConverter';
 import {
+  BEAT_SWAP_SV_PRESETS,
+  BeatSwapConfig,
+  areBeatSwapConfigsEqual,
+  cloneBeatSwapConfig,
+  createDefaultBeatSwapConfig,
+  generateBeatSwapResult,
+} from './core/beatSwap';
+import {
+  FakeFixConfig,
+  areFakeFixConfigsEqual,
+  cloneFakeFixConfig,
+  createDefaultFakeFixConfig,
+  runFakeOverflowFix,
+} from './core/fakeOverflowFix';
+import {
   ChartOrganizeConfig,
   areChartOrganizeConfigsEqual,
   cloneChartOrganizeConfig,
@@ -272,6 +287,16 @@ export const App: React.FC = () => {
   );
   const organizeConfigRef = useRef<ChartOrganizeConfig>(organizeConfig);
   organizeConfigRef.current = organizeConfig;
+  const [beatSwapConfig, setBeatSwapConfig] = useState<BeatSwapConfig>(() =>
+    createDefaultBeatSwapConfig()
+  );
+  const beatSwapConfigRef = useRef<BeatSwapConfig>(beatSwapConfig);
+  beatSwapConfigRef.current = beatSwapConfig;
+  const [fakeFixConfig, setFakeFixConfig] = useState<FakeFixConfig>(() =>
+    createDefaultFakeFixConfig()
+  );
+  const fakeFixConfigRef = useRef<FakeFixConfig>(fakeFixConfig);
+  fakeFixConfigRef.current = fakeFixConfig;
   const [baseRingSpeed, setBaseRingSpeed] = useState<number>(7.5);
   const baseRingSpeedRef = useRef<number>(7.5);
   baseRingSpeedRef.current = baseRingSpeed;
@@ -281,6 +306,7 @@ export const App: React.FC = () => {
   const [trackLoop, setTrackLoop] = useState<boolean>(true);
   const trackLoopRef = useRef<boolean>(true);
   trackLoopRef.current = trackLoop;
+  const [organizePreviewMode, setOrganizePreviewMode] = useState<'single' | 'all_lanes'>('single');
 
   // Audio playback <-> 8-lane preview sync (locks rate to 1x while playing, restores previous rate on stop)
   const [externalTrackSync, setExternalTrackSync] = useState<ExternalTrackSyncSignal | null>(null);
@@ -327,6 +353,14 @@ export const App: React.FC = () => {
     () => runChartOrganize(organizeConfig),
     [organizeConfig]
   );
+  const beatSwapResult = useMemo(
+    () => generateBeatSwapResult(beatSwapConfig),
+    [beatSwapConfig]
+  );
+  const fakeFixResult = useMemo(
+    () => runFakeOverflowFix(fakeFixConfig),
+    [fakeFixConfig]
+  );
   const quickDurRes = useMemo(
     () =>
       resolveQuickDuration(
@@ -348,12 +382,18 @@ export const App: React.FC = () => {
   const isAqActive = isQuickActive && quickSubFeature === 'aq_sv';
   const isSpectrumActive = isQuickActive && quickSubFeature === 'hold_spectrum';
   const isOrganizeActive = isQuickActive && quickSubFeature === 'chart_organize';
+  const isBeatSwapActive = isQuickActive && quickSubFeature === 'beat_swap';
+  const isFakeFixActive = isQuickActive && quickSubFeature === 'fake_fix';
   const result = isAqActive
     ? aqResult
     : isSpectrumActive
     ? spectrumResult
     : isOrganizeActive
     ? organizeResult
+    : isBeatSwapActive
+    ? beatSwapResult
+    : isFakeFixActive
+    ? fakeFixResult
     : isQuickPosActive
     ? quickResult
     : templateResult;
@@ -438,6 +478,10 @@ export const App: React.FC = () => {
 
   const effectiveBpm = isAqActive
     ? aqConfig.fallbackBpm
+    : isBeatSwapActive
+    ? beatSwapResult.hoistedBpm ?? beatSwapConfig.fallbackBpm
+    : isFakeFixActive
+    ? fakeFixResult.hoistedBpm ?? fakeFixConfig.fallbackBpm
     : isSpectrumActive
     ? spectrumConfig.bpm
     : isQuickPosActive
@@ -445,6 +489,10 @@ export const App: React.FC = () => {
     : playbackBpm;
   const effectiveDiv = isAqActive
     ? aqConfig.fallbackDiv
+    : isBeatSwapActive
+    ? beatSwapResult.hoistedDiv ?? beatSwapConfig.fallbackDiv
+    : isFakeFixActive
+    ? fakeFixResult.hoistedDiv ?? fakeFixConfig.fallbackDiv
     : isSpectrumActive
     ? spectrumConfig.div
     : isQuickPosActive
@@ -900,6 +948,14 @@ export const App: React.FC = () => {
     setOrganizeConfig((prev) => ({ ...prev, ...patch }));
   }, []);
 
+  const handleBeatSwapChange = useCallback((patch: Partial<BeatSwapConfig>) => {
+    setBeatSwapConfig((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const handleFakeFixChange = useCallback((patch: Partial<FakeFixConfig>) => {
+    setFakeFixConfig((prev) => ({ ...prev, ...patch }));
+  }, []);
+
   const handleQuickSubFeatureChange = useCallback((next: QuickSubFeature) => {
     quickSubFeatureRef.current = next;
     setQuickSubFeature(next);
@@ -1044,6 +1100,8 @@ export const App: React.FC = () => {
       aqConfig: aqConfigRef.current,
       spectrumConfig: spectrumConfigRef.current,
       organizeConfig: organizeConfigRef.current,
+      beatSwapConfig: beatSwapConfigRef.current,
+      fakeFixConfig: fakeFixConfigRef.current,
       playbackBpm: playbackBpmRef.current,
       playbackDiv: playbackDivRef.current,
       baseRingSpeed: baseRingSpeedRef.current,
@@ -1065,6 +1123,8 @@ export const App: React.FC = () => {
     setAqConfig(next.aqConfig);
     setSpectrumConfig(next.spectrumConfig);
     setOrganizeConfig(next.organizeConfig);
+    if (next.beatSwapConfig) setBeatSwapConfig(next.beatSwapConfig);
+    if (next.fakeFixConfig) setFakeFixConfig(next.fakeFixConfig);
     setPlaybackBpm(next.playbackBpm);
     setPlaybackDiv(next.playbackDiv);
     setBaseRingSpeed(next.baseRingSpeed);
@@ -1080,6 +1140,10 @@ export const App: React.FC = () => {
           ? generateHoldSpectrumChart(next.spectrumConfig, audioDataRef.current, next.baseRingSpeed).outputText
           : next.quickSubFeature === 'chart_organize'
           ? runChartOrganize(next.organizeConfig).outputText
+          : next.quickSubFeature === 'beat_swap'
+          ? generateBeatSwapResult(next.beatSwapConfig ?? createDefaultBeatSwapConfig()).outputText
+          : next.quickSubFeature === 'fake_fix'
+          ? runFakeOverflowFix(next.fakeFixConfig ?? createDefaultFakeFixConfig()).outputText
           : generateQuickPositionResult(next.quickConfig, next.baseRingSpeed).outputText
         : generateText(next.config).outputText;
     setEditableOutput(importedOutput);
@@ -1095,6 +1159,146 @@ export const App: React.FC = () => {
     playGenerate();
 
     if (workspaceModeRef.current === 'quick' && configRef.current.alphaMode) {
+      if (quickSubFeatureRef.current === 'fake_fix') {
+        const curFf = fakeFixConfigRef.current;
+        const nextRes = runFakeOverflowFix(curFf);
+        autoRefreshOutputRef.current = true;
+        setAutoRefreshOutput(true);
+        setEditableOutput(nextRes.outputText);
+        setSelectedSlotIndex(null);
+        setOutputFlash((n) => n + 1);
+        setPulseGenerate(true);
+        setTimeout(() => setPulseGenerate(false), 260);
+
+        const hasError = !nextRes.ok || !nextRes.allValid || Boolean(nextRes.alphaOutputReport?.hasErrors);
+        const hasWarn = Boolean(nextRes.alphaOutputReport?.hasWarnings);
+        const status: HistoryEntryStatus = hasError ? 'error' : hasWarn ? 'warn' : 'ok';
+        const firstWarn = nextRes.alphaOutputReport?.issues.find((i) => i.severity === 'warning')?.message;
+        const statusTitle = hasError
+          ? nextRes.errorMessage ?? '修复失败'
+          : hasWarn
+          ? firstWarn ?? '存在警告'
+          : '修复完成';
+        const charCount = nextRes.outputText.length;
+        const summary = `fake超界修复 · 流速${curFf.viewRingSpeed} · ${charCount}字`;
+
+        const latest = historyRef.current[0];
+        if (
+          latest &&
+          latest.workspaceMode === 'quick' &&
+          latest.quickSubFeature === 'fake_fix' &&
+          latest.fakeFixConfig &&
+          areFakeFixConfigsEqual(curFf, latest.fakeFixConfig)
+        ) {
+          const updatedEntry: HistoryEntry = {
+            ...latest,
+            timestamp: formatNowTime(),
+            summary,
+            charCount,
+            status,
+            statusTitle,
+            outputText: nextRes.outputText || nextRes.errorMessage || '修复失败',
+            fakeFixConfig: cloneFakeFixConfig(curFf),
+            seedRefreshCount: (latest.seedRefreshCount ?? 0) + 1,
+          };
+          setHistory((prev) =>
+            prev.length > 0 ? [updatedEntry, ...prev.slice(1)] : [updatedEntry]
+          );
+          setActiveHistoryId(latest.id);
+          setHistoryRefreshSignal({ id: latest.id, tick: Date.now() });
+          return;
+        }
+
+        const id = `hist_${Date.now()}_${historySeq++}`;
+        const entry: HistoryEntry = {
+          id,
+          timestamp: formatNowTime(),
+          summary,
+          charCount,
+          status,
+          statusTitle,
+          outputText: nextRes.outputText || nextRes.errorMessage || '修复失败',
+          config: cloneConfig(configRef.current),
+          workspaceMode: 'quick',
+          quickSubFeature: 'fake_fix',
+          fakeFixConfig: cloneFakeFixConfig(curFf),
+        };
+        setHistory((prev) => [entry, ...prev].slice(0, 50));
+        setActiveHistoryId(id);
+        return;
+      }
+
+      if (quickSubFeatureRef.current === 'beat_swap') {
+        const curBs = beatSwapConfigRef.current;
+        const nextRes = generateBeatSwapResult(curBs);
+        autoRefreshOutputRef.current = true;
+        setAutoRefreshOutput(true);
+        setEditableOutput(nextRes.outputText);
+        setSelectedSlotIndex(null);
+        setOutputFlash((n) => n + 1);
+        setPulseGenerate(true);
+        setTimeout(() => setPulseGenerate(false), 260);
+
+        const hasError = !nextRes.ok || !nextRes.allValid || Boolean(nextRes.alphaOutputReport?.hasErrors);
+        const hasWarn = Boolean(nextRes.alphaOutputReport?.hasWarnings);
+        const status: HistoryEntryStatus = hasError ? 'error' : hasWarn ? 'warn' : 'ok';
+        const firstWarn = nextRes.alphaOutputReport?.issues.find((i) => i.severity === 'warning')?.message;
+        const statusTitle = hasError
+          ? nextRes.errorMessage ?? '生成失败'
+          : hasWarn
+          ? firstWarn ?? '存在警告'
+          : '生成完成';
+        const presetName =
+          BEAT_SWAP_SV_PRESETS.find((p) => p.id === curBs.svStyle)?.name ?? curBs.svStyle;
+        const charCount = nextRes.outputText.length;
+        const summary = `拍位互换/特效 · ${presetName} · ${charCount}字`;
+
+        const latest = historyRef.current[0];
+        if (
+          latest &&
+          latest.workspaceMode === 'quick' &&
+          latest.quickSubFeature === 'beat_swap' &&
+          latest.beatSwapConfig &&
+          areBeatSwapConfigsEqual(curBs, latest.beatSwapConfig)
+        ) {
+          const updatedEntry: HistoryEntry = {
+            ...latest,
+            timestamp: formatNowTime(),
+            summary,
+            charCount,
+            status,
+            statusTitle,
+            outputText: nextRes.outputText || nextRes.errorMessage || '生成失败',
+            beatSwapConfig: cloneBeatSwapConfig(curBs),
+            seedRefreshCount: (latest.seedRefreshCount ?? 0) + 1,
+          };
+          setHistory((prev) =>
+            prev.length > 0 ? [updatedEntry, ...prev.slice(1)] : [updatedEntry]
+          );
+          setActiveHistoryId(latest.id);
+          setHistoryRefreshSignal({ id: latest.id, tick: Date.now() });
+          return;
+        }
+
+        const id = `hist_${Date.now()}_${historySeq++}`;
+        const entry: HistoryEntry = {
+          id,
+          timestamp: formatNowTime(),
+          summary,
+          charCount,
+          status,
+          statusTitle,
+          outputText: nextRes.outputText || nextRes.errorMessage || '生成失败',
+          config: cloneConfig(configRef.current),
+          workspaceMode: 'quick',
+          quickSubFeature: 'beat_swap',
+          beatSwapConfig: cloneBeatSwapConfig(curBs),
+        };
+        setHistory((prev) => [entry, ...prev].slice(0, 50));
+        setActiveHistoryId(id);
+        return;
+      }
+
       if (quickSubFeatureRef.current === 'chart_organize') {
         const curOrg = organizeConfigRef.current;
         const nextRes = runChartOrganize(curOrg);
@@ -1515,7 +1719,23 @@ export const App: React.FC = () => {
     playRestore();
     autoRefreshOutputRef.current = true;
     setAutoRefreshOutput(true);
-    if (entry.workspaceMode === 'quick' && entry.quickSubFeature === 'chart_organize' && entry.organizeConfig) {
+    if (entry.workspaceMode === 'quick' && entry.quickSubFeature === 'fake_fix' && entry.fakeFixConfig) {
+      workspaceModeRef.current = 'quick';
+      quickSubFeatureRef.current = 'fake_fix';
+      setWorkspaceMode('quick');
+      setQuickSubFeature('fake_fix');
+      setConfig((prev) => ({ ...prev, alphaMode: true }));
+      setFakeFixConfig(cloneFakeFixConfig(entry.fakeFixConfig));
+      setSelectedSlotIndex(null);
+    } else if (entry.workspaceMode === 'quick' && entry.quickSubFeature === 'beat_swap' && entry.beatSwapConfig) {
+      workspaceModeRef.current = 'quick';
+      quickSubFeatureRef.current = 'beat_swap';
+      setWorkspaceMode('quick');
+      setQuickSubFeature('beat_swap');
+      setConfig((prev) => ({ ...prev, alphaMode: true }));
+      setBeatSwapConfig(cloneBeatSwapConfig(entry.beatSwapConfig));
+      setSelectedSlotIndex(null);
+    } else if (entry.workspaceMode === 'quick' && entry.quickSubFeature === 'chart_organize' && entry.organizeConfig) {
       workspaceModeRef.current = 'quick';
       quickSubFeatureRef.current = 'chart_organize';
       setWorkspaceMode('quick');
@@ -1716,12 +1936,19 @@ export const App: React.FC = () => {
     };
   }, [isQuickActive, config, quickConfig, quickDurRes]);
 
+  const isAllLanesMonitor =
+    isAqActive ||
+    isSpectrumActive ||
+    isBeatSwapActive ||
+    isFakeFixActive ||
+    (isOrganizeActive && organizePreviewMode === 'all_lanes');
+
   return (
     <main className={activeAlphaUi ? 'app-shell has-monitor' : 'app-shell'}>
       <div
         className={
           activeAlphaUi
-            ? isAqActive || isSpectrumActive
+            ? isAllLanesMonitor
               ? 'app-grid has-monitor aq-lanes'
               : 'app-grid has-monitor'
             : 'app-grid'
@@ -1737,6 +1964,8 @@ export const App: React.FC = () => {
             spectrumConfig={spectrumConfig}
             audioData={audioData}
             organizeConfig={organizeConfig}
+            beatSwapConfig={beatSwapConfig}
+            fakeFixConfig={fakeFixConfig}
             baseRingSpeed={baseRingSpeed}
             formulaErrors={result.formulaErrors}
             alphaTemplateReport={
@@ -1752,6 +1981,8 @@ export const App: React.FC = () => {
             onAudioDataChange={setAudioData}
             onSpectrumAudioSync={handleSpectrumAudioSync}
             onOrganizeChange={handleOrganizeChange}
+            onBeatSwapChange={handleBeatSwapChange}
+            onFakeFixChange={handleFakeFixChange}
             onChange={handleConfigChange}
             onToggleAlphaMode={handleToggleAlphaMode}
             onAddVariable={handleAddVariable}
@@ -1782,7 +2013,7 @@ export const App: React.FC = () => {
         </div>
 
         <div className="right-stack">
-          {!isAqActive && !isSpectrumActive && !isOrganizeActive && (
+          {!isAqActive && !isSpectrumActive && !isOrganizeActive && !isBeatSwapActive && !isFakeFixActive && (
           <CurveCard
             config={effectiveCurveConfig}
             samples={result.samples}
@@ -1836,31 +2067,50 @@ export const App: React.FC = () => {
             alphaClampBounds={config.alphaClampBounds}
             flashTrigger={outputFlash}
             autoRefreshOutput={autoRefreshOutput}
-            selectedNoteRange={isAqActive || isSpectrumActive ? null : selectedNoteRange}
+            selectedNoteRange={isAllLanesMonitor ? null : selectedNoteRange}
             activePlaybackSlotRange={activePlaybackSlotRange}
             onToggleAutoRefreshOutput={handleToggleAutoRefreshOutput}
             onToggleClampBounds={handleToggleClampBounds}
             onOutputChange={handleManualOutputChange}
-            onTextSelectionChange={isAqActive || isSpectrumActive ? undefined : handleOutputSelectionChange}
+            onTextSelectionChange={
+              isAllLanesMonitor ? undefined : handleOutputSelectionChange
+            }
           />
         </div>
 
         {activeAlphaUi &&
-          (isAqActive || isSpectrumActive ? (
+          (isAllLanesMonitor ? (
             <AqStreamLaneCard
               parsedChart={parsedMonitorChart}
-              baseRingSpeed={baseRingSpeed}
+              baseRingSpeed={isFakeFixActive ? fakeFixConfig.viewRingSpeed : baseRingSpeed}
               playbackRate={trackPlaybackRate}
               loop={trackLoop}
               expandReachableBounds={isSpectrumActive}
               externalSync={isSpectrumActive ? externalTrackSync : null}
               lockPlaybackRate={isSpectrumActive && audioRateLocked}
+              previewModeToggle={
+                isOrganizeActive
+                  ? { mode: organizePreviewMode, onChange: setOrganizePreviewMode }
+                  : undefined
+              }
               emptySubtitle={
                 isSpectrumActive
                   ? '请先在左侧上传音频文件并生成频谱模拟'
+                  : isBeatSwapActive
+                  ? '请在左侧输入谱面段落并生成拍位互换/特效预览'
+                  : isFakeFixActive
+                  ? '请在左侧输入包含 FAKE 音符的谱面段落'
+                  : isOrganizeActive
+                  ? '请在左侧输入待整理的谱面段落'
                   : undefined
               }
-              onBaseRingSpeedChange={setBaseRingSpeed}
+              onBaseRingSpeedChange={(v) => {
+                if (isFakeFixActive) {
+                  handleFakeFixChange({ viewRingSpeed: v });
+                } else {
+                  setBaseRingSpeed(v);
+                }
+              }}
               onPlaybackRateChange={setTrackPlaybackRate}
               onLoopChange={setTrackLoop}
               onActivePlaybackSlotChange={setActivePlaybackSlotRange}
@@ -1873,6 +2123,11 @@ export const App: React.FC = () => {
               baseRingSpeed={baseRingSpeed}
               playbackRate={trackPlaybackRate}
               loop={trackLoop}
+              previewModeToggle={
+                isOrganizeActive
+                  ? { mode: organizePreviewMode, onChange: setOrganizePreviewMode }
+                  : undefined
+              }
               onBaseRingSpeedChange={setBaseRingSpeed}
               onPlaybackRateChange={setTrackPlaybackRate}
               onLoopChange={setTrackLoop}

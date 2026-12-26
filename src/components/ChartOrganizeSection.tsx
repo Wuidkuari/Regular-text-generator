@@ -17,6 +17,7 @@ import {
   analyzeAlphaOutput,
 } from '../core/alphaSyntax';
 import {
+  ChartBpmTransformMode,
   ChartOrganizeAction,
   ChartOrganizeConfig,
   ORGANIZE_COMMAND_GROUPS,
@@ -600,6 +601,106 @@ export const ChartOrganizeSection: React.FC<ChartOrganizeSectionProps> = ({
               onCommit={(maxApproxDiv) => onOrganizeChange({ maxApproxDiv })}
             />
             <span className="wrap-affix">以下</span>
+          </div>
+
+          {/* BPM Transform (Double / Half / Arbitrary BPM) */}
+          <div className="field-group org-bpm-sub">
+            <div className="field-label-row">
+              <span
+                className="field-label"
+                title="在不改变原谱音符实际击打时刻与时值的前提下转换 BPM（受最大分音约束）"
+              >
+                BPM 转换
+              </span>
+            </div>
+            <div className="org-bpm-mode-grid" role="radiogroup" aria-label="BPM 转换模式">
+              {(
+                [
+                  { id: 'none', label: '不改变' },
+                  { id: 'double', label: 'BPM 翻倍' },
+                  { id: 'half', label: 'BPM 减半' },
+                  { id: 'custom', label: '任意 BPM' },
+                ] as ReadonlyArray<{ id: ChartBpmTransformMode; label: string }>
+              ).map((m) => {
+                const active = organizeConfig.bpmTransformMode === m.id;
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    className={`quick-target-btn ${active ? 'active' : ''}`}
+                    onClick={() => {
+                      if (!active) playTap();
+                      onOrganizeChange({ bpmTransformMode: m.id });
+                    }}
+                  >
+                    {m.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {organizeConfig.bpmTransformMode !== 'none' && (
+              <div className="org-bpm-details">
+                {organizeConfig.bpmTransformMode === 'custom' && (
+                  <div className="field-group">
+                    <label className="field-label" htmlFor="input-org-target-bpm">
+                      目标 BPM
+                    </label>
+                    <NumericInput
+                      id="input-org-target-bpm"
+                      className="dark-input"
+                      value={organizeConfig.bpmTargetValue}
+                      mode="decimal"
+                      allowNegative={false}
+                      min={1}
+                      max={9999}
+                      fallback={120}
+                      onCommit={(bpmTargetValue) => onOrganizeChange({ bpmTargetValue })}
+                    />
+                  </div>
+                )}
+
+                <div className="org-bpm-subchecks">
+                  <label
+                    className="preserve-check"
+                    title="开启后按新 BPM 换算 Hold、TouchHold、噪域与 Slide 的时值，使其实际持续时长与原谱一致；关闭时不修改其时值"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={organizeConfig.bpmAdjustDurations}
+                      onChange={(e) => {
+                        playToggle(e.target.checked);
+                        onOrganizeChange({ bpmAdjustDurations: e.target.checked });
+                      }}
+                    />
+                    <span className="preserve-check-box" aria-hidden="true">
+                      {organizeConfig.bpmAdjustDurations && <Check size={11} strokeWidth={3} />}
+                    </span>
+                    <span className="preserve-check-label">同步修改 Hold / TouchHold / Slide 时值</span>
+                  </label>
+
+                  <label
+                    className="preserve-check"
+                    title="开启后保留星星（Slide）原始启动拍等待时间，避免改 BPM 后星星提前或延后出发；关闭时不修改启动拍"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={organizeConfig.bpmAdjustSlideWait}
+                      onChange={(e) => {
+                        playToggle(e.target.checked);
+                        onOrganizeChange({ bpmAdjustSlideWait: e.target.checked });
+                      }}
+                    />
+                    <span className="preserve-check-box" aria-hidden="true">
+                      {organizeConfig.bpmAdjustSlideWait && <Check size={11} strokeWidth={3} />}
+                    </span>
+                    <span className="preserve-check-label">同步修改星星启动拍</span>
+                  </label>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Per-Line Wrap Settings (preserves existing line breaks; applies independently per line) */}

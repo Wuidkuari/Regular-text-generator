@@ -1613,7 +1613,8 @@ export function simulateMonitorNote(
     const scrollEnd = queryCumulativeScroll(svCurve, tEnd);
     const totalScroll = scrollEnd - scrollStart;
     const windowStart = 0;
-    const windowEnd = Math.max(0, chart.totalDuration);
+    // Single-note preview strictly ends when this slide finishes
+    const windowEnd = Math.max(0, tEnd);
 
     let hasSizeMod = false;
     let hasAlphaMod = false;
@@ -1857,7 +1858,8 @@ export function simulateMonitorNote(
 
   const destroyTime = note.judgeTime + Math.max(0, note.holdDuration);
   const windowStart = 0;
-  const windowEnd = Math.max(0, chart.totalDuration, note.holdDuration > 0 ? destroyTime : 0);
+  // Single-note preview strictly ends when this note finishes being judged (head judge or hold tail judge)
+  const windowEnd = Math.max(0, destroyTime);
   const endTime = windowEnd;
 
   // For SPAWNMODE=Once: compute earliest time `firstSpawnCrossTime` where head (or tail) crosses SPAWN
@@ -2243,6 +2245,7 @@ interface AqPreparedNote {
   destroyTime: number;
   colorHex: string | null;
   alpha: number;
+  isFake: boolean;
 }
 
 export interface AqPreviewEngine {
@@ -2412,6 +2415,7 @@ export function buildAqPreviewEngine(
 
     const colorEv = lookupStaticProp('COLOR', note, targetPriority, note.kind !== 'blockarea');
     const alphaEv = lookupStaticProp('ALPHA', note, targetPriority, note.kind !== 'blockarea');
+    const fakeEv = lookupStaticProp('FAKE', note, targetPriority, true);
 
     prepared[i] = {
       note,
@@ -2429,6 +2433,7 @@ export function buildAqPreviewEngine(
       destroyTime,
       colorHex: colorEv?.colorHex ? `#${colorEv.colorHex}` : null,
       alpha: alphaEv ? Math.max(0, Math.min(1, alphaEv.x)) : 1,
+      isFake: Boolean(note.isFake || (fakeEv && fakeEv.x >= 0.5)),
     };
   }
 
@@ -2488,17 +2493,72 @@ export function buildAqPreviewEngine(
   const visHi = domainMaxR + VISIBLE_MARGIN;
   const curveScrolls = new Float64Array(curves.length);
 
+  // Pre-group live ALPHAV events by streamIndex so dual-stream <ALPHAV*0/1> previews accurately in O(log E)
+  const liveAlphaByStream = new Map<number, ChartEffectEvent[]>();
+  const allAlphaEvs = eventsByProp.get('ALPHA');
+  if (allAlphaEvs) {
+    for (let i = 0; i < allAlphaEvs.length; i++) {
+      const ev = allAlphaEvs[i];
+      if (!ev.live || ev.noteType !== '') continue;
+      let list = liveAlphaByStream.get(ev.streamIndex);
+      if (!list) {
+        list = [];
+        liveAlphaByStream.set(ev.streamIndex, list);
+      }
+      list.push(ev);
+    }
+    for (const list of liveAlphaByStream.values()) {
+      list.sort((a, b) => (a.time !== b.time ? a.time - b.time : a.sourcePos - b.sourcePos));
+    }
+  }
+
+  const evalStreamLiveAlphaAt = (streamIndex: number, t: number): number | null => {
+    const list = liveAlphaByStream.get(streamIndex);
+    if (!list || list.length === 0) return null;
+    let lo = 0;
+    let hi = list.length - 1;
+    let best = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (list[mid].time <= t + EPSILON) {
+        best = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (best < 0) return null;
+    const ev = list[best];
+    if (ev.reset) return null;
+    if (ev.transition) {
+      return Math.max(0, Math.min(1, evalTransitionScalar(ev.transition, t - ev.time, false)));
+    }
+    return Math.max(0, Math.min(1, ev.x));
+  };
+
   const getVisibleNotesAt = (rawTime: number): AqVisibleNoteFrame[] => {
     const now = Math.max(0, Math.min(windowEnd, rawTime));
     for (let c = 0; c < curves.length; c++) {
       curveScrolls[c] = queryCumulativeScroll(curves[c], now);
     }
+    const streamAlphaCache = new Map<number, number | null>();
+    if (liveAlphaByStream.size > 0) {
+      for (const sIdx of liveAlphaByStream.keys()) {
+        streamAlphaCache.set(sIdx, evalStreamLiveAlphaAt(sIdx, now));
+      }
+    }
 
     const out: AqVisibleNoteFrame[] = [];
     for (let i = 0; i < prepared.length; i++) {
       const p = prepared[i];
+      const liveAlpha =
+        p.note.kind !== 'blockarea' ? streamAlphaCache.get(p.note.streamIndex) ?? null : null;
+      const effAlpha = liveAlpha !== null ? liveAlpha : p.alpha;
       const hitAge = now - p.note.judgeTime;
-      const hitFlash = hitAge >= 0 && hitAge <= 0.16 ? 1 - hitAge / 0.16 : 0;
+      const hitFlash =
+        !p.isFake && effAlpha > 0.01 && hitAge >= 0 && hitAge <= 0.16
+          ? 1 - hitAge / 0.16
+          : 0;
 
       if (now > p.destroyTime + EPSILON) {
         if (hitFlash > 0) {
@@ -2514,13 +2574,15 @@ export function buildAqPreviewEngine(
             isBeyondDestroy: false,
             isBeyondOppositeJline: false,
             spawnScale: 0,
-            alpha: p.alpha,
+            alpha: effAlpha,
             colorHex: p.colorHex,
             hitFlash,
           });
         }
         continue;
       }
+
+      if (effAlpha <= 0.001) continue;
 
       if (p.isTouch) {
         if (now < p.appearanceTime - EPSILON) continue;
@@ -2538,7 +2600,7 @@ export function buildAqPreviewEngine(
           isBeyondDestroy: false,
           isBeyondOppositeJline: false,
           spawnScale: progress,
-          alpha: p.alpha,
+          alpha: effAlpha,
           colorHex: p.colorHex,
           hitFlash,
         });
@@ -2583,7 +2645,7 @@ export function buildAqPreviewEngine(
         isBeyondDestroy: beyondDest,
         isBeyondOppositeJline: false,
         spawnScale,
-        alpha: p.alpha,
+        alpha: effAlpha,
         colorHex: p.colorHex,
         hitFlash,
       });
