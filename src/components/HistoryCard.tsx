@@ -26,6 +26,7 @@ import {
   resolveQuickDuration,
 } from '../core/quickGen';
 import { AqConvertConfig } from '../core/aqConverter';
+import { ArgConvertConfig } from '../core/argConverter';
 import { BEAT_SWAP_PATTERNS, BEAT_SWAP_SV_PRESETS, BeatSwapConfig } from '../core/beatSwap';
 import { FakeFixConfig } from '../core/fakeOverflowFix';
 import { ChartOrganizeConfig, describeOrganizeAction } from '../core/chartOrganizer';
@@ -48,6 +49,7 @@ export interface HistoryEntry {
   quickSubFeature?: QuickSubFeature;
   quickConfig?: QuickPositionConfig;
   aqConfig?: AqConvertConfig;
+  argConfig?: ArgConvertConfig;
   spectrumConfig?: HoldSpectrumConfig;
   organizeConfig?: ChartOrganizeConfig;
   beatSwapConfig?: BeatSwapConfig;
@@ -447,6 +449,7 @@ const HistoryCardInner: React.FC<HistoryCardProps> = ({
                   const isPulsing = item.id === pulsingId;
                   const isQuick = item.workspaceMode === 'quick';
                   const isAq = isQuick && item.quickSubFeature === 'aq_sv' && Boolean(item.aqConfig);
+                  const isArg = isQuick && item.quickSubFeature === 'arg_sv' && Boolean(item.argConfig);
                   const isSpectrum =
                     isQuick && item.quickSubFeature === 'hold_spectrum' && Boolean(item.spectrumConfig);
                   const isOrganize =
@@ -514,6 +517,27 @@ const HistoryCardInner: React.FC<HistoryCardProps> = ({
                           cls: 'chip-rgb',
                         },
                       ]
+                    : isArg && item.argConfig
+                    ? [
+                        {
+                          label: `提前 ${item.argConfig.leadDurationExpr} · 每${item.argConfig.groupSlotCount}槽`,
+                          cls: 'chip-x',
+                        },
+                        {
+                          label:
+                            item.argConfig.controlMode === 'note_position'
+                              ? '音符位置调控'
+                              : '直接调控 SV',
+                          cls: 'chip-y',
+                        },
+                        {
+                          label:
+                            item.argConfig.targets.length === 0
+                              ? '对象: 全部'
+                              : `对象: ${item.argConfig.targets.join('+')}`,
+                          cls: 'chip-rgb',
+                        },
+                      ]
                     : isAq && item.aqConfig
                     ? [
                         { label: `最大分音 {${item.aqConfig.maxDiv}}`, cls: 'chip-x' },
@@ -523,9 +547,12 @@ const HistoryCardInner: React.FC<HistoryCardProps> = ({
                     : isQuick && item.quickConfig
                     ? describeQuickChips(item.quickConfig)
                     : describeVariables(item.config);
-                  const seedNum = isQuick && item.quickConfig
-                    ? item.quickConfig.randomSeed
-                    : item.config.randomSeed;
+                  const seedNum =
+                    isArg && item.argConfig
+                      ? item.argConfig.randomSeed
+                      : isQuick && item.quickConfig
+                      ? item.quickConfig.randomSeed
+                      : item.config.randomSeed;
                   return (
                     <article
                       key={item.id}
@@ -596,6 +623,13 @@ const HistoryCardInner: React.FC<HistoryCardProps> = ({
                           <span>频谱模拟</span>
                           <span>流速 {item.baseRingSpeed ?? 7.5}</span>
                           <span>最大高度 {item.spectrumConfig.maxHeight}</span>
+                          <span>{item.charCount} 字</span>
+                        </div>
+                      ) : isArg && item.argConfig ? (
+                        <div className="history-detail-stats">
+                          <span>一键 arg 变速</span>
+                          <span>提前 {item.argConfig.leadDurationExpr}</span>
+                          <span>每 {item.argConfig.groupSlotCount} 槽</span>
                           <span>{item.charCount} 字</span>
                         </div>
                       ) : isQuick && item.quickSubFeature === 'aq_sv' && item.aqConfig ? (

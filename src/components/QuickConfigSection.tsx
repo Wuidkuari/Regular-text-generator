@@ -8,6 +8,7 @@ import {
   Check,
   ChevronDown,
   EyeOff,
+  GitBranch,
   MoreHorizontal,
   RotateCcw,
   Sparkles,
@@ -34,6 +35,7 @@ import {
   toggleQuickTarget,
 } from '../core/quickGen';
 import { AqConvertConfig } from '../core/aqConverter';
+import { ArgConvertConfig, ArgPreAdvanceConfig } from '../core/argConverter';
 import { BeatSwapConfig } from '../core/beatSwap';
 import { FakeFixConfig } from '../core/fakeOverflowFix';
 import { ChartOrganizeConfig } from '../core/chartOrganizer';
@@ -41,6 +43,7 @@ import { DecodedAudioState, HoldSpectrumConfig } from '../core/holdSpectrum';
 import { UI_TEXT } from '../config/uiText';
 import { playTap, playToggle } from '../utils/sound';
 import { AqConfigSection } from './AqConfigSection';
+import { ArgConfigSection } from './ArgConfigSection';
 import { BeatSwapSection } from './BeatSwapSection';
 import { ChartOrganizeSection } from './ChartOrganizeSection';
 import { FakeFixSection } from './FakeFixSection';
@@ -52,6 +55,9 @@ interface QuickConfigSectionProps {
   quickSubFeature: QuickSubFeature;
   quickConfig: QuickPositionConfig;
   aqConfig: AqConvertConfig;
+  argConfig: ArgConvertConfig;
+  argPreEndSv: number;
+  argCurveTarget: 'main' | 'pre';
   spectrumConfig: HoldSpectrumConfig;
   audioData: DecodedAudioState | null;
   organizeConfig: ChartOrganizeConfig;
@@ -64,6 +70,11 @@ interface QuickConfigSectionProps {
   onQuickChange: (patch: Partial<QuickPositionConfig>) => void;
   onQuickChannelChange: (patch: Partial<CurveChannelConfig>) => void;
   onAqChange: (patch: Partial<AqConvertConfig>) => void;
+  onArgChange: (patch: Partial<ArgConvertConfig>) => void;
+  onArgChannelChange: (patch: Partial<CurveChannelConfig>) => void;
+  onArgPreChange: (patch: Partial<ArgPreAdvanceConfig>) => void;
+  onArgPreChannelChange: (patch: Partial<CurveChannelConfig>) => void;
+  onArgCurveTargetChange: (target: 'main' | 'pre') => void;
   onSpectrumChange: (patch: Partial<HoldSpectrumConfig>) => void;
   onAudioDataChange: (next: DecodedAudioState | null) => void;
   onSpectrumAudioSync?: (event: SpectrumAudioSyncEvent) => void;
@@ -82,6 +93,9 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
   quickSubFeature,
   quickConfig,
   aqConfig,
+  argConfig,
+  argPreEndSv,
+  argCurveTarget,
   spectrumConfig,
   audioData,
   organizeConfig,
@@ -94,6 +108,11 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
   onQuickChange,
   onQuickChannelChange,
   onAqChange,
+  onArgChange,
+  onArgChannelChange,
+  onArgPreChange,
+  onArgPreChannelChange,
+  onArgCurveTargetChange,
   onSpectrumChange,
   onAudioDataChange,
   onSpectrumAudioSync,
@@ -107,7 +126,10 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
   const moreToolsRef = useRef<HTMLDivElement>(null);
   const moreBtnRef = useRef<HTMLButtonElement>(null);
   const moreDropdownRef = useRef<HTMLDivElement>(null);
-  const isMoreToolActive = quickSubFeature === 'beat_swap' || quickSubFeature === 'fake_fix';
+  const isMoreToolActive =
+    quickSubFeature === 'hold_spectrum' ||
+    quickSubFeature === 'beat_swap' ||
+    quickSubFeature === 'fake_fix';
 
   const updateMoreMenuPos = () => {
     const btn = moreBtnRef.current;
@@ -272,15 +294,16 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
         <button
           type="button"
           role="tab"
-          aria-selected={quickSubFeature === 'hold_spectrum'}
-          className={`quick-subfeature-pill spec-pill ${quickSubFeature === 'hold_spectrum' ? 'active' : ''}`}
+          aria-selected={quickSubFeature === 'arg_sv'}
+          className={`quick-subfeature-pill arg-pill ${quickSubFeature === 'arg_sv' ? 'active' : ''}`}
           onClick={() => {
-            if (quickSubFeature !== 'hold_spectrum') playTap();
-            onQuickSubFeatureChange('hold_spectrum');
+            if (quickSubFeature !== 'arg_sv') playTap();
+            setMoreToolsOpen(false);
+            onQuickSubFeatureChange('arg_sv');
           }}
         >
-          <AudioWaveform size={11} />
-          <span>频谱模拟</span>
+          <GitBranch size={11} />
+          <span>一键arg变速</span>
         </button>
         <button
           type="button"
@@ -315,7 +338,9 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
           >
             <MoreHorizontal size={12} />
             <span>
-              {quickSubFeature === 'beat_swap'
+              {quickSubFeature === 'hold_spectrum'
+                ? '更多 · 频谱模拟'
+                : quickSubFeature === 'beat_swap'
                 ? '更多 · 拍位互换/特效'
                 : quickSubFeature === 'fake_fix'
                 ? '更多 · fake超界修复'
@@ -341,6 +366,22 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
                   left: `${moreMenuPos.left}px`,
                 }}
               >
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`quick-more-item ${quickSubFeature === 'hold_spectrum' ? 'active' : ''}`}
+                  onClick={() => {
+                    playTap();
+                    setMoreToolsOpen(false);
+                    onQuickSubFeatureChange('hold_spectrum');
+                  }}
+                >
+                  <span className="quick-more-item-head">
+                    <AudioWaveform size={12} />
+                    <span>频谱模拟</span>
+                  </span>
+                  <span className="quick-more-item-sub">音频 FFT 16 频段映射到 8 轨 Hold / Tap 频谱</span>
+                </button>
                 <button
                   type="button"
                   role="menuitem"
@@ -399,6 +440,20 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
           baseRingSpeed={baseRingSpeed}
           pulseGenerate={pulseGenerate}
           onAqChange={onAqChange}
+          onGenerate={onGenerate}
+        />
+      ) : quickSubFeature === 'arg_sv' ? (
+        <ArgConfigSection
+          argConfig={argConfig}
+          argPreEndSv={argPreEndSv}
+          activeCurveTarget={argCurveTarget}
+          formulaErrors={formulaErrors}
+          pulseGenerate={pulseGenerate}
+          onArgChange={onArgChange}
+          onArgChannelChange={onArgChannelChange}
+          onArgPreChange={onArgPreChange}
+          onArgPreChannelChange={onArgPreChannelChange}
+          onActiveCurveTargetChange={onArgCurveTargetChange}
           onGenerate={onGenerate}
         />
       ) : quickSubFeature === 'hold_spectrum' ? (
@@ -809,13 +864,13 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
                     <optgroup
                       key={group.group}
                       label={group.group}
-                      style={{ background: '#0b101d', color: '#94a3b8' }}
+                      style={{ background: 'var(--bg-well)', color: 'var(--text-secondary)' }}
                     >
                       {group.items.map((item) => (
                         <option
                           key={item.id}
                           value={item.id}
-                          style={{ background: '#0e1320', color: '#f1f5f9' }}
+                          style={{ background: 'var(--bg-card)', color: 'var(--text-primary)' }}
                         >
                           {item.selectLabel}
                         </option>

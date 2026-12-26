@@ -7,7 +7,7 @@
  * and reporting the maximum note timing offset in milliseconds.
  */
 
-import { findKnownAlphaTagEnd } from './alphaSyntax';
+import { findKnownAlphaTagEnd, formatNoteStreamBlock } from './alphaSyntax';
 
 export interface HighDivApproxResult {
   output: string;
@@ -474,7 +474,7 @@ export function approximateHighDivisionsInChart(
         const res = approximateSingleStream(multiBuf.join('\n'), curBpm, curDiv, maxDiv);
         maxNoteOffsetMs = Math.max(maxNoteOffsetMs, res.maxOffsetMs);
         runsSimplified += res.runsSimplified;
-        outBlocks.push(`@*\n${res.output}\n*@`);
+        outBlocks.push(formatNoteStreamBlock(res.output));
         multiBuf = [];
         inMultiStream = false;
         continue;
@@ -499,11 +499,7 @@ export function approximateHighDivisionsInChart(
       const res = approximateSingleStream(inner, curBpm, curDiv, maxDiv);
       maxNoteOffsetMs = Math.max(maxNoteOffsetMs, res.maxOffsetMs);
       runsSimplified += res.runsSimplified;
-      if (res.output.includes('\n')) {
-        outBlocks.push(`@*\n${res.output}\n*@`);
-      } else {
-        outBlocks.push(`@${res.output}`);
-      }
+      outBlocks.push(formatNoteStreamBlock(res.output));
       continue;
     }
     mainBuf.push(rawLine);
@@ -513,7 +509,7 @@ export function approximateHighDivisionsInChart(
     const res = approximateSingleStream(multiBuf.join('\n'), curBpm, curDiv, maxDiv);
     maxNoteOffsetMs = Math.max(maxNoteOffsetMs, res.maxOffsetMs);
     runsSimplified += res.runsSimplified;
-    outBlocks.push(`@*\n${res.output}\n*@`);
+    outBlocks.push(formatNoteStreamBlock(res.output));
   }
   flushMain();
 

@@ -12,7 +12,11 @@
  *   SV  = Δr / (v_eff · δt)
  */
 
-import { analyzeAlphaOutput, findKnownAlphaTagEnd } from './alphaSyntax';
+import {
+  analyzeAlphaOutput,
+  findKnownAlphaTagEnd,
+  formatNoteStreamBlock,
+} from './alphaSyntax';
 import { GenerationResult, formatNumericValue } from './generator';
 import {
   DEFAULT_DESTROY_RADIUS,
@@ -1561,15 +1565,9 @@ export function convertChartToAqSv(
         runningBpm = next.bpm;
         runningDiv = next.div;
         outBlocks.push(subRes.outputText);
-      } else if (seg.kind === 'single_stream') {
-        const out = subRes.outputText;
-        if (out.includes('\n')) {
-          outBlocks.push(`@*\n${out}\n*@`);
-        } else {
-          outBlocks.push(`@${out}`);
-        }
       } else {
-        outBlocks.push(`@*\n${subRes.outputText}\n*@`);
+        const streamMaxChars = cfg.wrapMaxCharsPerLine > 0 ? cfg.wrapMaxCharsPerLine : 0;
+        outBlocks.push(formatNoteStreamBlock(subRes.outputText, streamMaxChars));
       }
     }
 

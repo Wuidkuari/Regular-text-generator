@@ -3450,11 +3450,20 @@ export function computeAlphaCharColors(text: string): AlphaSyntaxColorKind[] {
         }
       }
     }
-    // Overlay directive markers @* ... *@
+    // Overlay directive markers `@* ... *@` and single-line line-start `@`
     if (i + 1 < len && text[i] === '@' && text[i + 1] === '*') {
       markerSpans.push([i, i + 2]);
       i += 2;
       continue;
+    }
+    if (text[i] === '@') {
+      let ls = i - 1;
+      while (ls >= 0 && (text[ls] === ' ' || text[ls] === '\t')) ls--;
+      if (ls < 0 || text[ls] === '\n' || text[ls] === '\r') {
+        markerSpans.push([i, i + 1]);
+        i += 1;
+        continue;
+      }
     }
     if (i + 1 < len && text[i] === '*' && text[i + 1] === '@') {
       markerSpans.push([i, i + 2]);
@@ -3496,4 +3505,99 @@ export function tokenizeAlphaChart(text: string): AlphaColorRun[] {
     start = end;
   }
   return runs;
+}
+
+/**
+ * Authoritative set of MajdataViewAlpha note-category (`音符`) command names.
+ * Only these commands are scoped to a note stream and need copying when splitting/duplicating
+ * note streams; global `显示` / `滤镜` / `媒体` commands take effect globally regardless of stream.
+ */
+export const NOTE_CATEGORY_ALPHA_COMMANDS: ReadonlySet<string> = new Set(
+  ALPHA_COMMANDS.filter((c) => c.category === '音符').map((c) => c.name)
+);
+
+/**
+ * Return true iff `rawTag` is a MajdataViewAlpha `<CMD*...>` tag whose command belongs to
+ * the per-stream `音符` category (SV, HS, SPAWN, SPAWNMODE, BOUNCE, DESTROY, FAKE, COLOR,
+ * COLORV, SIZE, SIZEV, ALPHA, ALPHAV, ANGLE, ANGLEV).
+ */
+export function isNoteCategoryAlphaTag(rawTag: string): boolean {
+  const m = rawTag.trim().match(/^<([A-Za-z_][A-Za-z0-9_]*)\*/);
+  if (!m) return false;
+  return NOTE_CATEGORY_ALPHA_COMMANDS.has(m[1]);
+}
+
+const AMBIGUOUS_SINGLE_LINE_STREAM_PREFIX_RE =
+  /^(?:\*|NULL(?![A-Za-z0-9_])|[0-9A-Fa-f]{6}(?:[0-9A-Fa-f]{2})?(?![0-9A-Za-z_]))/i;
+
+/**
+ * Format an Alpha overlay note stream block:
+ * - Emits compact single-line `@<body>` when the body occupies a single line, does not start
+ *   with ambiguous section/stream syntax (`*`, `NULL`, 6/8-digit hex), and `1 + body.length`
+ *   does not exceed `maxCharsPerLine` (when > 0).
+ * - Otherwise emits safe multi-line `@*\n<body>\n*@` so wrapped lines never leak out of the stream.
+ */
+export function formatNoteStreamBlock(bodyText: string, maxCharsPerLine = 0): string {
+  const normalized = bodyText.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const trimmedOuter = normalized.replace(/^\n+|\n+$/g, '');
+  if (!trimmedOuter) return '@*\n*@';
+  const isSingleLine = !trimmedOuter.includes('\n');
+  if (isSingleLine) {
+    const line = trimmedOuter.trimStart();
+    const limit = Number.isFinite(maxCharsPerLine) && maxCharsPerLine > 0 ? Math.floor(maxCharsPerLine) : 0;
+    const fitsLimit = limit === 0 || 1 + line.length <= limit;
+    if (line.length > 0 && fitsLimit && !AMBIGUOUS_SINGLE_LINE_STREAM_PREFIX_RE.test(line)) {
+      return `@${line}`;
+    }
+  }
+  return `@*\n${trimmedOuter}\n*@`;
+}
+
+/**
+ * Collapse any `@*\n<single-line>\n*@` blocks in a chart into `@<single-line>` when eligible
+ * under `maxCharsPerLine` (0 = unlimited), and expand any `@<line>` that exceeds `maxCharsPerLine`.
+ */
+export function normalizeNoteStreamBlocksInText(chartText: string, maxCharsPerLine = 0): string {
+  const lines = chartText.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+  const out: string[] = [];
+  let inBlockComment = false;
+  let i = 0;
+
+  while (i < lines.length) {
+    const raw = lines[i];
+    const trimmed = raw.trim();
+    if (inBlockComment) {
+      out.push(raw);
+      if (raw.includes('*|')) inBlockComment = false;
+      i++;
+      continue;
+    }
+    if (trimmed.startsWith('|*')) {
+      out.push(raw);
+      if (!raw.includes('*|', raw.indexOf('|*') + 2)) inBlockComment = true;
+      i++;
+      continue;
+    }
+    if (trimmed === '@*') {
+      let j = i + 1;
+      const bodyLines: string[] = [];
+      let closed = false;
+      while (j < lines.length) {
+        if (lines[j].trim() === '*@') {
+          closed = true;
+          break;
+        }
+        bodyLines.push(lines[j]);
+        j++;
+      }
+      if (closed) {
+        out.push(formatNoteStreamBlock(bodyLines.join('\n'), maxCharsPerLine));
+        i = j + 1;
+        continue;
+      }
+    }
+    out.push(raw);
+    i++;
+  }
+  return out.join('\n');
 }

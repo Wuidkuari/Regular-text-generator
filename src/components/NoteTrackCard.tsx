@@ -844,9 +844,9 @@ const NoteTrackCardInner: React.FC<NoteTrackCardProps> = ({
         >
           <defs>
             <linearGradient id="trackLaneGrad" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="rgba(11, 17, 32, 0.72)" />
-              <stop offset="50%" stopColor="rgba(13, 20, 36, 0.86)" />
-              <stop offset="100%" stopColor="rgba(11, 17, 32, 0.74)" />
+              <stop offset="0%" stopColor="var(--track-lane-stop-a, rgba(11, 17, 32, 0.72))" />
+              <stop offset="50%" stopColor="var(--track-lane-stop-b, rgba(13, 20, 36, 0.86))" />
+              <stop offset="100%" stopColor="var(--track-lane-stop-a, rgba(11, 17, 32, 0.74))" />
             </linearGradient>
             <linearGradient id="activeZoneGrad" x1="0" y1="0" x2="0" y2="1">
               <stop offset="0%" stopColor="rgba(52, 211, 153, 0.24)" />
@@ -922,7 +922,7 @@ const NoteTrackCardInner: React.FC<NoteTrackCardProps> = ({
                 )}
                 rx={trackZoom > 1.01 ? 0 : 10}
                 fill="url(#trackLaneGrad)"
-                stroke="rgba(148, 163, 184, 0.14)"
+                stroke="var(--track-lane-stroke, rgba(148, 163, 184, 0.14))"
                 strokeWidth="1"
               />
 

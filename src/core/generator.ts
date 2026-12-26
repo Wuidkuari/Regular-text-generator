@@ -175,6 +175,12 @@ export interface GenerationResult {
   hoistedBpm: number | null;
   /** Detected leading single positive integer `{N}` in Alpha mode (auto-fills playback subdivision) */
   hoistedDiv: number | null;
+  /** Optional Arg Pre-Advance SV preview samples (keyed by ARG_PRE_VAR_ID) */
+  argPreSamples?: SamplePoint[];
+  /** Optional Arg Pre-Advance SV computed ending value (for live sync with post-pre constant SV) */
+  argPreEndSv?: number;
+  /** Optional Arg Pre-Advance actual duration in seconds */
+  argPreDurSec?: number;
 }
 
 export function createChannelConfig(

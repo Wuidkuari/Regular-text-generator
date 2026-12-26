@@ -531,9 +531,9 @@ export const AqStreamLaneCard: React.FC<AqStreamLaneCardProps> = ({
         >
           <defs>
             <linearGradient id="aqLaneCorridorGrad" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="rgba(11, 17, 32, 0.78)" />
-              <stop offset="50%" stopColor="rgba(13, 20, 36, 0.9)" />
-              <stop offset="100%" stopColor="rgba(11, 17, 32, 0.8)" />
+              <stop offset="0%" stopColor="var(--track-lane-stop-a, rgba(11, 17, 32, 0.78))" />
+              <stop offset="50%" stopColor="var(--track-lane-stop-b, rgba(13, 20, 36, 0.9))" />
+              <stop offset="100%" stopColor="var(--track-lane-stop-a, rgba(11, 17, 32, 0.8))" />
             </linearGradient>
             <linearGradient id="aqActiveZoneGrad" x1="0" y1="0" x2="0" y2="1">
               <stop offset="0%" stopColor="rgba(52, 211, 153, 0.22)" />
@@ -602,7 +602,7 @@ export const AqStreamLaneCard: React.FC<AqStreamLaneCardProps> = ({
               height={trackH}
               rx={6}
               fill="url(#aqLaneCorridorGrad)"
-              stroke="rgba(148, 163, 184, 0.18)"
+              stroke="var(--track-lane-stroke, rgba(148, 163, 184, 0.18))"
               strokeWidth="1"
             />
 
@@ -659,7 +659,7 @@ export const AqStreamLaneCard: React.FC<AqStreamLaneCardProps> = ({
                     y1={padTop + 2}
                     x2={mainX}
                     y2={padTop + trackH - 2}
-                    stroke="rgba(148, 163, 184, 0.22)"
+                    stroke="var(--track-lane-guide, rgba(148, 163, 184, 0.22))"
                     strokeWidth="0.95"
                   />
                 </g>

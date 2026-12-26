@@ -6,7 +6,7 @@
  * Slide start-wait timing within a user-specified maximum subdivision (`maxDiv`).
  */
 
-import { findKnownAlphaTagEnd } from './alphaSyntax';
+import { findKnownAlphaTagEnd, formatNoteStreamBlock } from './alphaSyntax';
 
 export type ChartBpmTransformMode = 'none' | 'double' | 'half' | 'custom';
 
@@ -340,6 +340,12 @@ function rewriteSlotPayloadForBpm(
   return out;
 }
 
+interface CapturedBpmComment {
+  text: string;
+  isLine: boolean;
+  onNewLine: boolean;
+}
+
 interface ParsedBpmSlot {
   startSec: number;
   durSec: number;
@@ -349,6 +355,8 @@ interface ParsedBpmSlot {
   hasExplicitBpm: boolean;
   payload: string;
   hadLeadingNewline: boolean;
+  leadingComments: CapturedBpmComment[];
+  trailingInlineComments: string[];
 }
 
 function resolveNewBpm(oldBpm: number, opts: ChartBpmTransformOptions): number {
@@ -447,7 +455,8 @@ function decomposeGapToDivsBounded(
 function convertStreamBodyForBpm(
   source: string,
   opts: ChartBpmTransformOptions,
-  counters: { durCount: number; waitCount: number }
+  counters: { durCount: number; waitCount: number },
+  streamOpts?: { initialBpm?: number; initialDiv?: number; isOverlayStream?: boolean }
 ): {
   output: string;
   inexact: boolean;
@@ -455,8 +464,9 @@ function convertStreamBodyForBpm(
   maxOffsetMs: number;
 } {
   const maxDiv = Math.max(4, Math.min(4096, Math.round(opts.maxDiv) || 256));
-  let curBpm = 120;
-  let curDiv = 16;
+  const isOverlay = Boolean(streamOpts?.isOverlayStream);
+  let curBpm = Math.max(1, Number(streamOpts?.initialBpm) || 120);
+  let curDiv = Math.max(1, Math.round(Number(streamOpts?.initialDiv) || 16));
   let fixedSec: number | null = null;
   let curSec = 0;
 
@@ -465,19 +475,37 @@ function convertStreamBodyForBpm(
   let slotPayload = '';
   let hadNewline = false;
   let sawAnyComma = false;
+  let pendingComments: CapturedBpmComment[] = [];
 
   const len = source.length;
   let i = 0;
   while (i < len) {
     const ch = source[i];
-    if (ch === '|' && source[i + 1] === '*' && source[i + 2] === '*') {
-      const end = source.indexOf('|', i + 3);
-      i = end === -1 ? len : end + 1;
+    if (ch === '|' && source[i + 1] === '*') {
+      const end = source.indexOf('*|', i + 2);
+      const rawComment = end === -1 ? source.slice(i) : source.slice(i, end + 2);
+      i = end === -1 ? len : end + 2;
+      if (slotPayload.trim() === '' && !hadNewline && slots.length > 0 && pendingComments.length === 0) {
+        slots[slots.length - 1].trailingInlineComments.push(rawComment);
+      } else {
+        pendingComments.push({ text: rawComment, isLine: false, onNewLine: hadNewline });
+      }
       continue;
     }
     if (ch === '|' && source[i + 1] === '|') {
       const nl = source.indexOf('\n', i + 2);
+      const rawComment = (nl === -1 ? source.slice(i) : source.slice(i, nl)).replace(/\r$/, '');
+      const hasTrailingNl = nl !== -1;
       i = nl === -1 ? len : nl + 1;
+      if (slotPayload.trim() === '' && !hadNewline && slots.length > 0 && pendingComments.length === 0) {
+        // Inline comment right after the preceding slot's comma on the same line
+        slots[slots.length - 1].trailingInlineComments.push(` ${rawComment}`);
+        if (hasTrailingNl) hadNewline = true;
+      } else {
+        // Standalone comment line before the upcoming slot (or at end of file)
+        pendingComments.push({ text: rawComment, isLine: true, onNewLine: hadNewline });
+        if (hasTrailingNl) hadNewline = true;
+      }
       continue;
     }
     if (ch === '\n') {
@@ -553,11 +581,14 @@ function convertStreamBodyForBpm(
         hasExplicitBpm: slotHasBpm,
         payload: rewritten,
         hadLeadingNewline: hadNewline,
+        leadingComments: pendingComments,
+        trailingInlineComments: [],
       });
       curSec += durSec;
       slotHasBpm = false;
       slotPayload = '';
       hadNewline = false;
+      pendingComments = [];
       i++;
       continue;
     }
@@ -568,6 +599,49 @@ function convertStreamBodyForBpm(
     slotPayload += ch;
     i++;
   }
+
+  const trailingAfterAllSlots = pendingComments;
+
+  const appendLeadingComments = (
+    curOut: string,
+    comments: CapturedBpmComment[],
+    hadNlAfterComments: boolean
+  ): string => {
+    let next = curOut;
+    if (comments.length === 0) {
+      if (next.length > 0 && hadNlAfterComments && !next.endsWith('\n')) {
+        next += '\n';
+      }
+      return next;
+    }
+    for (const c of comments) {
+      if (c.isLine) {
+        if (next.length > 0 && !next.endsWith('\n')) next += '\n';
+        next += `${c.text}\n`;
+      } else {
+        if (c.onNewLine && next.length > 0 && !next.endsWith('\n')) next += '\n';
+        next += c.text;
+        if (c.onNewLine) next += '\n';
+      }
+    }
+    if (hadNlAfterComments && next.length > 0 && !next.endsWith('\n')) {
+      next += '\n';
+    }
+    return next;
+  };
+
+  const appendTrailingComments = (curOut: string, comments: CapturedBpmComment[]): string => {
+    let next = curOut;
+    for (const c of comments) {
+      if (c.isLine || c.onNewLine) {
+        if (next.length > 0 && !next.endsWith('\n')) next += '\n';
+        next += c.text;
+      } else {
+        next += c.text;
+      }
+    }
+    return next;
+  };
 
   if (slots.length === 0) {
     return { output: source, inexact: false, exceededMaxDiv: false, maxOffsetMs: 0 };
@@ -602,10 +676,10 @@ function convertStreamBodyForBpm(
 
     for (let idx = 0; idx < slots.length; idx++) {
       const sl = slots[idx];
-      if (idx > 0 && sl.hadLeadingNewline) out += '\n';
+      out = appendLeadingComments(out, sl.leadingComments, idx > 0 && sl.hadLeadingNewline);
 
       let prefix = '';
-      if (sl.hasExplicitBpm || (idx === 0 && lastBpm === null)) {
+      if (!isOverlay && (sl.hasExplicitBpm || (idx === 0 && lastBpm === null))) {
         if (lastBpm === null || Math.abs(sl.newBpm - lastBpm) > 1e-6) {
           prefix += `(${formatNumClean(sl.newBpm, 3)})`;
           lastBpm = sl.newBpm;
@@ -638,25 +712,36 @@ function convertStreamBodyForBpm(
         }
         out += `${prefix}${sl.payload},`;
       }
+      if (sl.trailingInlineComments.length > 0) {
+        out += sl.trailingInlineComments.join('');
+      }
     }
 
+    out = appendTrailingComments(out, trailingAfterAllSlots);
     return { output: out, inexact: false, exceededMaxDiv: false, maxOffsetMs: 0 };
   }
 
   // General bounded-grid resampler (for arbitrary BPM OR double/half capped by maxDiv)
-  // Collect all active events (non-empty payload or explicit BPM change) + end boundary
+  // Collect all active events (non-empty payload, explicit BPM change, or comments) + end boundary
   interface ActiveEv {
     timeSec: number;
     newBpm: number;
     hasBpm: boolean;
     payload: string;
     hadNewline: boolean;
+    leadingComments: CapturedBpmComment[];
+    trailingInlineComments: string[];
   }
 
   const activeEvs: ActiveEv[] = [];
   for (let idx = 0; idx < slots.length; idx++) {
     const sl = slots[idx];
-    const isImportant = idx === 0 || sl.payload.length > 0 || sl.hasExplicitBpm;
+    const isImportant =
+      idx === 0 ||
+      sl.payload.length > 0 ||
+      sl.hasExplicitBpm ||
+      sl.leadingComments.length > 0 ||
+      sl.trailingInlineComments.length > 0;
     if (isImportant) {
       activeEvs.push({
         timeSec: sl.startSec,
@@ -664,6 +749,8 @@ function convertStreamBodyForBpm(
         hasBpm: idx === 0 || sl.hasExplicitBpm,
         payload: sl.payload,
         hadNewline: sl.hadLeadingNewline,
+        leadingComments: [...sl.leadingComments],
+        trailingInlineComments: [...sl.trailingInlineComments],
       });
     }
   }
@@ -699,19 +786,27 @@ function convertStreamBodyForBpm(
       if (q.errMs > maxOffsetMs) maxOffsetMs = q.errMs;
     }
 
-    // If two events quantized onto the exact same tick (p === 0), merge payload cleanly into next slot if possible
     const divs: number[] = q.p > 0 ? decomposeGapToDivsBounded(q.p, q.d, maxDiv, lastDiv) : [];
     emittedW = ratAdd(emittedW, rat(q.p, q.d));
 
-    if (idx > 0 && ev.hadNewline && divs.length > 0) out += '\n';
+    if (divs.length > 0) {
+      out = appendLeadingComments(out, ev.leadingComments, idx > 0 && ev.hadNewline);
+    }
 
-    const needBpmTag = ev.hasBpm && (lastBpm === null || Math.abs(ev.newBpm - lastBpm) > 1e-6);
+    const needBpmTag =
+      !isOverlay && ev.hasBpm && (lastBpm === null || Math.abs(ev.newBpm - lastBpm) > 1e-6);
     const headPrefix = needBpmTag ? `(${formatNumClean(ev.newBpm, 3)})` : '';
 
     if (divs.length === 0) {
-      // Zero-gap event (coincides on quantized grid with next event): prepend its payload onto next event
+      // Zero-gap event (coincides on quantized grid with next event): prepend its payload & comments onto next event
       if (idx + 1 < activeEvs.length) {
         const nextEv = activeEvs[idx + 1];
+        if (ev.leadingComments.length > 0) {
+          nextEv.leadingComments.unshift(...ev.leadingComments);
+        }
+        if (ev.trailingInlineComments.length > 0) {
+          nextEv.trailingInlineComments.unshift(...ev.trailingInlineComments);
+        }
         if (ev.payload) {
           if (!nextEv.payload) {
             nextEv.payload = ev.payload;
@@ -722,12 +817,16 @@ function convertStreamBodyForBpm(
           }
         }
         if (needBpmTag) nextEv.hasBpm = true;
-      } else if (ev.payload || headPrefix) {
+      } else if (ev.payload || headPrefix || ev.leadingComments.length > 0) {
+        out = appendLeadingComments(out, ev.leadingComments, idx > 0 && ev.hadNewline);
         if (needBpmTag) lastBpm = ev.newBpm;
         const dFallback: number = lastDiv ?? Math.min(maxDiv, 16);
         const divStr = lastDiv !== dFallback ? `{${dFallback}}` : '';
         lastDiv = dFallback;
         out += `${headPrefix}${divStr}${ev.payload},`;
+        if (ev.trailingInlineComments.length > 0) {
+          out += ev.trailingInlineComments.join('');
+        }
       }
       continue;
     }
@@ -740,17 +839,75 @@ function convertStreamBodyForBpm(
       lastDiv = d;
       if (k === 0) {
         out += `${headPrefix}${divStr}${ev.payload},`;
+        if (ev.trailingInlineComments.length > 0) {
+          out += ev.trailingInlineComments.join('');
+        }
       } else {
         out += `${divStr},`;
       }
     }
   }
 
+  out = appendTrailingComments(out, trailingAfterAllSlots);
   return { output: out, inexact, exceededMaxDiv, maxOffsetMs };
 }
 
 /**
  * Top-level BPM converter supporting both main streams and `@` / `@* ... *@` overlay streams.
+ */
+const BPM_SECTION_MARKER_RE = /^@(?:NULL|[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?)(?![0-9a-zA-Z_])/;
+
+function trackBpmDivFromText(text: string, initBpm: number, initDiv: number): { bpm: number; div: number } {
+  let bpm = initBpm;
+  let div = initDiv;
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] === '|' && text[i + 1] === '*') {
+      const end = text.indexOf('*|', i + 2);
+      i = end === -1 ? text.length : end + 2;
+      continue;
+    }
+    if (text[i] === '|' && text[i + 1] === '|') {
+      const nl = text.indexOf('\n', i + 2);
+      i = nl === -1 ? text.length : nl + 1;
+      continue;
+    }
+    if (text[i] === '<') {
+      const close = findKnownAlphaTagEnd(text, i);
+      if (close !== -1) {
+        i = close + 1;
+        continue;
+      }
+    }
+    if (text[i] === '(') {
+      const close = text.indexOf(')', i + 1);
+      if (close !== -1) {
+        const v = Number(text.slice(i + 1, close).trim());
+        if (Number.isFinite(v) && v > 0) bpm = v;
+        i = close + 1;
+        continue;
+      }
+    }
+    if (text[i] === '{') {
+      const close = text.indexOf('}', i + 1);
+      if (close !== -1) {
+        const inner = text.slice(i + 1, close).trim();
+        if (!inner.startsWith('#')) {
+          const v = Number(inner);
+          if (Number.isFinite(v) && v > 0) div = Math.max(1, Math.round(v));
+        }
+        i = close + 1;
+        continue;
+      }
+    }
+    i++;
+  }
+  return { bpm, div };
+}
+
+/**
+ * Top-level BPM converter supporting main streams, single-line `@...` overlay streams,
+ * and multi-line `@* ... *@` overlay streams independently without ever corrupting `@` placement.
  */
 export function transformChartBpm(
   source: string,
@@ -769,65 +926,169 @@ export function transformChartBpm(
   }
 
   const counters = { durCount: 0, waitCount: 0 };
-  // Preserve multi-line `@* ... *@` overlay streams independently if present
-  const overlayRe = /@\*([\s\S]*?)\*@/g;
-  let anyInexact = false;
-  let anyExceeded = false;
-  let maxOffsetMs = 0;
+  const lines = source.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
 
-  if (overlayRe.test(source)) {
-    overlayRe.lastIndex = 0;
-    const parts: string[] = [];
-    let cursor = 0;
-    let m: RegExpExecArray | null;
-    while ((m = overlayRe.exec(source)) !== null) {
-      const before = source.slice(cursor, m.index);
-      if (before.trim()) {
-        const r = convertStreamBodyForBpm(before, opts, counters);
-        parts.push(r.output);
-        if (r.inexact) anyInexact = true;
-        if (r.exceededMaxDiv) anyExceeded = true;
-        maxOffsetMs = Math.max(maxOffsetMs, r.maxOffsetMs);
-      } else {
-        parts.push(before);
+  interface BpmSegment {
+    kind: 'main' | 'single_stream' | 'multi_stream' | 'literal';
+    text: string;
+  }
+  const segments: BpmSegment[] = [];
+  let mainBuf: string[] = [];
+  let multiBuf: string[] = [];
+  let inBlockComment = false;
+  let inMultiStream = false;
+
+  const flushMainSeg = () => {
+    if (mainBuf.length > 0) {
+      segments.push({ kind: 'main', text: mainBuf.join('\n') });
+      mainBuf = [];
+    }
+  };
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (inBlockComment) {
+      if (inMultiStream) multiBuf.push(rawLine);
+      else segments.push({ kind: 'literal', text: rawLine });
+      if (rawLine.includes('*|')) inBlockComment = false;
+      continue;
+    }
+    if (trimmed.startsWith('|*')) {
+      if (!inMultiStream) flushMainSeg();
+      if (inMultiStream) multiBuf.push(rawLine);
+      else segments.push({ kind: 'literal', text: rawLine });
+      if (!rawLine.includes('*|', rawLine.indexOf('|*') + 2)) inBlockComment = true;
+      continue;
+    }
+    if (inMultiStream) {
+      if (trimmed === '*@') {
+        segments.push({ kind: 'multi_stream', text: multiBuf.join('\n') });
+        multiBuf = [];
+        inMultiStream = false;
+        continue;
       }
-      const innerRes = convertStreamBodyForBpm(m[1], opts, counters);
-      parts.push(`@*\n${innerRes.output}\n*@`);
-      if (innerRes.inexact) anyInexact = true;
-      if (innerRes.exceededMaxDiv) anyExceeded = true;
-      maxOffsetMs = Math.max(maxOffsetMs, innerRes.maxOffsetMs);
-      cursor = m.index + m[0].length;
+      multiBuf.push(rawLine);
+      continue;
     }
-    const tail = source.slice(cursor);
-    if (tail.trim()) {
-      const r = convertStreamBodyForBpm(tail, opts, counters);
-      parts.push(r.output);
-      if (r.inexact) anyInexact = true;
-      if (r.exceededMaxDiv) anyExceeded = true;
-      maxOffsetMs = Math.max(maxOffsetMs, r.maxOffsetMs);
-    } else {
-      parts.push(tail);
+    if (trimmed === '@*') {
+      flushMainSeg();
+      inMultiStream = true;
+      multiBuf = [];
+      continue;
     }
-    const output = parts.join('\n').replace(/\n{3,}/g, '\n\n');
-    const warningMessage = buildBpmWarning(opts, anyInexact, anyExceeded, maxOffsetMs);
+    if (!trimmed || trimmed.startsWith('||') || BPM_SECTION_MARKER_RE.test(trimmed)) {
+      flushMainSeg();
+      segments.push({ kind: 'literal', text: rawLine });
+      continue;
+    }
+    if (trimmed.startsWith('@')) {
+      flushMainSeg();
+      segments.push({ kind: 'single_stream', text: trimmed.slice(1).trimStart() });
+      continue;
+    }
+    mainBuf.push(rawLine);
+  }
+  if (inMultiStream && multiBuf.length > 0) {
+    segments.push({ kind: 'multi_stream', text: multiBuf.join('\n') });
+  }
+  flushMainSeg();
+
+  const hasAnyOverlay = segments.some(
+    (s) => s.kind === 'single_stream' || s.kind === 'multi_stream'
+  );
+
+  // Detect chart-wide initial BPM (from the earliest main segment containing `(BPM)`)
+  let runningBpm = 120;
+  let runningDiv = 16;
+  for (const seg of segments) {
+    if (seg.kind === 'main') {
+      const m = seg.text.match(/\(\s*([0-9]*\.?[0-9]+)\s*\)/);
+      if (m) {
+        const v = Number(m[1]);
+        if (Number.isFinite(v) && v > 0) {
+          runningBpm = v;
+          break;
+        }
+      }
+    }
+  }
+
+  if (!hasAnyOverlay) {
+    const res = convertStreamBodyForBpm(source, opts, counters, {
+      initialBpm: runningBpm,
+      initialDiv: runningDiv,
+      isOverlayStream: false,
+    });
+    const warningMessage = buildBpmWarning(opts, res.inexact, res.exceededMaxDiv, res.maxOffsetMs);
     return {
-      output,
-      inexact: anyInexact,
-      exceededMaxDiv: anyExceeded,
-      maxOffsetMs,
+      output: res.output,
+      inexact: res.inexact,
+      exceededMaxDiv: res.exceededMaxDiv,
+      maxOffsetMs: res.maxOffsetMs,
       adjustedDurationCount: counters.durCount,
       adjustedSlideWaitCount: counters.waitCount,
       warningMessage,
     };
   }
 
-  const res = convertStreamBodyForBpm(source, opts, counters);
-  const warningMessage = buildBpmWarning(opts, res.inexact, res.exceededMaxDiv, res.maxOffsetMs);
+  let anyInexact = false;
+  let anyExceeded = false;
+  let maxOffsetMs = 0;
+  const outBlocks: string[] = [];
+
+  for (const seg of segments) {
+    if (seg.kind === 'literal') {
+      outBlocks.push(seg.text);
+      continue;
+    }
+    if (!seg.text.trim()) {
+      outBlocks.push(seg.text);
+      continue;
+    }
+    if (seg.kind === 'main') {
+      // Standalone `(BPM)` line without commas (e.g. hoisted BPM above `@` streams)
+      const standaloneBpmM = seg.text.trim().match(/^\(\s*([0-9]*\.?[0-9]+)\s*\)$/);
+      if (standaloneBpmM) {
+        const oldBpm = Number(standaloneBpmM[1]);
+        if (Number.isFinite(oldBpm) && oldBpm > 0) {
+          runningBpm = oldBpm;
+          const newBpm = resolveNewBpm(oldBpm, opts);
+          outBlocks.push(`(${formatNumClean(newBpm, 3)})`);
+          continue;
+        }
+      }
+      const res = convertStreamBodyForBpm(seg.text, opts, counters, {
+        initialBpm: runningBpm,
+        initialDiv: runningDiv,
+        isOverlayStream: false,
+      });
+      const tracked = trackBpmDivFromText(seg.text, runningBpm, runningDiv);
+      runningBpm = tracked.bpm;
+      runningDiv = tracked.div;
+      if (res.inexact) anyInexact = true;
+      if (res.exceededMaxDiv) anyExceeded = true;
+      maxOffsetMs = Math.max(maxOffsetMs, res.maxOffsetMs);
+      outBlocks.push(res.output);
+    } else {
+      const innerRes = convertStreamBodyForBpm(seg.text, opts, counters, {
+        initialBpm: runningBpm,
+        initialDiv: runningDiv,
+        isOverlayStream: true,
+      });
+      if (innerRes.inexact) anyInexact = true;
+      if (innerRes.exceededMaxDiv) anyExceeded = true;
+      maxOffsetMs = Math.max(maxOffsetMs, innerRes.maxOffsetMs);
+      outBlocks.push(formatNoteStreamBlock(innerRes.output));
+    }
+  }
+
+  const output = outBlocks.join('\n').replace(/\n{3,}/g, '\n\n');
+  const warningMessage = buildBpmWarning(opts, anyInexact, anyExceeded, maxOffsetMs);
   return {
-    output: res.output,
-    inexact: res.inexact,
-    exceededMaxDiv: res.exceededMaxDiv,
-    maxOffsetMs: res.maxOffsetMs,
+    output,
+    inexact: anyInexact,
+    exceededMaxDiv: anyExceeded,
+    maxOffsetMs,
     adjustedDurationCount: counters.durCount,
     adjustedSlideWaitCount: counters.waitCount,
     warningMessage,

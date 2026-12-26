@@ -1,0 +1,1977 @@
+/* =========================================================================
+   Top-Left Settings Trigger, Settings Popover & Multi-Theme System
+   Themes:
+     - neon-dark   (Default dark neon glass UI)
+     - neon-light  (Light mode keeping identical rounded UI geometry)
+     - alpha-dark  (MajdataAlpha Edit dark WPF desktop palette & 3-4px UI)
+     - alpha-light (MajdataAlpha Edit light WPF desktop palette & 3-4px UI)
+   ========================================================================= */
+
+.app-top-corner-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  margin-bottom: 10px;
+}
+
+.app-settings-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 10px;
+  border: 1px solid var(--border-input);
+  background: var(--bg-card);
+  color: var(--text-label);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease, transform 0.14s ease;
+}
+
+.app-settings-trigger:hover,
+.app-settings-trigger.active {
+  border-color: var(--cyan-border);
+  background: var(--bg-card-elevated);
+  color: var(--cyan);
+}
+
+.app-settings-gear {
+  transition: transform 0.25s ease;
+}
+
+.app-settings-trigger.active .app-settings-gear,
+.app-settings-trigger:hover .app-settings-gear {
+  transform: rotate(35deg);
+}
+
+.settings-popover {
+  z-index: 12000;
+  width: 312px;
+  padding: 13px 14px 14px;
+  border-radius: 14px;
+  border: 1px solid var(--border-card);
+  background: rgba(14, 19, 32, 0.97);
+  backdrop-filter: blur(18px);
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.52), 0 0 0 1px rgba(255, 255, 255, 0.04) inset;
+  color: var(--text-primary);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.settings-popover-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border-card);
+}
+
+.settings-popover-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.settings-close-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.settings-close-btn:hover {
+  background: var(--bg-well-hover);
+  border-color: var(--border-input);
+  color: var(--text-primary);
+}
+
+.settings-section {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.settings-section-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  letter-spacing: 0.02em;
+}
+
+.settings-theme-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.settings-theme-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border-input);
+  background: var(--bg-well);
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
+}
+
+.settings-theme-card.alpha-style-card {
+  border-radius: 4px;
+}
+
+.settings-theme-card:hover {
+  border-color: var(--cyan-border);
+  background: var(--bg-well-hover);
+}
+
+.settings-theme-card.active {
+  border-color: var(--cyan);
+  background: var(--cyan-soft);
+  box-shadow: 0 0 0 1px var(--cyan-border) inset;
+}
+
+.settings-theme-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.settings-theme-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.settings-theme-check {
+  color: var(--cyan);
+  flex-shrink: 0;
+}
+
+.settings-theme-swatches {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.settings-theme-swatches span {
+  height: 10px;
+  flex: 1;
+  border-radius: 999px;
+  border: 1px solid rgba(128, 128, 128, 0.28);
+}
+
+.settings-theme-swatches.alpha-swatches span {
+  border-radius: 2px;
+}
+
+.arg-params-header {
+  margin-top: 2px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-card);
+}
+
+/* =========================================================================
+   THEME 2: Neon Light (`neon-light`)
+   Airy daylight palette while keeping the exact rounded neon UI geometry
+   ========================================================================= */
+
+:root[data-theme='neon-light'] {
+  --bg-page: #edf2f8;
+  --bg-card: rgba(255, 255, 255, 0.94);
+  --bg-card-elevated: rgba(248, 250, 252, 0.98);
+  --bg-well: #f8fafc;
+  --bg-well-hover: #eef2f7;
+  --border-card: rgba(100, 116, 139, 0.18);
+  --border-input: rgba(100, 116, 139, 0.24);
+  --border-focus: rgba(2, 132, 199, 0.58);
+
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+  --text-label: #1e293b;
+
+  --cyan: #0284c7;
+  --cyan-soft: rgba(2, 132, 199, 0.11);
+  --cyan-border: rgba(2, 132, 199, 0.38);
+  --purple: #7c3aed;
+  --pink: #db2777;
+  --pink-soft: rgba(219, 39, 119, 0.1);
+  --pink-border: rgba(219, 39, 119, 0.36);
+  --amber: #b45309;
+  --emerald: #059669;
+  --emerald-bg: rgba(5, 150, 105, 0.09);
+  --emerald-border: rgba(5, 150, 105, 0.28);
+  --rose: #e11d48;
+  --rose-bg: rgba(225, 29, 72, 0.08);
+  --rose-border: rgba(225, 29, 72, 0.28);
+
+  --track-lane-stop-a: #eef3f9;
+  --track-lane-stop-b: #e4ecf5;
+  --track-lane-stroke: rgba(100, 116, 139, 0.28);
+  --track-lane-guide: rgba(100, 116, 139, 0.32);
+}
+
+:root[data-theme='neon-light'] body {
+  background-color: #edf2f8;
+}
+
+:root[data-theme='neon-light'] body::before {
+  background:
+    radial-gradient(680px 420px at 14% 88%, rgba(14, 165, 233, 0.14), transparent 65%),
+    radial-gradient(620px 380px at 26% 96%, rgba(236, 72, 153, 0.1), transparent 65%),
+    radial-gradient(740px 420px at 84% 14%, rgba(124, 58, 237, 0.1), transparent 65%),
+    #edf2f8;
+}
+
+/* =========================================================================
+   SHARED LIGHT-MODE SURFACE & CONTRAST OVERRIDES (`neon-light` + `alpha-light`)
+   ========================================================================= */
+
+:root[data-theme='neon-light'] ::-webkit-scrollbar-track,
+:root[data-theme='alpha-light'] ::-webkit-scrollbar-track {
+  background: rgba(148, 163, 184, 0.18);
+}
+
+:root[data-theme='neon-light'] ::-webkit-scrollbar-thumb,
+:root[data-theme='alpha-light'] ::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.42);
+}
+
+:root[data-theme='neon-light'] ::-webkit-scrollbar-thumb:hover,
+:root[data-theme='alpha-light'] ::-webkit-scrollbar-thumb:hover {
+  background: rgba(71, 85, 105, 0.62);
+}
+
+:root[data-theme='neon-light'] .panel-card,
+:root[data-theme='alpha-light'] .panel-card {
+  background: var(--bg-card);
+  border-color: var(--border-card);
+  box-shadow: 0 8px 26px rgba(15, 23, 42, 0.06);
+}
+
+:root[data-theme='neon-light'] .settings-popover,
+:root[data-theme='alpha-light'] .settings-popover,
+:root[data-theme='neon-light'] .quick-more-dropdown,
+:root[data-theme='alpha-light'] .quick-more-dropdown,
+:root[data-theme='neon-light'] .modal-card,
+:root[data-theme='alpha-light'] .modal-card,
+:root[data-theme='neon-light'] .history-expanded-modal,
+:root[data-theme='alpha-light'] .history-expanded-modal,
+:root[data-theme='neon-light'] .curve-fs-modal,
+:root[data-theme='alpha-light'] .curve-fs-modal,
+:root[data-theme='neon-light'] .curve-ctx-menu,
+:root[data-theme='alpha-light'] .curve-ctx-menu,
+:root[data-theme='neon-light'] .curve-node-editor-card,
+:root[data-theme='alpha-light'] .curve-node-editor-card,
+:root[data-theme='neon-light'] .alpha-assist-popup,
+:root[data-theme='alpha-light'] .alpha-assist-popup {
+  background: #ffffff;
+  border-color: var(--border-input);
+  color: var(--text-primary);
+  box-shadow: 0 16px 38px rgba(15, 23, 42, 0.16);
+}
+
+:root[data-theme='neon-light'] .modal-overlay,
+:root[data-theme='alpha-light'] .modal-overlay,
+:root[data-theme='neon-light'] .history-expanded-overlay,
+:root[data-theme='alpha-light'] .history-expanded-overlay,
+:root[data-theme='neon-light'] .curve-fs-overlay,
+:root[data-theme='alpha-light'] .curve-fs-overlay {
+  background: rgba(15, 23, 42, 0.36);
+}
+
+:root[data-theme='neon-light'] .dark-input,
+:root[data-theme='alpha-light'] .dark-input,
+:root[data-theme='neon-light'] .dark-select,
+:root[data-theme='alpha-light'] .dark-select,
+:root[data-theme='neon-light'] .hex-color-shell,
+:root[data-theme='alpha-light'] .hex-color-shell,
+:root[data-theme='neon-light'] .token-editor-shell,
+:root[data-theme='alpha-light'] .token-editor-shell,
+:root[data-theme='neon-light'] .formula-editor-shell,
+:root[data-theme='alpha-light'] .formula-editor-shell,
+:root[data-theme='neon-light'] .output-editor-shell,
+:root[data-theme='alpha-light'] .output-editor-shell,
+:root[data-theme='neon-light'] .aq-source-editor-wrap,
+:root[data-theme='alpha-light'] .aq-source-editor-wrap {
+  background: var(--bg-well);
+  border-color: var(--border-input);
+  color: var(--text-primary);
+}
+
+:root[data-theme='neon-light'] .dark-input.locked-input,
+:root[data-theme='alpha-light'] .dark-input.locked-input,
+:root[data-theme='neon-light'] .dark-input:disabled,
+:root[data-theme='alpha-light'] .dark-input:disabled {
+  background: var(--bg-well-hover);
+  color: var(--text-muted);
+  border-color: var(--border-card);
+}
+
+:root[data-theme='neon-light'] .output-code-box,
+:root[data-theme='alpha-light'] .output-code-box,
+:root[data-theme='neon-light'] .output-highlight-backdrop,
+:root[data-theme='alpha-light'] .output-highlight-backdrop,
+:root[data-theme='neon-light'] .aq-source-textarea,
+:root[data-theme='alpha-light'] .aq-source-textarea,
+:root[data-theme='neon-light'] .aq-source-backdrop,
+:root[data-theme='alpha-light'] .aq-source-backdrop,
+:root[data-theme='neon-light'] .token-editor-surface,
+:root[data-theme='alpha-light'] .token-editor-surface,
+:root[data-theme='neon-light'] .token-editor-backdrop,
+:root[data-theme='alpha-light'] .token-editor-backdrop,
+:root[data-theme='neon-light'] .formula-native-input,
+:root[data-theme='alpha-light'] .formula-native-input,
+:root[data-theme='neon-light'] .formula-backdrop,
+:root[data-theme='alpha-light'] .formula-backdrop,
+:root[data-theme='neon-light'] .hex-text-input,
+:root[data-theme='alpha-light'] .hex-text-input {
+  color: var(--text-primary);
+  caret-color: var(--cyan);
+}
+
+:root[data-theme='neon-light'] .output-code-box.has-highlight-backdrop,
+:root[data-theme='alpha-light'] .output-code-box.has-highlight-backdrop,
+:root[data-theme='alpha-dark'] .output-code-box.has-highlight-backdrop,
+:root[data-theme='neon-light'] .aq-source-textarea.has-highlight-backdrop,
+:root[data-theme='alpha-light'] .aq-source-textarea.has-highlight-backdrop,
+:root[data-theme='alpha-dark'] .aq-source-textarea.has-highlight-backdrop,
+:root[data-theme='neon-light'] .token-editor-surface.has-alpha-highlight,
+:root[data-theme='alpha-light'] .token-editor-surface.has-alpha-highlight,
+:root[data-theme='alpha-dark'] .token-editor-surface.has-alpha-highlight,
+:root[data-theme='neon-light'] .formula-native-input,
+:root[data-theme='alpha-light'] .formula-native-input,
+:root[data-theme='alpha-dark'] .formula-native-input {
+  color: transparent !important;
+  -webkit-text-fill-color: transparent !important;
+  background: transparent !important;
+  border-color: transparent !important;
+}
+
+:root[data-theme='neon-light'] .output-box-wrap,
+:root[data-theme='alpha-light'] .output-box-wrap,
+:root[data-theme='neon-light'] .output-code-box.output-highlight-backdrop,
+:root[data-theme='alpha-light'] .output-code-box.output-highlight-backdrop,
+:root[data-theme='neon-light'] .aq-source-backdrop,
+:root[data-theme='alpha-light'] .aq-source-backdrop {
+  background: var(--bg-well);
+  color: var(--text-primary);
+}
+
+:root[data-theme='neon-light'] .output-box-wrap.with-line-numbers::before,
+:root[data-theme='alpha-light'] .output-box-wrap.with-line-numbers::before,
+:root[data-theme='neon-light'] .aq-source-editor-wrap.with-line-numbers::before,
+:root[data-theme='alpha-light'] .aq-source-editor-wrap.with-line-numbers::before {
+  background: var(--bg-well-hover);
+  border-right-color: var(--border-card);
+}
+
+:root[data-theme='neon-light'] .code-ln::before,
+:root[data-theme='alpha-light'] .code-ln::before {
+  color: var(--text-muted);
+}
+
+:root[data-theme='neon-light'] .output-expand-btn,
+:root[data-theme='alpha-light'] .output-expand-btn {
+  background: var(--bg-card);
+  border-color: var(--border-input);
+  color: var(--text-secondary);
+}
+
+:root[data-theme='neon-light'] .output-expand-btn:hover,
+:root[data-theme='alpha-light'] .output-expand-btn:hover {
+  background: var(--bg-well-hover);
+  color: var(--text-primary);
+}
+
+:root[data-theme='neon-light'] .ghost-btn,
+:root[data-theme='alpha-light'] .ghost-btn,
+:root[data-theme='neon-light'] .preset-btn,
+:root[data-theme='alpha-light'] .preset-btn,
+:root[data-theme='neon-light'] .quick-target-btn,
+:root[data-theme='alpha-light'] .quick-target-btn,
+:root[data-theme='neon-light'] .quick-subfeature-pill,
+:root[data-theme='alpha-light'] .quick-subfeature-pill,
+:root[data-theme='neon-light'] .workspace-mode-btn,
+:root[data-theme='alpha-light'] .workspace-mode-btn,
+:root[data-theme='neon-light'] .var-tab-btn,
+:root[data-theme='alpha-light'] .var-tab-btn,
+:root[data-theme='neon-light'] .org-action-btn,
+:root[data-theme='alpha-light'] .org-action-btn,
+:root[data-theme='neon-light'] .bs-style-card,
+:root[data-theme='alpha-light'] .bs-style-card {
+  background: var(--bg-well);
+  border-color: var(--border-input);
+  color: var(--text-label);
+}
+
+:root[data-theme='neon-light'] .ghost-btn:hover:not(:disabled),
+:root[data-theme='alpha-light'] .ghost-btn:hover:not(:disabled),
+:root[data-theme='neon-light'] .preset-btn:hover,
+:root[data-theme='alpha-light'] .preset-btn:hover,
+:root[data-theme='neon-light'] .quick-target-btn:hover,
+:root[data-theme='alpha-light'] .quick-target-btn:hover,
+:root[data-theme='neon-light'] .quick-subfeature-pill:hover,
+:root[data-theme='alpha-light'] .quick-subfeature-pill:hover,
+:root[data-theme='neon-light'] .quick-more-item:hover,
+:root[data-theme='alpha-light'] .quick-more-item:hover {
+  background: var(--bg-well-hover);
+  color: var(--text-primary);
+}
+
+:root[data-theme='neon-light'] .preset-btn.active,
+:root[data-theme='neon-light'] .quick-target-btn.active,
+:root[data-theme='neon-light'] .quick-subfeature-pill.active,
+:root[data-theme='neon-light'] .workspace-mode-btn.active {
+  background: var(--cyan-soft);
+  border-color: var(--cyan-border);
+  color: var(--cyan);
+  box-shadow: none;
+}
+
+:root[data-theme='neon-light'] .quick-subfeature-pill.aq-pill.active {
+  color: #b45309;
+  border-color: rgba(217, 119, 6, 0.42);
+  background: rgba(245, 158, 11, 0.13);
+}
+
+:root[data-theme='neon-light'] .quick-subfeature-pill.arg-pill.active {
+  color: #0369a1;
+  border-color: rgba(2, 132, 199, 0.45);
+  background: rgba(14, 165, 233, 0.13);
+}
+
+:root[data-theme='neon-light'] .quick-subfeature-pill.org-pill.active {
+  color: #047857;
+  border-color: rgba(5, 150, 105, 0.42);
+  background: rgba(16, 185, 129, 0.12);
+}
+
+:root[data-theme='neon-light'] .quick-subfeature-pill.more-pill.active {
+  color: #be185d;
+  border-color: rgba(219, 39, 119, 0.42);
+  background: rgba(236, 72, 153, 0.11);
+}
+
+:root[data-theme='neon-light'] .mini-segment,
+:root[data-theme='alpha-light'] .mini-segment,
+:root[data-theme='neon-light'] .workspace-mode-tabs,
+:root[data-theme='alpha-light'] .workspace-mode-tabs {
+  background: var(--bg-well-hover);
+  border-color: var(--border-input);
+}
+
+:root[data-theme='neon-light'] .workspace-mode-tab,
+:root[data-theme='alpha-light'] .workspace-mode-tab {
+  color: var(--text-secondary);
+  background: transparent;
+}
+
+:root[data-theme='neon-light'] .workspace-mode-tab:hover:not(:disabled),
+:root[data-theme='alpha-light'] .workspace-mode-tab:hover:not(:disabled) {
+  color: var(--text-primary);
+  background: rgba(15, 23, 42, 0.04);
+}
+
+:root[data-theme='neon-light'] .workspace-mode-tab.active,
+:root[data-theme='alpha-light'] .workspace-mode-tab.active {
+  background: #ffffff;
+  color: var(--text-primary);
+  border-color: var(--border-input);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+}
+
+:root[data-theme='neon-light'] .workspace-mode-tab.quick-tab.active {
+  background: linear-gradient(120deg, rgba(2, 132, 199, 0.14), rgba(219, 39, 119, 0.14));
+  color: #0369a1;
+  border-color: rgba(2, 132, 199, 0.36);
+}
+
+:root[data-theme='neon-light'] .history-empty,
+:root[data-theme='alpha-light'] .history-empty {
+  background: var(--bg-well);
+  border-color: var(--border-card);
+  color: var(--text-muted);
+}
+
+:root[data-theme='neon-light'] .mini-seg-btn,
+:root[data-theme='alpha-light'] .mini-seg-btn {
+  color: var(--text-secondary);
+}
+
+:root[data-theme='neon-light'] .mini-seg-btn.active,
+:root[data-theme='alpha-light'] .mini-seg-btn.active {
+  background: #ffffff;
+  color: var(--cyan);
+  border-color: var(--cyan-border);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+}
+
+:root[data-theme='neon-light'] .toggle-card,
+:root[data-theme='alpha-light'] .toggle-card,
+:root[data-theme='neon-light'] .curve-config-section,
+:root[data-theme='alpha-light'] .curve-config-section,
+:root[data-theme='neon-light'] .aq-more-panel,
+:root[data-theme='alpha-light'] .aq-more-panel,
+:root[data-theme='neon-light'] .aq-more-toggle,
+:root[data-theme='alpha-light'] .aq-more-toggle,
+:root[data-theme='neon-light'] .history-item,
+:root[data-theme='alpha-light'] .history-item,
+:root[data-theme='neon-light'] .history-detail-card,
+:root[data-theme='alpha-light'] .history-detail-card {
+  background: var(--bg-well);
+  border-color: var(--border-card);
+  color: var(--text-primary);
+}
+
+:root[data-theme='neon-light'] .switch-track,
+:root[data-theme='alpha-light'] .switch-track,
+:root[data-theme='neon-light'] .mini-switch-track,
+:root[data-theme='alpha-light'] .mini-switch-track {
+  background: rgba(148, 163, 184, 0.36);
+  border-color: rgba(100, 116, 139, 0.3);
+}
+
+:root[data-theme='neon-light'] .switch-track.checked,
+:root[data-theme='alpha-light'] .switch-track.checked,
+:root[data-theme='neon-light'] .mini-switch-btn input:checked + .mini-switch-track,
+:root[data-theme='alpha-light'] .mini-switch-btn input:checked + .mini-switch-track {
+  background: var(--cyan);
+  border-color: var(--cyan);
+}
+
+:root[data-theme='neon-light'] .preserve-check-box,
+:root[data-theme='alpha-light'] .preserve-check-box {
+  background: #ffffff;
+  border-color: var(--border-input);
+}
+
+:root[data-theme='neon-light'] .preserve-check input:checked + .preserve-check-box,
+:root[data-theme='alpha-light'] .preserve-check input:checked + .preserve-check-box {
+  background: var(--cyan);
+  border-color: var(--cyan);
+  color: #ffffff;
+}
+
+:root[data-theme='neon-light'] .quick-more-item,
+:root[data-theme='alpha-light'] .quick-more-item {
+  color: var(--text-primary);
+}
+
+:root[data-theme='neon-light'] .quick-more-item-sub,
+:root[data-theme='alpha-light'] .quick-more-item-sub,
+:root[data-theme='neon-light'] .history-summary,
+:root[data-theme='alpha-light'] .history-summary,
+:root[data-theme='neon-light'] .history-preview,
+:root[data-theme='alpha-light'] .history-preview,
+:root[data-theme='neon-light'] .history-detail-output,
+:root[data-theme='alpha-light'] .history-detail-output {
+  color: var(--text-secondary);
+}
+
+:root[data-theme='neon-light'] .history-detail-output,
+:root[data-theme='alpha-light'] .history-detail-output {
+  background: var(--bg-well-hover);
+  border-color: var(--border-card);
+}
+
+:root[data-theme='neon-light'] .status-banner.ok,
+:root[data-theme='alpha-light'] .status-banner.ok,
+:root[data-theme='neon-light'] .alpha-diag-box.ok,
+:root[data-theme='alpha-light'] .alpha-diag-box.ok {
+  background: #ecfdf5;
+  border-color: rgba(5, 150, 105, 0.34);
+  color: #047857;
+}
+
+:root[data-theme='neon-light'] .status-banner.ok .status-title,
+:root[data-theme='alpha-light'] .status-banner.ok .status-title,
+:root[data-theme='neon-light'] .status-banner.ok .status-icon,
+:root[data-theme='alpha-light'] .status-banner.ok .status-icon,
+:root[data-theme='neon-light'] .alpha-diag-box.ok .alpha-diag-text,
+:root[data-theme='alpha-light'] .alpha-diag-box.ok .alpha-diag-text {
+  color: #047857;
+}
+
+:root[data-theme='neon-light'] .status-banner.warn,
+:root[data-theme='alpha-light'] .status-banner.warn,
+:root[data-theme='neon-light'] .status-banner.warn-bounds,
+:root[data-theme='alpha-light'] .status-banner.warn-bounds,
+:root[data-theme='neon-light'] .alpha-diag-box.warn,
+:root[data-theme='alpha-light'] .alpha-diag-box.warn {
+  background: #fffbeb;
+  border-color: rgba(217, 119, 6, 0.38);
+  color: #92400e;
+}
+
+:root[data-theme='neon-light'] .status-banner.err,
+:root[data-theme='alpha-light'] .status-banner.err,
+:root[data-theme='neon-light'] .alpha-diag-box.err,
+:root[data-theme='alpha-light'] .alpha-diag-box.err {
+  background: #fff1f2;
+  border-color: rgba(225, 29, 72, 0.34);
+  color: #be123c;
+}
+
+:root[data-theme='neon-light'] .check-pill,
+:root[data-theme='alpha-light'] .check-pill {
+  background: var(--bg-well);
+  border-color: var(--border-input);
+  color: var(--text-label);
+}
+
+:root[data-theme='neon-light'] .check-pill .ok-mark,
+:root[data-theme='alpha-light'] .check-pill .ok-mark {
+  color: var(--emerald);
+}
+
+:root[data-theme='neon-light'] .pill-neutral,
+:root[data-theme='alpha-light'] .pill-neutral {
+  background: var(--bg-well-hover);
+  border-color: var(--border-input);
+  color: var(--text-label);
+}
+
+:root[data-theme='neon-light'] .pill-pink,
+:root[data-theme='alpha-light'] .pill-pink {
+  background: var(--pink-soft);
+  border-color: var(--pink-border);
+  color: var(--pink);
+}
+
+:root[data-theme='neon-light'] .pill-cyan,
+:root[data-theme='alpha-light'] .pill-cyan {
+  background: var(--cyan-soft);
+  border-color: var(--cyan-border);
+  color: var(--cyan);
+}
+
+:root[data-theme='neon-light'] .pill-purple,
+:root[data-theme='alpha-light'] .pill-purple {
+  background: rgba(124, 58, 237, 0.1);
+  border-color: rgba(124, 58, 237, 0.34);
+  color: #6d28d9;
+}
+
+:root[data-theme='neon-light'] .curve-formula-text,
+:root[data-theme='alpha-light'] .curve-formula-text,
+:root[data-theme='neon-light'] .curve-header-title,
+:root[data-theme='alpha-light'] .curve-header-title,
+:root[data-theme='neon-light'] .telemetry-readout,
+:root[data-theme='alpha-light'] .telemetry-readout,
+:root[data-theme='neon-light'] .telemetry-num,
+:root[data-theme='alpha-light'] .telemetry-num {
+  color: var(--text-primary);
+}
+
+:root[data-theme='neon-light'] .formula-quick-btn,
+:root[data-theme='alpha-light'] .formula-quick-btn,
+:root[data-theme='neon-light'] .formula-expand-btn,
+:root[data-theme='alpha-light'] .formula-expand-btn {
+  background: var(--bg-well);
+  border-color: var(--border-input);
+  color: var(--text-label);
+}
+
+:root[data-theme='neon-light'] .formula-quick-btn:hover,
+:root[data-theme='alpha-light'] .formula-quick-btn:hover,
+:root[data-theme='neon-light'] .formula-expand-btn:hover,
+:root[data-theme='alpha-light'] .formula-expand-btn:hover {
+  background: var(--bg-well-hover);
+  border-color: var(--cyan-border);
+}
+
+:root[data-theme='neon-light'] .formula-doc-tooltip,
+:root[data-theme='alpha-light'] .formula-doc-tooltip,
+:root[data-theme='neon-light'] .formula-rand-hint,
+:root[data-theme='alpha-light'] .formula-rand-hint,
+:root[data-theme='neon-light'] .chart-tooltip,
+:root[data-theme='alpha-light'] .chart-tooltip {
+  background: #ffffff;
+  border-color: var(--border-input);
+  color: var(--text-primary);
+  box-shadow: 0 8px 20px rgba(15, 23, 42, 0.14);
+}
+
+:root[data-theme='neon-light'] .note-badge-pill,
+:root[data-theme='alpha-light'] .note-badge-pill,
+:root[data-theme='neon-light'] .note-badge-pill.active,
+:root[data-theme='alpha-light'] .note-badge-pill.active {
+  background: var(--bg-well);
+  border-color: var(--border-input);
+  color: var(--text-primary);
+}
+
+:root[data-theme='neon-light'] .note-badge-text,
+:root[data-theme='alpha-light'] .note-badge-text {
+  color: var(--text-primary);
+}
+
+:root[data-theme='neon-light'] .note-speed-input,
+:root[data-theme='alpha-light'] .note-speed-input,
+:root[data-theme='neon-light'] .playback-speed-input,
+:root[data-theme='alpha-light'] .playback-speed-input {
+  background: var(--bg-well);
+  border-color: var(--border-input);
+  color: var(--text-primary);
+}
+
+:root[data-theme='neon-light'] .fullscreen-shell,
+:root[data-theme='alpha-light'] .fullscreen-shell,
+:root[data-theme='neon-light'] .var-context-menu,
+:root[data-theme='alpha-light'] .var-context-menu {
+  background: var(--bg-card);
+  border-color: var(--border-input);
+  color: var(--text-primary);
+}
+
+/* Formula syntax tokens (`.fn-hl-*`) on Light backgrounds */
+:root[data-theme='neon-light'] .fn-hl-func,
+:root[data-theme='alpha-light'] .fn-hl-func {
+  color: #0369a1;
+}
+
+:root[data-theme='neon-light'] .fn-hl-rand,
+:root[data-theme='alpha-light'] .fn-hl-rand {
+  color: #b45309;
+}
+
+:root[data-theme='neon-light'] .fn-hl-kw,
+:root[data-theme='alpha-light'] .fn-hl-kw {
+  color: #7c3aed;
+}
+
+:root[data-theme='neon-light'] .fn-hl-mode,
+:root[data-theme='alpha-light'] .fn-hl-mode {
+  color: #047857;
+}
+
+:root[data-theme='neon-light'] .fn-hl-var,
+:root[data-theme='alpha-light'] .fn-hl-var {
+  color: #be185d;
+}
+
+:root[data-theme='neon-light'] .fn-hl-const,
+:root[data-theme='alpha-light'] .fn-hl-const {
+  color: #6d28d9;
+}
+
+:root[data-theme='neon-light'] .fn-hl-num,
+:root[data-theme='alpha-light'] .fn-hl-num {
+  color: #047857;
+}
+
+:root[data-theme='neon-light'] .fn-hl-op,
+:root[data-theme='alpha-light'] .fn-hl-op,
+:root[data-theme='neon-light'] .fn-hl-btn-op,
+:root[data-theme='alpha-light'] .fn-hl-btn-op {
+  color: #475569;
+}
+
+:root[data-theme='neon-light'] .fn-hl-plain,
+:root[data-theme='alpha-light'] .fn-hl-plain {
+  color: var(--text-primary);
+}
+
+/* Official MajdataEdit SimaiColorizer Light Palette */
+:root[data-theme='neon-light'] .alpha-syn-bpm,
+:root[data-theme='alpha-light'] .alpha-syn-bpm {
+  color: #16825d;
+}
+
+:root[data-theme='neon-light'] .alpha-syn-beat,
+:root[data-theme='alpha-light'] .alpha-syn-beat {
+  color: #9a6700;
+}
+
+:root[data-theme='neon-light'] .alpha-syn-dur,
+:root[data-theme='alpha-light'] .alpha-syn-dur {
+  color: #0969da;
+}
+
+:root[data-theme='neon-light'] .alpha-syn-comma,
+:root[data-theme='alpha-light'] .alpha-syn-comma {
+  color: #6e7781;
+}
+
+:root[data-theme='neon-light'] .alpha-syn-cmd,
+:root[data-theme='alpha-light'] .alpha-syn-cmd {
+  color: #a626a4;
+}
+
+:root[data-theme='neon-light'] .alpha-syn-borrow,
+:root[data-theme='alpha-light'] .alpha-syn-borrow {
+  color: #bc4c00;
+}
+
+:root[data-theme='neon-light'] .alpha-syn-marker,
+:root[data-theme='alpha-light'] .alpha-syn-marker {
+  color: #007a78;
+}
+
+:root[data-theme='neon-light'] .alpha-syn-comment,
+:root[data-theme='alpha-light'] .alpha-syn-comment {
+  color: #6a737d;
+}
+
+/* Formula syntax highlighting on light surfaces */
+:root[data-theme='neon-light'] .fml-fn,
+:root[data-theme='alpha-light'] .fml-fn {
+  color: #0369a1;
+}
+
+:root[data-theme='neon-light'] .fml-rand,
+:root[data-theme='alpha-light'] .fml-rand {
+  color: #b45309;
+}
+
+:root[data-theme='neon-light'] .fml-var,
+:root[data-theme='alpha-light'] .fml-var {
+  color: #be185d;
+}
+
+:root[data-theme='neon-light'] .fml-num,
+:root[data-theme='alpha-light'] .fml-num {
+  color: #047857;
+}
+
+:root[data-theme='neon-light'] .fml-op,
+:root[data-theme='alpha-light'] .fml-op {
+  color: #475569;
+}
+
+/* CurveCard SVG plot surface, Header, Template Toolbar & Monitor Controls in Light themes */
+:root[data-theme='neon-light'] .token-insert-btn,
+:root[data-theme='alpha-light'] .token-insert-btn,
+:root[data-theme='neon-light'] .token-clear-btn,
+:root[data-theme='alpha-light'] .token-clear-btn,
+:root[data-theme='neon-light'] .var-add-btn,
+:root[data-theme='alpha-light'] .var-add-btn {
+  background: var(--bg-well);
+  border-color: var(--border-input);
+  color: var(--text-label);
+}
+
+:root[data-theme='neon-light'] .token-insert-btn.token-x,
+:root[data-theme='alpha-light'] .token-insert-btn.token-x,
+:root[data-theme='neon-light'] .var-add-btn.add-x,
+:root[data-theme='alpha-light'] .var-add-btn.add-x {
+  color: var(--cyan);
+}
+
+:root[data-theme='neon-light'] .token-insert-btn.token-rgb,
+:root[data-theme='alpha-light'] .token-insert-btn.token-rgb,
+:root[data-theme='neon-light'] .var-add-btn.add-rgb,
+:root[data-theme='alpha-light'] .var-add-btn.add-rgb {
+  color: var(--pink);
+}
+
+:root[data-theme='neon-light'] .token-insert-btn:hover,
+:root[data-theme='alpha-light'] .token-insert-btn:hover,
+:root[data-theme='neon-light'] .token-clear-btn:hover,
+:root[data-theme='alpha-light'] .token-clear-btn:hover,
+:root[data-theme='neon-light'] .var-add-btn:hover,
+:root[data-theme='alpha-light'] .var-add-btn:hover {
+  background: var(--bg-well-hover);
+  border-color: var(--cyan-border);
+  color: var(--text-primary);
+}
+
+:root[data-theme='neon-light'] .tpl-token.token-x,
+:root[data-theme='alpha-light'] .tpl-token.token-x {
+  background: var(--cyan-soft);
+  border-color: var(--cyan-border);
+  color: var(--cyan);
+}
+
+:root[data-theme='neon-light'] .tpl-token.token-rgb-plain,
+:root[data-theme='alpha-light'] .tpl-token.token-rgb-plain {
+  background: var(--bg-well-hover);
+  border-color: var(--border-input);
+  color: var(--text-primary);
+}
+
+:root[data-theme='neon-light'] .curve-name,
+:root[data-theme='alpha-light'] .curve-name {
+  color: var(--text-primary);
+}
+
+:root[data-theme='neon-light'] .curve-free-tag,
+:root[data-theme='alpha-light'] .curve-free-tag {
+  color: var(--purple);
+}
+
+:root[data-theme='neon-light'] .pill-mono,
+:root[data-theme='alpha-light'] .pill-mono {
+  background: var(--bg-well-hover);
+  border-color: var(--border-input);
+  color: var(--text-label);
+}
+
+:root[data-theme='neon-light'] .css-strip,
+:root[data-theme='alpha-light'] .css-strip {
+  background: var(--bg-well);
+  border-color: var(--border-input);
+  color: var(--text-label);
+}
+
+:root[data-theme='neon-light'] .css-value,
+:root[data-theme='alpha-light'] .css-value {
+  color: var(--text-label);
+}
+
+:root[data-theme='neon-light'] .chart-stage,
+:root[data-theme='alpha-light'] .chart-stage,
+:root[data-theme='neon-light'] .curve-canvas-wrap,
+:root[data-theme='alpha-light'] .curve-canvas-wrap {
+  background: #ffffff;
+  border-color: var(--border-input);
+}
+
+:root[data-theme='alpha-light'] .chart-stage {
+  background: #fdfdfd;
+}
+
+:root[data-theme='neon-light'] .play-btn,
+:root[data-theme='alpha-light'] .play-btn {
+  background: var(--bg-well);
+  border-color: var(--border-input);
+  color: var(--text-primary);
+}
+
+:root[data-theme='neon-light'] .play-btn:hover,
+:root[data-theme='alpha-light'] .play-btn:hover {
+  background: var(--bg-well-hover);
+  border-color: var(--cyan-border);
+  color: var(--cyan);
+}
+
+:root[data-theme='neon-light'] .scrubber-rail,
+:root[data-theme='alpha-light'] .scrubber-rail,
+:root[data-theme='neon-light'] .note-scrubber-rail,
+:root[data-theme='alpha-light'] .note-scrubber-rail {
+  background: #dde3ec;
+  border-color: var(--border-input);
+}
+
+:root[data-theme='neon-light'] .bezier-toolbar,
+:root[data-theme='alpha-light'] .bezier-toolbar {
+  background: var(--bg-well);
+  border-color: var(--border-input);
+}
+
+:root[data-theme='neon-light'] .bezier-node-stat,
+:root[data-theme='alpha-light'] .bezier-node-stat {
+  color: var(--text-label);
+}
+
+:root[data-theme='neon-light'] .mini-tool-btn,
+:root[data-theme='alpha-light'] .mini-tool-btn {
+  background: var(--bg-card);
+  border-color: var(--border-input);
+  color: var(--text-label);
+}
+
+:root[data-theme='neon-light'] .mini-tool-btn:hover,
+:root[data-theme='alpha-light'] .mini-tool-btn:hover,
+:root[data-theme='neon-light'] .mini-tool-btn.active,
+:root[data-theme='alpha-light'] .mini-tool-btn.active {
+  background: var(--cyan-soft);
+  border-color: var(--cyan-border);
+  color: var(--cyan);
+}
+
+:root[data-theme='neon-light'] .note-track-empty-box,
+:root[data-theme='alpha-light'] .note-track-empty-box {
+  background: rgba(255, 255, 255, 0.94);
+  border-color: var(--border-input);
+  box-shadow: 0 8px 22px rgba(15, 23, 42, 0.14);
+}
+
+:root[data-theme='neon-light'] .note-track-empty-title,
+:root[data-theme='alpha-light'] .note-track-empty-title {
+  color: var(--text-primary);
+}
+
+:root[data-theme='neon-light'] .note-track-empty-sub,
+:root[data-theme='alpha-light'] .note-track-empty-sub {
+  color: var(--text-secondary);
+}
+
+:root[data-theme='neon-light'] .note-ctrl-play,
+:root[data-theme='alpha-light'] .note-ctrl-play,
+:root[data-theme='neon-light'] .note-ctrl-icon-btn,
+:root[data-theme='alpha-light'] .note-ctrl-icon-btn,
+:root[data-theme='neon-light'] .note-rate-btn,
+:root[data-theme='alpha-light'] .note-rate-btn,
+:root[data-theme='neon-light'] .note-tele-cell,
+:root[data-theme='alpha-light'] .note-tele-cell,
+:root[data-theme='neon-light'] .note-effect-chip,
+:root[data-theme='alpha-light'] .note-effect-chip,
+:root[data-theme='neon-light'] .alpha-diag-loc,
+:root[data-theme='alpha-light'] .alpha-diag-loc {
+  background: var(--bg-well);
+  border-color: var(--border-input);
+  color: var(--text-label);
+}
+
+:root[data-theme='neon-light'] .note-ctrl-play:hover:not(:disabled),
+:root[data-theme='alpha-light'] .note-ctrl-play:hover:not(:disabled),
+:root[data-theme='neon-light'] .note-ctrl-icon-btn:hover:not(:disabled),
+:root[data-theme='alpha-light'] .note-ctrl-icon-btn:hover:not(:disabled),
+:root[data-theme='neon-light'] .note-rate-btn:hover,
+:root[data-theme='alpha-light'] .note-rate-btn:hover {
+  background: var(--bg-well-hover);
+  border-color: var(--cyan-border);
+  color: var(--text-primary);
+}
+
+:root[data-theme='neon-light'] .note-rate-btn.active,
+:root[data-theme='alpha-light'] .note-rate-btn.active,
+:root[data-theme='neon-light'] .note-ctrl-icon-btn.active,
+:root[data-theme='alpha-light'] .note-ctrl-icon-btn.active {
+  background: var(--cyan-soft);
+  border-color: var(--cyan-border);
+  color: var(--cyan);
+}
+
+:root[data-theme='neon-light'] .note-ctrl-play.playing,
+:root[data-theme='alpha-light'] .note-ctrl-play.playing {
+  background: var(--cyan);
+  border-color: var(--cyan);
+  color: #ffffff;
+}
+
+:root[data-theme='neon-light'] .curve-grid-line,
+:root[data-theme='alpha-light'] .curve-grid-line {
+  stroke: rgba(100, 116, 139, 0.22);
+}
+
+:root[data-theme='neon-light'] .curve-axis-line,
+:root[data-theme='alpha-light'] .curve-axis-line {
+  stroke: rgba(71, 85, 105, 0.42);
+}
+
+:root[data-theme='neon-light'] .curve-axis-label,
+:root[data-theme='alpha-light'] .curve-axis-label {
+  fill: #475569;
+}
+
+:root[data-theme='neon-light'] .curve-playback-bar,
+:root[data-theme='alpha-light'] .curve-playback-bar {
+  background: var(--bg-well);
+  border-color: var(--border-card);
+}
+
+:root[data-theme='neon-light'] .generate-btn {
+  color: #ffffff;
+  background: linear-gradient(110deg, #0284c7 0%, #6366f1 52%, #db2777 100%);
+  box-shadow: 0 8px 22px rgba(2, 132, 199, 0.25);
+}
+
+:root[data-theme='neon-light'] .generate-btn .kbd-badge {
+  background: rgba(255, 255, 255, 0.22);
+  border-color: rgba(255, 255, 255, 0.36);
+  color: #ffffff;
+}
+
+/* =========================================================================
+   THEME 3 & 4: MajdataAlpha Edit Style (`alpha-dark` & `alpha-light`)
+   1:1 palette from Jian04/MajdataViewAlpha MajdataEdit/Themes/dark.json &
+   light.json + flat crisp 3-4px WPF desktop IDE geometry from App.xaml
+   ========================================================================= */
+
+:root[data-theme='alpha-dark'] {
+  --bg-page: #23262c;
+  --bg-card: #2a2e35;
+  --bg-card-elevated: #31363e;
+  --bg-well: #272b32;
+  --bg-well-hover: #3a414b;
+  --border-card: #3d444e;
+  --border-input: #3d444e;
+  --border-focus: #8dbdeb;
+
+  --text-primary: #e2e5eb;
+  --text-secondary: #a0a9b7;
+  --text-muted: #7a828e;
+  --text-label: #e2e5eb;
+
+  --cyan: #8dbdeb;
+  --cyan-soft: rgba(69, 105, 138, 0.42);
+  --cyan-border: #5a7fa3;
+  --purple: #c586c0;
+  --pink: #c586c0;
+  --pink-soft: rgba(197, 134, 192, 0.18);
+  --pink-border: rgba(197, 134, 192, 0.45);
+  --amber: #d9b84e;
+  --emerald: #86c88f;
+  --emerald-bg: rgba(134, 200, 143, 0.12);
+  --emerald-border: rgba(134, 200, 143, 0.32);
+  --rose: #f28b82;
+  --rose-bg: rgba(242, 139, 130, 0.12);
+  --rose-border: rgba(242, 139, 130, 0.35);
+
+  --alpha-btn-bg: #30353d;
+  --alpha-btn-hover: #3a414b;
+  --alpha-btn-active-bg: #3a526b;
+  --alpha-btn-active-fg: #e2e5eb;
+  --alpha-cta-bg: #3d6387;
+  --alpha-cta-hover: #4976a1;
+  --alpha-cta-fg: #ffffff;
+  --alpha-scroll-track: #2a2e35;
+  --alpha-scroll-thumb: #59616e;
+  --alpha-scroll-thumb-hover: #788494;
+
+  --track-lane-stop-a: #23262c;
+  --track-lane-stop-b: #272b32;
+  --track-lane-stroke: #3d444e;
+  --track-lane-guide: rgba(160, 169, 183, 0.24);
+}
+
+:root[data-theme='alpha-light'] {
+  --bg-page: #eceef1;
+  --bg-card: #f3f4f6;
+  --bg-card-elevated: #e7e9ed;
+  --bg-well: #fdfdfd;
+  --bg-well-hover: #e5e9ee;
+  --border-card: #d6dbe2;
+  --border-input: #cbd2dc;
+  --border-focus: #356b9c;
+
+  --text-primary: #303943;
+  --text-secondary: #687482;
+  --text-muted: #7b8794;
+  --text-label: #303943;
+
+  --cyan: #356b9c;
+  --cyan-soft: rgba(53, 107, 156, 0.12);
+  --cyan-border: rgba(53, 107, 156, 0.45);
+  --purple: #a626a4;
+  --pink: #a626a4;
+  --pink-soft: rgba(166, 38, 164, 0.1);
+  --pink-border: rgba(166, 38, 164, 0.36);
+  --amber: #9a6700;
+  --emerald: #16825d;
+  --emerald-bg: rgba(22, 130, 93, 0.1);
+  --emerald-border: rgba(22, 130, 93, 0.3);
+  --rose: #cf222e;
+  --rose-bg: rgba(207, 34, 46, 0.08);
+  --rose-border: rgba(207, 34, 46, 0.3);
+
+  --alpha-btn-bg: #fafbfc;
+  --alpha-btn-hover: #e5e9ee;
+  --alpha-btn-active-bg: #dce8f4;
+  --alpha-btn-active-fg: #1f4e79;
+  --alpha-cta-bg: #356b9c;
+  --alpha-cta-hover: #2b5a85;
+  --alpha-cta-fg: #ffffff;
+  --alpha-scroll-track: #f3f4f6;
+  --alpha-scroll-thumb: #b1bac5;
+  --alpha-scroll-thumb-hover: #919ead;
+
+  --track-lane-stop-a: #eceef1;
+  --track-lane-stop-b: #e4e8ee;
+  --track-lane-stroke: #cbd2dc;
+  --track-lane-guide: rgba(104, 116, 130, 0.3);
+}
+
+:root[data-theme='alpha-dark'] body,
+:root[data-theme='alpha-light'] body {
+  background-color: var(--bg-page);
+}
+
+:root[data-theme='alpha-dark'] body::before,
+:root[data-theme='alpha-light'] body::before {
+  background: var(--bg-page);
+}
+
+:root[data-theme='alpha-dark'] ::-webkit-scrollbar-track,
+:root[data-theme='alpha-light'] ::-webkit-scrollbar-track {
+  background: var(--alpha-scroll-track);
+  border-radius: 2px;
+}
+
+:root[data-theme='alpha-dark'] ::-webkit-scrollbar-thumb,
+:root[data-theme='alpha-light'] ::-webkit-scrollbar-thumb {
+  background: var(--alpha-scroll-thumb);
+  border-radius: 2px;
+}
+
+:root[data-theme='alpha-dark'] ::-webkit-scrollbar-thumb:hover,
+:root[data-theme='alpha-light'] ::-webkit-scrollbar-thumb:hover {
+  background: var(--alpha-scroll-thumb-hover);
+}
+
+/* Crisp flat MajdataEdit desktop WPF geometry (3-4px radii, no drop shadows or neon blurs) */
+:root[data-theme='alpha-dark'] .panel-card,
+:root[data-theme='alpha-light'] .panel-card {
+  background: var(--bg-card);
+  border: 1px solid var(--border-card);
+  border-radius: 4px;
+  box-shadow: none;
+  backdrop-filter: none;
+}
+
+:root[data-theme='alpha-dark'] .panel-eyebrow,
+:root[data-theme='alpha-light'] .panel-eyebrow {
+  color: var(--text-muted);
+  letter-spacing: 0.08em;
+}
+
+:root[data-theme='alpha-dark'] .app-settings-trigger,
+:root[data-theme='alpha-light'] .app-settings-trigger,
+:root[data-theme='alpha-dark'] .settings-popover,
+:root[data-theme='alpha-light'] .settings-popover,
+:root[data-theme='alpha-dark'] .settings-close-btn,
+:root[data-theme='alpha-light'] .settings-close-btn,
+:root[data-theme='alpha-dark'] .settings-theme-card,
+:root[data-theme='alpha-light'] .settings-theme-card,
+:root[data-theme='alpha-dark'] .dark-input,
+:root[data-theme='alpha-light'] .dark-input,
+:root[data-theme='alpha-dark'] .dark-select,
+:root[data-theme='alpha-light'] .dark-select,
+:root[data-theme='alpha-dark'] .ghost-btn,
+:root[data-theme='alpha-light'] .ghost-btn,
+:root[data-theme='alpha-dark'] .preset-btn,
+:root[data-theme='alpha-light'] .preset-btn,
+:root[data-theme='alpha-dark'] .mini-segment,
+:root[data-theme='alpha-light'] .mini-segment,
+:root[data-theme='alpha-dark'] .mini-seg-btn,
+:root[data-theme='alpha-light'] .mini-seg-btn,
+:root[data-theme='alpha-dark'] .workspace-mode-bar,
+:root[data-theme='alpha-light'] .workspace-mode-bar,
+:root[data-theme='alpha-dark'] .workspace-mode-btn,
+:root[data-theme='alpha-light'] .workspace-mode-btn,
+:root[data-theme='alpha-dark'] .quick-subfeature-pill,
+:root[data-theme='alpha-light'] .quick-subfeature-pill,
+:root[data-theme='alpha-dark'] .quick-target-btn,
+:root[data-theme='alpha-light'] .quick-target-btn,
+:root[data-theme='alpha-dark'] .toggle-card,
+:root[data-theme='alpha-light'] .toggle-card,
+:root[data-theme='alpha-dark'] .curve-config-section,
+:root[data-theme='alpha-light'] .curve-config-section,
+:root[data-theme='alpha-dark'] .output-editor-shell,
+:root[data-theme='alpha-light'] .output-editor-shell,
+:root[data-theme='alpha-dark'] .aq-source-editor-wrap,
+:root[data-theme='alpha-light'] .aq-source-editor-wrap,
+:root[data-theme='alpha-dark'] .token-editor-shell,
+:root[data-theme='alpha-light'] .token-editor-shell,
+:root[data-theme='alpha-dark'] .formula-editor-shell,
+:root[data-theme='alpha-light'] .formula-editor-shell,
+:root[data-theme='alpha-dark'] .hex-color-shell,
+:root[data-theme='alpha-light'] .hex-color-shell,
+:root[data-theme='alpha-dark'] .history-item,
+:root[data-theme='alpha-light'] .history-item,
+:root[data-theme='alpha-dark'] .history-detail-card,
+:root[data-theme='alpha-light'] .history-detail-card,
+:root[data-theme='alpha-dark'] .quick-more-dropdown,
+:root[data-theme='alpha-light'] .quick-more-dropdown,
+:root[data-theme='alpha-dark'] .quick-more-item,
+:root[data-theme='alpha-light'] .quick-more-item,
+:root[data-theme='alpha-dark'] .modal-card,
+:root[data-theme='alpha-light'] .modal-card,
+:root[data-theme='alpha-dark'] .status-banner,
+:root[data-theme='alpha-light'] .status-banner,
+:root[data-theme='alpha-dark'] .diag-pill,
+:root[data-theme='alpha-light'] .diag-pill,
+:root[data-theme='alpha-dark'] .validation-chip,
+:root[data-theme='alpha-light'] .validation-chip,
+:root[data-theme='alpha-dark'] .curve-canvas-wrap,
+:root[data-theme='alpha-light'] .curve-canvas-wrap,
+:root[data-theme='alpha-dark'] .curve-playback-bar,
+:root[data-theme='alpha-light'] .curve-playback-bar,
+:root[data-theme='alpha-dark'] .generate-btn,
+:root[data-theme='alpha-light'] .generate-btn,
+:root[data-theme='alpha-dark'] .alpha-rainbow-btn,
+:root[data-theme='alpha-light'] .alpha-rainbow-btn {
+  border-radius: 4px;
+}
+
+:root[data-theme='alpha-dark'] .pill,
+:root[data-theme='alpha-light'] .pill,
+:root[data-theme='alpha-dark'] .kbd-badge,
+:root[data-theme='alpha-light'] .kbd-badge,
+:root[data-theme='alpha-dark'] .history-mode-badge,
+:root[data-theme='alpha-light'] .history-mode-badge,
+:root[data-theme='alpha-dark'] .history-seed-pill,
+:root[data-theme='alpha-light'] .history-seed-pill,
+:root[data-theme='alpha-dark'] .history-var-chip,
+:root[data-theme='alpha-light'] .history-var-chip {
+  border-radius: 3px;
+}
+
+:root[data-theme='alpha-dark'] .settings-popover,
+:root[data-theme='alpha-dark'] .quick-more-dropdown,
+:root[data-theme='alpha-dark'] .modal-card,
+:root[data-theme='alpha-dark'] .history-expanded-modal,
+:root[data-theme='alpha-dark'] .curve-fs-modal,
+:root[data-theme='alpha-dark'] .curve-ctx-menu,
+:root[data-theme='alpha-dark'] .curve-node-editor-card,
+:root[data-theme='alpha-dark'] .alpha-assist-popup {
+  background: #23262c;
+  border-color: #3d444e;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  backdrop-filter: none;
+}
+
+:root[data-theme='alpha-dark'] .ghost-btn,
+:root[data-theme='alpha-light'] .ghost-btn,
+:root[data-theme='alpha-dark'] .preset-btn,
+:root[data-theme='alpha-light'] .preset-btn,
+:root[data-theme='alpha-dark'] .quick-target-btn,
+:root[data-theme='alpha-light'] .quick-target-btn,
+:root[data-theme='alpha-dark'] .quick-subfeature-pill,
+:root[data-theme='alpha-light'] .quick-subfeature-pill,
+:root[data-theme='alpha-dark'] .app-settings-trigger,
+:root[data-theme='alpha-light'] .app-settings-trigger {
+  background: var(--alpha-btn-bg);
+  border-color: var(--border-input);
+  color: var(--text-primary);
+  box-shadow: none;
+}
+
+:root[data-theme='alpha-dark'] .ghost-btn:hover:not(:disabled),
+:root[data-theme='alpha-light'] .ghost-btn:hover:not(:disabled),
+:root[data-theme='alpha-dark'] .preset-btn:hover,
+:root[data-theme='alpha-light'] .preset-btn:hover,
+:root[data-theme='alpha-dark'] .quick-target-btn:hover,
+:root[data-theme='alpha-light'] .quick-target-btn:hover,
+:root[data-theme='alpha-dark'] .quick-subfeature-pill:hover,
+:root[data-theme='alpha-light'] .quick-subfeature-pill:hover,
+:root[data-theme='alpha-dark'] .app-settings-trigger:hover,
+:root[data-theme='alpha-light'] .app-settings-trigger:hover {
+  background: var(--alpha-btn-hover);
+  border-color: var(--border-focus);
+  color: var(--text-primary);
+}
+
+:root[data-theme='alpha-dark'] .preset-btn.active,
+:root[data-theme='alpha-light'] .preset-btn.active,
+:root[data-theme='alpha-dark'] .quick-target-btn.active,
+:root[data-theme='alpha-light'] .quick-target-btn.active,
+:root[data-theme='alpha-dark'] .quick-subfeature-pill.active,
+:root[data-theme='alpha-light'] .quick-subfeature-pill.active,
+:root[data-theme='alpha-dark'] .workspace-mode-btn.active,
+:root[data-theme='alpha-light'] .workspace-mode-btn.active {
+  background: var(--alpha-btn-active-bg);
+  border-color: var(--border-focus);
+  color: var(--alpha-btn-active-fg);
+  box-shadow: none;
+}
+
+:root[data-theme='alpha-dark'] .mini-segment,
+:root[data-theme='alpha-light'] .mini-segment {
+  background: var(--bg-well);
+  border-color: var(--border-input);
+}
+
+:root[data-theme='alpha-dark'] .mini-seg-btn.active,
+:root[data-theme='alpha-light'] .mini-seg-btn.active {
+  background: var(--alpha-btn-active-bg);
+  border-color: var(--border-focus);
+  color: var(--alpha-btn-active-fg);
+  box-shadow: none;
+}
+
+:root[data-theme='alpha-dark'] .dark-input,
+:root[data-theme='alpha-dark'] .dark-select,
+:root[data-theme='alpha-dark'] .output-editor-shell,
+:root[data-theme='alpha-dark'] .output-box-wrap,
+:root[data-theme='alpha-dark'] .output-code-box.output-highlight-backdrop,
+:root[data-theme='alpha-dark'] .aq-source-editor-wrap,
+:root[data-theme='alpha-dark'] .aq-source-backdrop,
+:root[data-theme='alpha-dark'] .token-editor-shell,
+:root[data-theme='alpha-dark'] .formula-editor-shell,
+:root[data-theme='alpha-dark'] .hex-color-shell,
+:root[data-theme='alpha-dark'] .chart-stage,
+:root[data-theme='alpha-dark'] .css-strip,
+:root[data-theme='alpha-dark'] .curve-canvas-wrap,
+:root[data-theme='alpha-dark'] .note-speed-input,
+:root[data-theme='alpha-dark'] .playback-speed-input,
+:root[data-theme='alpha-dark'] .note-tele-cell,
+:root[data-theme='alpha-dark'] .note-track-empty-box,
+:root[data-theme='alpha-dark'] .alpha-diag-loc {
+  background: #272b32;
+  border-color: #3d444e;
+  color: #e2e5eb;
+}
+
+:root[data-theme='alpha-dark'] .dark-input.locked-input,
+:root[data-theme='alpha-dark'] .dark-input:disabled {
+  background: #23262c;
+  color: #7a828e;
+  border-color: #3d444e;
+}
+
+:root[data-theme='alpha-dark'] .token-insert-btn,
+:root[data-theme='alpha-dark'] .token-clear-btn,
+:root[data-theme='alpha-dark'] .var-add-btn,
+:root[data-theme='alpha-dark'] .play-btn,
+:root[data-theme='alpha-dark'] .note-ctrl-play,
+:root[data-theme='alpha-dark'] .note-ctrl-icon-btn,
+:root[data-theme='alpha-dark'] .note-rate-btn,
+:root[data-theme='alpha-dark'] .org-action-btn,
+:root[data-theme='alpha-dark'] .mini-tool-btn,
+:root[data-theme='alpha-dark'] .bezier-toolbar,
+:root[data-theme='alpha-dark'] .toggle-card,
+:root[data-theme='alpha-dark'] .curve-config-section,
+:root[data-theme='alpha-dark'] .aq-more-panel,
+:root[data-theme='alpha-dark'] .aq-more-toggle,
+:root[data-theme='alpha-dark'] .history-item,
+:root[data-theme='alpha-dark'] .history-detail-card {
+  background: #30353d;
+  border-color: #3d444e;
+  color: #e2e5eb;
+  border-radius: 4px;
+}
+
+:root[data-theme='alpha-dark'] .curve-config-section,
+:root[data-theme='alpha-dark'] .aq-more-panel {
+  background: #272b32;
+}
+
+/* Unified MajdataAlpha Edit monochrome slate + steel-blue accent (NO neon green/purple/pink buttons or rainbow bars) */
+:root[data-theme='alpha-dark'] .quick-subfeature-pill.aq-pill.active,
+:root[data-theme='alpha-dark'] .quick-subfeature-pill.arg-pill.active,
+:root[data-theme='alpha-dark'] .quick-subfeature-pill.org-pill.active,
+:root[data-theme='alpha-dark'] .quick-subfeature-pill.spec-pill.active,
+:root[data-theme='alpha-dark'] .quick-subfeature-pill.more-pill.active,
+:root[data-theme='alpha-dark'] .org-action-btn.active,
+:root[data-theme='alpha-dark'] .mini-seg-btn.seg-pink.active,
+:root[data-theme='alpha-dark'] .mini-seg-btn.seg-cyan.active,
+:root[data-theme='alpha-dark'] .note-rate-btn.active,
+:root[data-theme='alpha-dark'] .note-ctrl-icon-btn.active,
+:root[data-theme='alpha-dark'] .mini-tool-btn.active,
+:root[data-theme='alpha-light'] .quick-subfeature-pill.aq-pill.active,
+:root[data-theme='alpha-light'] .quick-subfeature-pill.arg-pill.active,
+:root[data-theme='alpha-light'] .quick-subfeature-pill.org-pill.active,
+:root[data-theme='alpha-light'] .quick-subfeature-pill.spec-pill.active,
+:root[data-theme='alpha-light'] .quick-subfeature-pill.more-pill.active,
+:root[data-theme='alpha-light'] .org-action-btn.active,
+:root[data-theme='alpha-light'] .mini-seg-btn.seg-pink.active,
+:root[data-theme='alpha-light'] .mini-seg-btn.seg-cyan.active,
+:root[data-theme='alpha-light'] .note-rate-btn.active,
+:root[data-theme='alpha-light'] .note-ctrl-icon-btn.active,
+:root[data-theme='alpha-light'] .mini-tool-btn.active {
+  background: var(--alpha-btn-active-bg);
+  border-color: var(--border-focus);
+  color: var(--alpha-btn-active-fg);
+  box-shadow: none;
+}
+
+:root[data-theme='alpha-dark'] .quick-subfeature-pill.more-pill,
+:root[data-theme='alpha-light'] .quick-subfeature-pill.more-pill {
+  background: var(--alpha-btn-bg);
+  border-color: var(--border-input);
+  color: var(--text-primary);
+}
+
+:root[data-theme='alpha-dark'] .pill-purple,
+:root[data-theme='alpha-dark'] .pill-pink,
+:root[data-theme='alpha-dark'] .pill-cyan,
+:root[data-theme='alpha-dark'] .pill-mono,
+:root[data-theme='alpha-light'] .pill-purple,
+:root[data-theme='alpha-light'] .pill-pink,
+:root[data-theme='alpha-light'] .pill-cyan,
+:root[data-theme='alpha-light'] .pill-mono {
+  background: var(--alpha-btn-bg);
+  border-color: var(--border-input);
+  color: var(--cyan);
+}
+
+/* Neutral MajdataEdit status strips (subtle icon accent, no bright neon green background) */
+:root[data-theme='alpha-dark'] .status-banner.ok,
+:root[data-theme='alpha-dark'] .alpha-diag-box.ok {
+  background: #30353d;
+  border-color: #3d444e;
+  color: #e2e5eb;
+}
+
+:root[data-theme='alpha-dark'] .status-banner.ok .status-icon,
+:root[data-theme='alpha-dark'] .alpha-diag-box.ok .alpha-diag-icon,
+:root[data-theme='alpha-dark'] .alpha-diag-box.ok svg {
+  color: #86c88f;
+}
+
+:root[data-theme='alpha-light'] .status-banner.ok,
+:root[data-theme='alpha-light'] .alpha-diag-box.ok {
+  background: #fafbfc;
+  border-color: #d6dbe2;
+  color: #303943;
+}
+
+:root[data-theme='alpha-light'] .status-banner.ok .status-title,
+:root[data-theme='alpha-light'] .alpha-diag-box.ok .alpha-diag-text {
+  color: #303943;
+}
+
+:root[data-theme='alpha-light'] .status-banner.ok .status-icon,
+:root[data-theme='alpha-light'] .alpha-diag-box.ok svg {
+  color: #16825d;
+}
+
+/* Flat steel-blue progress bars, thumbs, switches & checkboxes in MajdataAlpha Edit themes */
+:root[data-theme='alpha-dark'] .scrubber-rail,
+:root[data-theme='alpha-dark'] .note-scrubber-rail {
+  background: #23262c;
+  border-color: #3d444e;
+  border-radius: 3px;
+}
+
+:root[data-theme='alpha-dark'] .scrubber-fill,
+:root[data-theme='alpha-dark'] .note-scrubber-fill,
+:root[data-theme='alpha-light'] .scrubber-fill,
+:root[data-theme='alpha-light'] .note-scrubber-fill {
+  background: var(--cyan) !important;
+  border-radius: 3px;
+}
+
+:root[data-theme='alpha-dark'] .scrubber-orb,
+:root[data-theme='alpha-dark'] .note-scrubber-thumb,
+:root[data-theme='alpha-light'] .scrubber-orb,
+:root[data-theme='alpha-light'] .note-scrubber-thumb {
+  background: var(--cyan) !important;
+  border-color: var(--bg-card) !important;
+  box-shadow: none !important;
+}
+
+:root[data-theme='alpha-dark'] .note-scrubber-judge-tick,
+:root[data-theme='alpha-light'] .note-scrubber-judge-tick {
+  background: var(--cyan);
+}
+
+:root[data-theme='alpha-dark'] .note-scrubber-alive-band,
+:root[data-theme='alpha-light'] .note-scrubber-alive-band {
+  background: var(--cyan-soft);
+}
+
+:root[data-theme='alpha-dark'] .note-ctrl-play.playing,
+:root[data-theme='alpha-light'] .note-ctrl-play.playing {
+  background: var(--alpha-cta-bg);
+  border-color: var(--border-focus);
+  color: #ffffff;
+}
+
+:root[data-theme='alpha-dark'] .switch-track.checked,
+:root[data-theme='alpha-dark'] .mini-switch-btn input:checked + .mini-switch-track,
+:root[data-theme='alpha-dark'] .preserve-check input:checked + .preserve-check-box,
+:root[data-theme='alpha-light'] .switch-track.checked,
+:root[data-theme='alpha-light'] .mini-switch-btn input:checked + .mini-switch-track,
+:root[data-theme='alpha-light'] .preserve-check input:checked + .preserve-check-box {
+  background: var(--alpha-cta-bg);
+  border-color: var(--border-focus);
+  color: #ffffff;
+}
+
+:root[data-theme='alpha-dark'] .chart-stage,
+:root[data-theme='alpha-light'] .chart-stage,
+:root[data-theme='alpha-dark'] .css-strip,
+:root[data-theme='alpha-light'] .css-strip,
+:root[data-theme='alpha-dark'] .note-ctrl-play,
+:root[data-theme='alpha-light'] .note-ctrl-play,
+:root[data-theme='alpha-dark'] .note-ctrl-icon-btn,
+:root[data-theme='alpha-light'] .note-ctrl-icon-btn,
+:root[data-theme='alpha-dark'] .note-rate-btn,
+:root[data-theme='alpha-light'] .note-rate-btn,
+:root[data-theme='alpha-dark'] .note-tele-cell,
+:root[data-theme='alpha-light'] .note-tele-cell,
+:root[data-theme='alpha-dark'] .note-speed-input,
+:root[data-theme='alpha-light'] .note-speed-input,
+:root[data-theme='alpha-dark'] .play-btn,
+:root[data-theme='alpha-light'] .play-btn,
+:root[data-theme='alpha-dark'] .token-insert-btn,
+:root[data-theme='alpha-light'] .token-insert-btn,
+:root[data-theme='alpha-dark'] .token-clear-btn,
+:root[data-theme='alpha-light'] .token-clear-btn,
+:root[data-theme='alpha-dark'] .var-add-btn,
+:root[data-theme='alpha-light'] .var-add-btn {
+  border-radius: 4px;
+}
+
+:root[data-theme='alpha-dark'] .generate-btn,
+:root[data-theme='alpha-light'] .generate-btn {
+  background: var(--alpha-cta-bg);
+  border: 1px solid var(--border-focus);
+  color: var(--alpha-cta-fg);
+  box-shadow: none;
+}
+
+:root[data-theme='alpha-dark'] .generate-btn::after,
+:root[data-theme='alpha-light'] .generate-btn::after {
+  display: none;
+}
+
+:root[data-theme='alpha-dark'] .generate-btn:hover,
+:root[data-theme='alpha-light'] .generate-btn:hover {
+  background: var(--alpha-cta-hover);
+  transform: none;
+  box-shadow: none;
+}
+
+:root[data-theme='alpha-dark'] .generate-btn .kbd-badge,
+:root[data-theme='alpha-light'] .generate-btn .kbd-badge {
+  background: rgba(255, 255, 255, 0.14);
+  border-color: rgba(255, 255, 255, 0.25);
+  color: #ffffff;
+}
+
+:root[data-theme='alpha-dark'] .alpha-rainbow-btn,
+:root[data-theme='alpha-light'] .alpha-rainbow-btn {
+  background: var(--alpha-btn-bg);
+  border: 1px solid var(--border-input);
+  box-shadow: none;
+}
+
+:root[data-theme='alpha-dark'] .alpha-rainbow-btn::before,
+:root[data-theme='alpha-light'] .alpha-rainbow-btn::before,
+:root[data-theme='alpha-dark'] .alpha-rainbow-btn::after,
+:root[data-theme='alpha-light'] .alpha-rainbow-btn::after {
+  display: none !important;
+}
+
+:root[data-theme='alpha-dark'] .alpha-rainbow-btn .alpha-rainbow-content,
+:root[data-theme='alpha-light'] .alpha-rainbow-btn .alpha-rainbow-content {
+  background: transparent;
+  color: var(--text-primary);
+}
+
+:root[data-theme='alpha-dark'] .alpha-rainbow-btn.active,
+:root[data-theme='alpha-light'] .alpha-rainbow-btn.active {
+  background: var(--alpha-cta-bg);
+  border-color: var(--border-focus);
+  box-shadow: none;
+}
+
+:root[data-theme='alpha-dark'] .alpha-rainbow-btn.active .alpha-rainbow-content,
+:root[data-theme='alpha-light'] .alpha-rainbow-btn.active .alpha-rainbow-content {
+  color: #ffffff;
+}
+
+:root[data-theme='alpha-dark'] .workspace-mode-tabs,
+:root[data-theme='alpha-light'] .workspace-mode-tabs {
+  border-radius: 4px;
+  background: var(--bg-well);
+  border-color: var(--border-input);
+}
+
+:root[data-theme='alpha-dark'] .workspace-mode-tab,
+:root[data-theme='alpha-light'] .workspace-mode-tab {
+  border-radius: 3px;
+}
+
+:root[data-theme='alpha-dark'] .workspace-mode-tab.active,
+:root[data-theme='alpha-light'] .workspace-mode-tab.active,
+:root[data-theme='alpha-dark'] .workspace-mode-tab.quick-tab.active,
+:root[data-theme='alpha-light'] .workspace-mode-tab.quick-tab.active {
+  background: var(--alpha-btn-active-bg);
+  border-color: var(--border-focus);
+  color: var(--alpha-btn-active-fg);
+  box-shadow: none;
+}
+
+:root[data-theme='alpha-dark'] .output-box-wrap.with-line-numbers::before,
+:root[data-theme='alpha-dark'] .aq-source-editor-wrap.with-line-numbers::before {
+  background: #23262c;
+  border-right-color: #3d444e;
+}
+
+:root[data-theme='alpha-dark'] .code-ln::before {
+  color: #7a828e;
+}
+
+:root[data-theme='alpha-dark'] .note-badge-pill,
+:root[data-theme='alpha-dark'] .note-badge-pill.active,
+:root[data-theme='alpha-dark'] .check-pill,
+:root[data-theme='alpha-dark'] .formula-quick-btn,
+:root[data-theme='alpha-dark'] .formula-expand-btn {
+  border-radius: 3px;
+  background: var(--alpha-btn-bg);
+  border-color: var(--border-input);
+  color: var(--text-primary);
+}
+
+:root[data-theme='alpha-dark'] .history-empty {
+  border-radius: 4px;
+  background: #272b32;
+  border-color: #3d444e;
+}
+
+/* =========================================================================
+   COMPREHENSIVE SUB-PANEL, COLLAPSIBLE & MONITOR TRACK OVERRIDES
+   Eliminates all hardcoded dark/gray surfaces across Organizer, AQ/Arg,
+   BeatSwap, Media Studio, Spectrum, Node Editor & Monitor Track SVGs
+   ========================================================================= */
+
+:root[data-theme='neon-light'] .org-subpanel,
+:root[data-theme='alpha-light'] .org-subpanel,
+:root[data-theme='neon-light'] .org-bpm-details,
+:root[data-theme='alpha-light'] .org-bpm-details,
+:root[data-theme='neon-light'] .aq-more-settings,
+:root[data-theme='alpha-light'] .aq-more-settings,
+:root[data-theme='neon-light'] .aq-more-body,
+:root[data-theme='alpha-light'] .aq-more-body,
+:root[data-theme='neon-light'] .beatswap-sv-detail-box,
+:root[data-theme='alpha-light'] .beatswap-sv-detail-box,
+:root[data-theme='neon-light'] .spectrum-dropzone,
+:root[data-theme='alpha-light'] .spectrum-dropzone,
+:root[data-theme='neon-light'] .spectrum-audio-card,
+:root[data-theme='alpha-light'] .spectrum-audio-card,
+:root[data-theme='neon-light'] .spectrum-dial-card,
+:root[data-theme='alpha-light'] .spectrum-dial-card,
+:root[data-theme='neon-light'] .bsm-adv-wrap,
+:root[data-theme='alpha-light'] .bsm-adv-wrap,
+:root[data-theme='neon-light'] .bsm-dropzone,
+:root[data-theme='alpha-light'] .bsm-dropzone,
+:root[data-theme='neon-light'] .bsm-wave-card,
+:root[data-theme='alpha-light'] .bsm-wave-card,
+:root[data-theme='neon-light'] .bsm-preview-panel,
+:root[data-theme='alpha-light'] .bsm-preview-panel,
+:root[data-theme='neon-light'] .bsm-result-box,
+:root[data-theme='alpha-light'] .bsm-result-box {
+  background: var(--bg-well);
+  border-color: var(--border-card);
+  color: var(--text-primary);
+}
+
+:root[data-theme='neon-light'] .org-bpm-details,
+:root[data-theme='alpha-light'] .org-bpm-details,
+:root[data-theme='neon-light'] .aq-more-body,
+:root[data-theme='alpha-light'] .aq-more-body,
+:root[data-theme='neon-light'] .bsm-adv-body,
+:root[data-theme='alpha-light'] .bsm-adv-body {
+  background: #ffffff;
+  border-color: var(--border-card);
+}
+
+:root[data-theme='neon-light'] .aq-more-toggle:hover,
+:root[data-theme='alpha-light'] .aq-more-toggle:hover,
+:root[data-theme='neon-light'] .bsm-adv-toggle:hover,
+:root[data-theme='alpha-light'] .bsm-adv-toggle:hover {
+  background: var(--bg-well-hover);
+  color: var(--text-primary);
+}
+
+:root[data-theme='neon-light'] .aq-more-badge,
+:root[data-theme='alpha-light'] .aq-more-badge,
+:root[data-theme='neon-light'] .beatswap-sv-badge,
+:root[data-theme='alpha-light'] .beatswap-sv-badge,
+:root[data-theme='neon-light'] .bsm-plugin-badge,
+:root[data-theme='alpha-light'] .bsm-plugin-badge {
+  background: var(--cyan-soft);
+  border-color: var(--cyan-border);
+  color: var(--cyan);
+}
+
+:root[data-theme='neon-light'] .org-cat-tab,
+:root[data-theme='alpha-light'] .org-cat-tab,
+:root[data-theme='neon-light'] .org-cat-all-btn,
+:root[data-theme='alpha-light'] .org-cat-all-btn,
+:root[data-theme='neon-light'] .org-cmd-chip,
+:root[data-theme='alpha-light'] .org-cmd-chip,
+:root[data-theme='neon-light'] .beatswap-pattern-btn,
+:root[data-theme='alpha-light'] .beatswap-pattern-btn,
+:root[data-theme='neon-light'] .beatswap-sv-card,
+:root[data-theme='alpha-light'] .beatswap-sv-card,
+:root[data-theme='neon-light'] .bsm-launch-btn,
+:root[data-theme='alpha-light'] .bsm-launch-btn,
+:root[data-theme='neon-light'] .bsm-audition-btn,
+:root[data-theme='alpha-light'] .bsm-audition-btn,
+:root[data-theme='neon-light'] .bsm-icon-btn,
+:root[data-theme='alpha-light'] .bsm-icon-btn,
+:root[data-theme='neon-light'] .bsm-secondary-btn,
+:root[data-theme='alpha-light'] .bsm-secondary-btn,
+:root[data-theme='neon-light'] .bsm-guide-btn,
+:root[data-theme='alpha-light'] .bsm-guide-btn,
+:root[data-theme='neon-light'] .bsm-sync-btn,
+:root[data-theme='alpha-light'] .bsm-sync-btn,
+:root[data-theme='neon-light'] .spectrum-restart-btn,
+:root[data-theme='alpha-light'] .spectrum-restart-btn,
+:root[data-theme='neon-light'] .curve-node-close-btn,
+:root[data-theme='alpha-light'] .curve-node-close-btn {
+  background: #ffffff;
+  border-color: var(--border-input);
+  color: var(--text-label);
+}
+
+:root[data-theme='neon-light'] .org-cat-tab:hover,
+:root[data-theme='alpha-light'] .org-cat-tab:hover,
+:root[data-theme='neon-light'] .org-cat-all-btn:hover,
+:root[data-theme='alpha-light'] .org-cat-all-btn:hover,
+:root[data-theme='neon-light'] .org-cmd-chip:hover,
+:root[data-theme='alpha-light'] .org-cmd-chip:hover,
+:root[data-theme='neon-light'] .beatswap-pattern-btn:hover,
+:root[data-theme='alpha-light'] .beatswap-pattern-btn:hover,
+:root[data-theme='neon-light'] .beatswap-sv-card:hover,
+:root[data-theme='alpha-light'] .beatswap-sv-card:hover,
+:root[data-theme='neon-light'] .bsm-launch-btn:hover,
+:root[data-theme='alpha-light'] .bsm-launch-btn:hover,
+:root[data-theme='neon-light'] .curve-node-close-btn:hover,
+:root[data-theme='alpha-light'] .curve-node-close-btn:hover {
+  background: var(--bg-well-hover);
+  border-color: var(--cyan-border);
+  color: var(--text-primary);
+}
+
+:root[data-theme='neon-light'] .org-cat-tab.active,
+:root[data-theme='alpha-light'] .org-cat-tab.active,
+:root[data-theme='neon-light'] .org-cmd-chip.active,
+:root[data-theme='alpha-light'] .org-cmd-chip.active,
+:root[data-theme='neon-light'] .beatswap-pattern-btn.active,
+:root[data-theme='alpha-light'] .beatswap-pattern-btn.active,
+:root[data-theme='neon-light'] .beatswap-sv-card.active,
+:root[data-theme='alpha-light'] .beatswap-sv-card.active {
+  background: var(--cyan-soft);
+  border-color: var(--cyan-border);
+  color: var(--cyan);
+}
+
+:root[data-theme='neon-light'] .org-action-btn.active {
+  background: rgba(5, 150, 105, 0.12);
+  border-color: rgba(5, 150, 105, 0.42);
+  color: #047857;
+}
+
+:root[data-theme='neon-light'] .org-target-sub,
+:root[data-theme='alpha-light'] .org-target-sub,
+:root[data-theme='neon-light'] .org-bpm-sub,
+:root[data-theme='alpha-light'] .org-bpm-sub,
+:root[data-theme='neon-light'] .org-wrap-sub,
+:root[data-theme='alpha-light'] .org-wrap-sub,
+:root[data-theme='neon-light'] .aq-slide-subchecks,
+:root[data-theme='alpha-light'] .aq-slide-subchecks {
+  border-color: var(--border-card);
+}
+
+:root[data-theme='neon-light'] .spectrum-wave-box,
+:root[data-theme='alpha-light'] .spectrum-wave-box,
+:root[data-theme='neon-light'] .spectrum-raw-freq-box,
+:root[data-theme='alpha-light'] .spectrum-raw-freq-box,
+:root[data-theme='neon-light'] .bsm-wave-canvas-wrap,
+:root[data-theme='alpha-light'] .bsm-wave-canvas-wrap,
+:root[data-theme='neon-light'] .bsm-modal-shell,
+:root[data-theme='alpha-light'] .bsm-modal-shell,
+:root[data-theme='neon-light'] .spectrum-wave-modal-shell,
+:root[data-theme='alpha-light'] .spectrum-wave-modal-shell,
+:root[data-theme='neon-light'] .curve-node-editor-dialog,
+:root[data-theme='alpha-light'] .curve-node-editor-dialog {
+  background: #ffffff;
+  border-color: var(--border-input);
+  color: var(--text-primary);
+}
+
+:root[data-theme='neon-light'] .curve-grid-offset-x,
+:root[data-theme='alpha-light'] .curve-grid-offset-x,
+:root[data-theme='neon-light'] .curve-grid-offset-y,
+:root[data-theme='alpha-light'] .curve-grid-offset-y {
+  background: var(--bg-well);
+  border-color: var(--border-card);
+}
+
+/* Readable Monitor Track Marker & Lane Header Colors on Light Backgrounds */
+:root[data-theme='neon-light'] .track-marker-label.appear,
+:root[data-theme='alpha-light'] .track-marker-label.appear,
+:root[data-theme='neon-light'] .track-marker-val.appear,
+:root[data-theme='alpha-light'] .track-marker-val.appear {
+  fill: #4f46e5;
+}
+
+:root[data-theme='neon-light'] .track-marker-label.spawn,
+:root[data-theme='alpha-light'] .track-marker-label.spawn,
+:root[data-theme='neon-light'] .track-marker-val.spawn,
+:root[data-theme='alpha-light'] .track-marker-val.spawn {
+  fill: #047857;
+}
+
+:root[data-theme='neon-light'] .track-marker-label.destroy,
+:root[data-theme='alpha-light'] .track-marker-label.destroy,
+:root[data-theme='neon-light'] .track-marker-val.destroy,
+:root[data-theme='alpha-light'] .track-marker-val.destroy {
+  fill: #be185d;
+}
+
+:root[data-theme='neon-light'] .track-marker-label.jline,
+:root[data-theme='alpha-light'] .track-marker-label.jline,
+:root[data-theme='neon-light'] .track-marker-val.jline,
+:root[data-theme='alpha-light'] .track-marker-val.jline {
+  fill: #b45309;
+}
+
+:root[data-theme='neon-light'] .track-axis-tick,
+:root[data-theme='alpha-light'] .track-axis-tick,
+:root[data-theme='neon-light'] .aq-lane-hdr-main,
+:root[data-theme='alpha-light'] .aq-lane-hdr-main {
+  fill: #334155;
+}
+
+:root[data-theme='neon-light'] .aq-lane-hdr-d,
+:root[data-theme='alpha-light'] .aq-lane-hdr-d {
+  fill: #4f46e5;
+}
+
+/* Alpha Dark & Alpha Light Sub-Panel Surface & Geometry Parity */
+:root[data-theme='alpha-dark'] .org-subpanel,
+:root[data-theme='alpha-dark'] .org-bpm-details,
+:root[data-theme='alpha-dark'] .aq-more-settings,
+:root[data-theme='alpha-dark'] .aq-more-body,
+:root[data-theme='alpha-dark'] .beatswap-sv-detail-box,
+:root[data-theme='alpha-dark'] .spectrum-dropzone,
+:root[data-theme='alpha-dark'] .spectrum-audio-card,
+:root[data-theme='alpha-dark'] .spectrum-dial-card,
+:root[data-theme='alpha-dark'] .bsm-adv-wrap,
+:root[data-theme='alpha-dark'] .bsm-dropzone,
+:root[data-theme='alpha-dark'] .bsm-wave-card,
+:root[data-theme='alpha-dark'] .bsm-preview-panel,
+:root[data-theme='alpha-dark'] .bsm-result-box,
+:root[data-theme='alpha-dark'] .curve-node-editor-dialog {
+  background: #272b32;
+  border-color: #3d444e;
+  color: #e2e5eb;
+  border-radius: 4px;
+}
+
+:root[data-theme='alpha-dark'] .org-cat-tab,
+:root[data-theme='alpha-dark'] .org-cat-all-btn,
+:root[data-theme='alpha-dark'] .org-cmd-chip,
+:root[data-theme='alpha-dark'] .beatswap-pattern-btn,
+:root[data-theme='alpha-dark'] .beatswap-sv-card,
+:root[data-theme='alpha-dark'] .bsm-launch-btn {
+  background: #30353d;
+  border-color: #3d444e;
+  color: #e2e5eb;
+  border-radius: 4px;
+}
+
+:root[data-theme='alpha-light'] .org-subpanel,
+:root[data-theme='alpha-light'] .org-bpm-details,
+:root[data-theme='alpha-light'] .aq-more-settings,
+:root[data-theme='alpha-light'] .aq-more-body,
+:root[data-theme='alpha-light'] .org-cat-tab,
+:root[data-theme='alpha-light'] .org-cat-all-btn,
+:root[data-theme='alpha-light'] .org-cmd-chip,
+:root[data-theme='alpha-light'] .beatswap-pattern-btn,
+:root[data-theme='alpha-light'] .beatswap-sv-card,
+:root[data-theme='alpha-light'] .beatswap-sv-detail-box,
+:root[data-theme='alpha-light'] .bsm-launch-btn,
+:root[data-theme='alpha-light'] .curve-node-editor-dialog {
+  border-radius: 4px;
+}

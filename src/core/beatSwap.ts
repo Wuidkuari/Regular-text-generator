@@ -7,7 +7,12 @@
  * MajdataViewAlpha SV transitions that create a dramatic "sudden chart shift" feel.
  */
 
-import { analyzeAlphaOutput, findKnownAlphaTagEnd } from './alphaSyntax';
+import {
+  analyzeAlphaOutput,
+  findKnownAlphaTagEnd,
+  formatNoteStreamBlock,
+  isNoteCategoryAlphaTag,
+} from './alphaSyntax';
 import { GenerationResult, formatNumericValue } from './generator';
 import { AqSourceMeta, inspectAqSourceMeta } from './aqConverter';
 
@@ -1228,8 +1233,12 @@ function generateAlphaVSwitchResult(
 
     if (ev.effectTags.length > 0) {
       getOrCreateBucket(mainBuckets, ev.pos).fxTags.push(...ev.effectTags);
-      const fxDest = cfg.moveEffectsWithBeat ? targetPos : ev.pos;
-      getOrCreateBucket(overlayBuckets, fxDest).fxTags.push(...ev.effectTags);
+      // Only copy note-category (`音符`) effects into overlay streams; global display/filter/media effects stay on main only
+      const noteOnlyFx = ev.effectTags.filter(isNoteCategoryAlphaTag);
+      if (noteOnlyFx.length > 0) {
+        const fxDest = cfg.moveEffectsWithBeat ? targetPos : ev.pos;
+        getOrCreateBucket(overlayBuckets, fxDest).fxTags.push(...noteOnlyFx);
+      }
     }
 
     // Preserve source SV identically across all streams so they stay speed-locked
@@ -1450,14 +1459,15 @@ function generateAlphaVSwitchResult(
 
   for (const me of mappedEvents) {
     if (me.processedNotes.length === 0) continue;
+    const noteOnlyFx = me.ev.effectTags.filter(isNoteCategoryAlphaTag);
     for (const np of me.processedNotes) {
-      placeNoteIntoRole('main', me.ev.pos, np, me.ev.activeBpm, me.ev.effectTags, mainBuckets);
+      placeNoteIntoRole('main', me.ev.pos, np, me.ev.activeBpm, noteOnlyFx, mainBuckets);
       placeNoteIntoRole(
         'overlay',
         me.targetPos,
         np,
         me.ev.activeBpm,
-        cfg.moveEffectsWithBeat ? me.ev.effectTags : [],
+        cfg.moveEffectsWithBeat ? noteOnlyFx : [],
         overlayBuckets
       );
     }
@@ -1674,11 +1684,12 @@ function generateAlphaVSwitchResult(
     { omitInitialBpm: true }
   );
 
+  const streamMaxChars = cfg.wrapMaxCharsPerLine > 0 ? cfg.wrapMaxCharsPerLine : 0;
   const outputParts: string[] = [`(${formatBpmClean(initialBpm)})`];
   for (const ss of sustainSerialized) {
-    outputParts.push(`@*\n${ss.text}\n*@`);
+    outputParts.push(formatNoteStreamBlock(ss.text, streamMaxChars));
   }
-  outputParts.push(`@*\n${overlaySer.text}\n*@`);
+  outputParts.push(formatNoteStreamBlock(overlaySer.text, streamMaxChars));
   outputParts.push(mainSer.text);
   const outputText = outputParts.join('\n');
 

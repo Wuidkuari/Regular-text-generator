@@ -30,7 +30,11 @@
  * 6. Hoist the initial BPM to the very top of the output so all `@* ... *@` streams share it.
  */
 
-import { analyzeAlphaOutput, findKnownAlphaTagEnd } from './alphaSyntax';
+import {
+  analyzeAlphaOutput,
+  findKnownAlphaTagEnd,
+  formatNoteStreamBlock,
+} from './alphaSyntax';
 import { AqSourceMeta, inspectAqSourceMeta } from './aqConverter';
 import { GenerationResult, WrapMode } from './generator';
 import {
@@ -2624,10 +2628,11 @@ export function runFakeOverflowFix(cfg: FakeFixConfig): GenerationResult {
   // Assemble final output with hoisted BPM at top, overlay streams in `@* ... *@`, and main stream at bottom
   const overlayBlocks = finalStreams.filter((s) => !s.isMain);
   const mainBlocks = finalStreams.filter((s) => s.isMain);
+  const streamMaxChars = cfg.wrapMode === 'chars' && cfg.wrapChars > 0 ? cfg.wrapChars : 0;
   const outParts: string[] = [`(${formatNumClean(initialBpm, 3)})`];
   for (const ov of overlayBlocks) {
     if (ov.text.trim()) {
-      outParts.push(`@*\n${ov.text}\n*@`);
+      outParts.push(formatNoteStreamBlock(ov.text, streamMaxChars));
     }
   }
   for (const mb of mainBlocks) {

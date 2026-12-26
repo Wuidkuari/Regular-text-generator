@@ -8,7 +8,11 @@
  * and synthesizes per-lane `@* ... *@` Hold-tail SV charts.
  */
 
-import { AlphaAnalysisReport, analyzeAlphaOutput } from './alphaSyntax';
+import {
+  AlphaAnalysisReport,
+  analyzeAlphaOutput,
+  formatNoteStreamBlock,
+} from './alphaSyntax';
 import { GenerationResult, WrapMode } from './generator';
 import {
   DEFAULT_DESTROY_RADIUS,
@@ -944,7 +948,11 @@ export function generateHoldSpectrumChart(
     }
 
     const bodyText = wrapSpectrumSlotItems(parts, config);
-    streamBlocks.push(`@*\n${bodyText}\n*@`);
+    const streamMaxChars =
+      config.wrapMode === 'chars' && config.wrapMaxCharsPerLine > 0
+        ? config.wrapMaxCharsPerLine
+        : 0;
+    streamBlocks.push(formatNoteStreamBlock(bodyText, streamMaxChars));
   }
 
   const outputText = streamBlocks.join('\n');

@@ -70,6 +70,16 @@ import {
   createDefaultAqConvertConfig,
 } from './core/aqConverter';
 import {
+  ARG_PRE_VAR_ID,
+  ARG_VAR_ID,
+  ArgConvertConfig,
+  ArgPreAdvanceConfig,
+  areArgConvertConfigsEqualIgnoringSeed,
+  cloneArgConvertConfig,
+  createDefaultArgConvertConfig,
+  generateArgConvertResult,
+} from './core/argConverter';
+import {
   BEAT_SWAP_SV_PRESETS,
   BeatSwapConfig,
   areBeatSwapConfigsEqual,
@@ -104,6 +114,8 @@ import {
   AppExportState,
   exportAppStateCode,
 } from './core/configCodec';
+import { SettingsMenu } from './components/SettingsMenu';
+import { AppThemeId, applyAppTheme, loadSavedTheme } from './utils/theme';
 import { playGenerate, playRestore, playSoftDelete, playTap } from './utils/sound';
 
 function formatNowTime(): string {
@@ -248,6 +260,12 @@ export const App: React.FC = () => {
   const configRef = useRef(config);
   configRef.current = config;
 
+  const [appTheme, setAppTheme] = useState<AppThemeId>(() => loadSavedTheme());
+  const handleThemeChange = useCallback((nextTheme: AppThemeId) => {
+    setAppTheme(nextTheme);
+    applyAppTheme(nextTheme);
+  }, []);
+
   const [pendingDeleteX, setPendingDeleteX] = useState<PendingDeleteX | null>(null);
   const [pulseGenerate, setPulseGenerate] = useState(false);
   const [outputFlash, setOutputFlash] = useState(0);
@@ -274,6 +292,11 @@ export const App: React.FC = () => {
   );
   const aqConfigRef = useRef<AqConvertConfig>(aqConfig);
   aqConfigRef.current = aqConfig;
+  const [argConfig, setArgConfig] = useState<ArgConvertConfig>(() =>
+    createDefaultArgConvertConfig()
+  );
+  const argConfigRef = useRef<ArgConvertConfig>(argConfig);
+  argConfigRef.current = argConfig;
   const [spectrumConfig, setSpectrumConfig] = useState<HoldSpectrumConfig>(() =>
     createDefaultHoldSpectrumConfig()
   );
@@ -307,6 +330,8 @@ export const App: React.FC = () => {
   const trackLoopRef = useRef<boolean>(true);
   trackLoopRef.current = trackLoop;
   const [organizePreviewMode, setOrganizePreviewMode] = useState<'single' | 'all_lanes'>('single');
+  const [argPreviewMode, setArgPreviewMode] = useState<'single' | 'all_lanes'>('all_lanes');
+  const [argCurveTarget, setArgCurveTarget] = useState<'main' | 'pre'>('main');
 
   // Audio playback <-> 8-lane preview sync (locks rate to 1x while playing, restores previous rate on stop)
   const [externalTrackSync, setExternalTrackSync] = useState<ExternalTrackSyncSignal | null>(null);
@@ -345,6 +370,10 @@ export const App: React.FC = () => {
     () => convertChartToAqSv(aqConfig, baseRingSpeed),
     [aqConfig, baseRingSpeed]
   );
+  const argResult = useMemo(
+    () => generateArgConvertResult(argConfig, baseRingSpeed),
+    [argConfig, baseRingSpeed]
+  );
   const spectrumResult = useMemo(
     () => generateHoldSpectrumChart(spectrumConfig, audioData, baseRingSpeed),
     [spectrumConfig, audioData, baseRingSpeed]
@@ -380,12 +409,15 @@ export const App: React.FC = () => {
   const isQuickActive = workspaceMode === 'quick' && config.alphaMode;
   const isQuickPosActive = isQuickActive && quickSubFeature === 'note_position';
   const isAqActive = isQuickActive && quickSubFeature === 'aq_sv';
+  const isArgActive = isQuickActive && quickSubFeature === 'arg_sv';
   const isSpectrumActive = isQuickActive && quickSubFeature === 'hold_spectrum';
   const isOrganizeActive = isQuickActive && quickSubFeature === 'chart_organize';
   const isBeatSwapActive = isQuickActive && quickSubFeature === 'beat_swap';
   const isFakeFixActive = isQuickActive && quickSubFeature === 'fake_fix';
   const result = isAqActive
     ? aqResult
+    : isArgActive
+    ? argResult
     : isSpectrumActive
     ? spectrumResult
     : isOrganizeActive
@@ -478,6 +510,8 @@ export const App: React.FC = () => {
 
   const effectiveBpm = isAqActive
     ? aqConfig.fallbackBpm
+    : isArgActive
+    ? argResult.hoistedBpm ?? argConfig.fallbackBpm
     : isBeatSwapActive
     ? beatSwapResult.hoistedBpm ?? beatSwapConfig.fallbackBpm
     : isFakeFixActive
@@ -489,6 +523,8 @@ export const App: React.FC = () => {
     : playbackBpm;
   const effectiveDiv = isAqActive
     ? aqConfig.fallbackDiv
+    : isArgActive
+    ? argResult.hoistedDiv ?? argConfig.fallbackDiv
     : isBeatSwapActive
     ? beatSwapResult.hoistedDiv ?? beatSwapConfig.fallbackDiv
     : isFakeFixActive
@@ -940,6 +976,34 @@ export const App: React.FC = () => {
     setAqConfig((prev) => ({ ...prev, ...patch }));
   }, []);
 
+  const handleArgChange = useCallback((patch: Partial<ArgConvertConfig>) => {
+    setArgConfig((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const handleArgChannelChange = useCallback((patch: Partial<CurveChannelConfig>) => {
+    setArgConfig((prev) => ({
+      ...prev,
+      channel: patchChannelWithReset(prev.channel, patch),
+    }));
+  }, []);
+
+  const handleArgPreChange = useCallback((patch: Partial<ArgPreAdvanceConfig>) => {
+    setArgConfig((prev) => ({
+      ...prev,
+      preAdvance: { ...prev.preAdvance, ...patch },
+    }));
+  }, []);
+
+  const handleArgPreChannelChange = useCallback((patch: Partial<CurveChannelConfig>) => {
+    setArgConfig((prev) => ({
+      ...prev,
+      preAdvance: {
+        ...prev.preAdvance,
+        channel: patchChannelWithReset(prev.preAdvance.channel, patch),
+      },
+    }));
+  }, []);
+
   const handleSpectrumChange = useCallback((patch: Partial<HoldSpectrumConfig>) => {
     setSpectrumConfig((prev) => ({ ...prev, ...patch }));
   }, []);
@@ -983,6 +1047,23 @@ export const App: React.FC = () => {
         setQuickConfig((prev) => ({
           ...prev,
           channel: { ...prev.channel, bezierAnchors: nextAnchors },
+        }));
+        return;
+      }
+      if (varId === ARG_VAR_ID) {
+        setArgConfig((prev) => ({
+          ...prev,
+          channel: { ...prev.channel, bezierAnchors: nextAnchors },
+        }));
+        return;
+      }
+      if (varId === ARG_PRE_VAR_ID) {
+        setArgConfig((prev) => ({
+          ...prev,
+          preAdvance: {
+            ...prev.preAdvance,
+            channel: { ...prev.preAdvance.channel, bezierAnchors: nextAnchors },
+          },
         }));
         return;
       }
@@ -1047,6 +1128,35 @@ export const App: React.FC = () => {
       });
       return;
     }
+    if (varId === ARG_VAR_ID) {
+      setArgConfig((prev) => {
+        const easing = EASING_MAP[prev.channel.easingId] ?? EASINGS[0];
+        return {
+          ...prev,
+          channel: {
+            ...prev.channel,
+            bezierAnchors: createAnchorsFromEasing(easing, prev.channel.power),
+          },
+        };
+      });
+      return;
+    }
+    if (varId === ARG_PRE_VAR_ID) {
+      setArgConfig((prev) => {
+        const easing = EASING_MAP[prev.preAdvance.channel.easingId] ?? EASINGS[0];
+        return {
+          ...prev,
+          preAdvance: {
+            ...prev.preAdvance,
+            channel: {
+              ...prev.preAdvance.channel,
+              bezierAnchors: createAnchorsFromEasing(easing, prev.preAdvance.channel.power),
+            },
+          },
+        };
+      });
+      return;
+    }
     setActiveHistoryId(null);
     setConfig((prev) => {
       const resetCh = (ch: CurveChannelConfig): CurveChannelConfig => {
@@ -1098,6 +1208,7 @@ export const App: React.FC = () => {
       quickSubFeature: quickSubFeatureRef.current,
       quickConfig: quickConfigRef.current,
       aqConfig: aqConfigRef.current,
+      argConfig: argConfigRef.current,
       spectrumConfig: spectrumConfigRef.current,
       organizeConfig: organizeConfigRef.current,
       beatSwapConfig: beatSwapConfigRef.current,
@@ -1121,6 +1232,7 @@ export const App: React.FC = () => {
     setConfig(next.config);
     setQuickConfig(next.quickConfig);
     setAqConfig(next.aqConfig);
+    if (next.argConfig) setArgConfig(next.argConfig);
     setSpectrumConfig(next.spectrumConfig);
     setOrganizeConfig(next.organizeConfig);
     if (next.beatSwapConfig) setBeatSwapConfig(next.beatSwapConfig);
@@ -1136,6 +1248,8 @@ export const App: React.FC = () => {
       next.workspaceMode === 'quick' && next.config.alphaMode
         ? next.quickSubFeature === 'aq_sv'
           ? convertChartToAqSv(next.aqConfig, next.baseRingSpeed).outputText
+          : next.quickSubFeature === 'arg_sv'
+          ? generateArgConvertResult(next.argConfig ?? createDefaultArgConvertConfig(), next.baseRingSpeed).outputText
           : next.quickSubFeature === 'hold_spectrum'
           ? generateHoldSpectrumChart(next.spectrumConfig, audioDataRef.current, next.baseRingSpeed).outputText
           : next.quickSubFeature === 'chart_organize'
@@ -1434,6 +1548,83 @@ export const App: React.FC = () => {
           workspaceMode: 'quick',
           quickSubFeature: 'hold_spectrum',
           spectrumConfig: cloneHoldSpectrumConfig(curSp),
+          baseRingSpeed: curHs,
+        };
+        setHistory((prev) => [entry, ...prev].slice(0, 50));
+        setActiveHistoryId(id);
+        return;
+      }
+
+      if (quickSubFeatureRef.current === 'arg_sv') {
+        const curArg = argConfigRef.current;
+        const curHs = baseRingSpeedRef.current;
+        const nextSeed = generateRandomSeed(curArg.randomSeed);
+        const nextArg: ArgConvertConfig = { ...curArg, randomSeed: nextSeed };
+        const nextRes = generateArgConvertResult(nextArg, curHs);
+        setArgConfig(nextArg);
+        autoRefreshOutputRef.current = true;
+        setAutoRefreshOutput(true);
+        setEditableOutput(nextRes.outputText);
+        setSelectedSlotIndex(null);
+        setOutputFlash((n) => n + 1);
+        setPulseGenerate(true);
+        setTimeout(() => setPulseGenerate(false), 260);
+
+        const hasError = !nextRes.ok || !nextRes.allValid || Boolean(nextRes.alphaOutputReport?.hasErrors);
+        const hasWarn = Boolean(nextRes.alphaOutputReport?.hasWarnings);
+        const status: HistoryEntryStatus = hasError ? 'error' : hasWarn ? 'warn' : 'ok';
+        const firstWarn = nextRes.alphaOutputReport?.issues.find((i) => i.severity === 'warning')?.message;
+        const statusTitle = hasError
+          ? nextRes.errorMessage ?? '生成失败'
+          : hasWarn
+          ? firstWarn ?? '存在警告'
+          : '生成完成';
+        const charCount = nextRes.outputText.length;
+        const modeTag = nextArg.controlMode === 'note_position' ? '位置调控' : 'SV曲线';
+        const summary = `arg变速(${modeTag}) · 提前${nextArg.leadDurationExpr} · ${nextArg.groupSlotCount}槽/组 · ${charCount}字`;
+
+        const latest = historyRef.current[0];
+        if (
+          latest &&
+          latest.workspaceMode === 'quick' &&
+          latest.quickSubFeature === 'arg_sv' &&
+          latest.argConfig &&
+          areArgConvertConfigsEqualIgnoringSeed(nextArg, latest.argConfig) &&
+          Math.abs(curHs - (latest.baseRingSpeed ?? 7.5)) < 1e-4
+        ) {
+          const updatedEntry: HistoryEntry = {
+            ...latest,
+            timestamp: formatNowTime(),
+            summary,
+            charCount,
+            status,
+            statusTitle,
+            outputText: nextRes.outputText || nextRes.errorMessage || '生成失败',
+            argConfig: cloneArgConvertConfig(nextArg),
+            baseRingSpeed: curHs,
+            seedRefreshCount: (latest.seedRefreshCount ?? 0) + 1,
+          };
+          setHistory((prev) =>
+            prev.length > 0 ? [updatedEntry, ...prev.slice(1)] : [updatedEntry]
+          );
+          setActiveHistoryId(latest.id);
+          setHistoryRefreshSignal({ id: latest.id, tick: Date.now() });
+          return;
+        }
+
+        const id = `hist_${Date.now()}_${historySeq++}`;
+        const entry: HistoryEntry = {
+          id,
+          timestamp: formatNowTime(),
+          summary,
+          charCount,
+          status,
+          statusTitle,
+          outputText: nextRes.outputText || nextRes.errorMessage || '生成失败',
+          config: cloneConfig(configRef.current),
+          workspaceMode: 'quick',
+          quickSubFeature: 'arg_sv',
+          argConfig: cloneArgConvertConfig(nextArg),
           baseRingSpeed: curHs,
         };
         setHistory((prev) => [entry, ...prev].slice(0, 50));
@@ -1754,6 +1945,17 @@ export const App: React.FC = () => {
         setBaseRingSpeed(entry.baseRingSpeed);
       }
       setSelectedSlotIndex(null);
+    } else if (entry.workspaceMode === 'quick' && entry.quickSubFeature === 'arg_sv' && entry.argConfig) {
+      workspaceModeRef.current = 'quick';
+      quickSubFeatureRef.current = 'arg_sv';
+      setWorkspaceMode('quick');
+      setQuickSubFeature('arg_sv');
+      setConfig((prev) => ({ ...prev, alphaMode: true }));
+      setArgConfig(cloneArgConvertConfig(entry.argConfig));
+      if (entry.baseRingSpeed !== undefined) {
+        setBaseRingSpeed(entry.baseRingSpeed);
+      }
+      setSelectedSlotIndex(null);
     } else if (entry.workspaceMode === 'quick' && entry.quickSubFeature === 'aq_sv' && entry.aqConfig) {
       workspaceModeRef.current = 'quick';
       quickSubFeatureRef.current = 'aq_sv';
@@ -1891,8 +2093,101 @@ export const App: React.FC = () => {
     };
   }, [handleExplicitGenerate]);
 
+  const isArgPreCurveActive =
+    isArgActive && argConfig.approachMode !== 'independent' && argCurveTarget === 'pre';
+
+  const argDurRes = useMemo(() => {
+    const effBpm = argResult.hoistedBpm ?? argConfig.fallbackBpm;
+    const gridDiv =
+      argConfig.svSynthesisMode === 'sv_func' ? argConfig.maxFuncDiv : argConfig.sampleDiv;
+    return resolveQuickDuration(argConfig.leadDurationExpr, effBpm, gridDiv, 2048);
+  }, [
+    argResult.hoistedBpm,
+    argConfig.fallbackBpm,
+    argConfig.leadDurationExpr,
+    argConfig.svSynthesisMode,
+    argConfig.maxFuncDiv,
+    argConfig.sampleDiv,
+  ]);
+
   const effectiveCurveConfig: GeneratorConfig = useMemo(() => {
     if (!isQuickActive) return config;
+    if (isArgActive) {
+      if (isArgPreCurveActive) {
+        const pre = argConfig.preAdvance;
+        const isPrePos = pre.controlMode === 'note_position';
+        const preSamplesLen = argResult.argPreSamples?.length ?? 65;
+        const derivedSamples = Math.max(17, Math.min(preSamplesLen, 129));
+        let effectiveFormula = pre.formula;
+        if (isPrePos && pre.mode === 'formula' && pre.alignFormulaEndToDestroy) {
+          const alignOffset = computeQuickFormulaAlignOffset(
+            pre.formula,
+            pre.destroyRadius,
+            argConfig.randomSeed
+          );
+          if (alignOffset !== null && Math.abs(alignOffset) >= 1e-6) {
+            const cleanAbs = Number(Math.abs(alignOffset).toFixed(6));
+            const signOp = alignOffset >= 0 ? '+' : '-';
+            effectiveFormula = `(${pre.formula}) ${signOp} ${cleanAbs}`;
+          }
+        }
+        return {
+          ...config,
+          alphaMode: false,
+          xVars: [
+            {
+              id: ARG_PRE_VAR_ID,
+              name: isPrePos ? 'pre_r' : 'pre_sv',
+              userNamed: true,
+              mode: pre.mode,
+              channel: isPrePos
+                ? { ...pre.channel, rightValue: pre.destroyRadius }
+                : pre.channel,
+              formula: effectiveFormula,
+            },
+          ],
+          activeVarId: ARG_PRE_VAR_ID,
+          sampleCount: derivedSamples,
+          precision: argConfig.precision,
+          randomSeed: argConfig.randomSeed,
+        };
+      }
+      const isArgPos = argConfig.controlMode === 'note_position';
+      const derivedSamples = Math.max(17, Math.min(argResult.samples.length || 65, 129));
+      let effectiveFormula = argConfig.formula;
+      if (isArgPos && argConfig.mode === 'formula' && argConfig.alignFormulaEndToDestroy) {
+        const alignOffset = computeQuickFormulaAlignOffset(
+          argConfig.formula,
+          argConfig.destroyRadius,
+          argConfig.randomSeed
+        );
+        if (alignOffset !== null && Math.abs(alignOffset) >= 1e-6) {
+          const cleanAbs = Number(Math.abs(alignOffset).toFixed(6));
+          const signOp = alignOffset >= 0 ? '+' : '-';
+          effectiveFormula = `(${argConfig.formula}) ${signOp} ${cleanAbs}`;
+        }
+      }
+      return {
+        ...config,
+        alphaMode: false,
+        xVars: [
+          {
+            id: ARG_VAR_ID,
+            name: isArgPos ? 'r' : 'sv',
+            userNamed: true,
+            mode: argConfig.mode,
+            channel: isArgPos
+              ? { ...argConfig.channel, rightValue: argConfig.destroyRadius }
+              : argConfig.channel,
+            formula: effectiveFormula,
+          },
+        ],
+        activeVarId: ARG_VAR_ID,
+        sampleCount: derivedSamples,
+        precision: argConfig.precision,
+        randomSeed: argConfig.randomSeed,
+      };
+    }
     const rawSamples = quickDurRes.ok ? quickDurRes.svSlotCount + 1 : 17;
     const derivedSamples = quickConfig.useSvFunction
       ? Math.max(17, Math.min(rawSamples, 97))
@@ -1934,17 +2229,29 @@ export const App: React.FC = () => {
       precision: quickConfig.precision,
       randomSeed: quickConfig.randomSeed,
     };
-  }, [isQuickActive, config, quickConfig, quickDurRes]);
+  }, [
+    isQuickActive,
+    isArgActive,
+    isArgPreCurveActive,
+    config,
+    quickConfig,
+    quickDurRes,
+    argConfig,
+    argResult.samples.length,
+    argResult.argPreSamples?.length,
+  ]);
 
   const isAllLanesMonitor =
     isAqActive ||
     isSpectrumActive ||
     isBeatSwapActive ||
     isFakeFixActive ||
+    (isArgActive && argPreviewMode === 'all_lanes') ||
     (isOrganizeActive && organizePreviewMode === 'all_lanes');
 
   return (
     <main className={activeAlphaUi ? 'app-shell has-monitor' : 'app-shell'}>
+      <SettingsMenu theme={appTheme} onThemeChange={handleThemeChange} />
       <div
         className={
           activeAlphaUi
@@ -1961,6 +2268,9 @@ export const App: React.FC = () => {
             config={config}
             quickConfig={quickConfig}
             aqConfig={aqConfig}
+            argConfig={argConfig}
+            argPreEndSv={argResult.argPreEndSv ?? 1}
+            argCurveTarget={argCurveTarget}
             spectrumConfig={spectrumConfig}
             audioData={audioData}
             organizeConfig={organizeConfig}
@@ -1977,6 +2287,11 @@ export const App: React.FC = () => {
             onQuickChange={handleQuickChange}
             onQuickChannelChange={handleQuickChannelChange}
             onAqChange={handleAqChange}
+            onArgChange={handleArgChange}
+            onArgChannelChange={handleArgChannelChange}
+            onArgPreChange={handleArgPreChange}
+            onArgPreChannelChange={handleArgPreChannelChange}
+            onArgCurveTargetChange={setArgCurveTarget}
             onSpectrumChange={handleSpectrumChange}
             onAudioDataChange={setAudioData}
             onSpectrumAudioSync={handleSpectrumAudioSync}
@@ -2016,14 +2331,39 @@ export const App: React.FC = () => {
           {!isAqActive && !isSpectrumActive && !isOrganizeActive && !isBeatSwapActive && !isFakeFixActive && (
           <CurveCard
             config={effectiveCurveConfig}
-            samples={result.samples}
+            samples={
+              isArgPreCurveActive && argResult.argPreSamples
+                ? argResult.argPreSamples
+                : result.samples
+            }
             playbackBpm={effectiveBpm}
             playbackDiv={effectiveDiv}
             showPlaybackBpmDiv={!isQuickActive && config.alphaMode}
-            invertYAxis={isQuickPosActive && quickConfig.invertYAxis}
-            showInvertYAxisToggle={isQuickPosActive}
-            onInvertYAxisChange={(invertYAxis) => handleQuickChange({ invertYAxis })}
-            lockEndAnchor={isQuickPosActive && quickConfig.positionMode !== 'slide'}
+            invertYAxis={
+              (isQuickPosActive && quickConfig.invertYAxis) ||
+              (isArgPreCurveActive &&
+                argConfig.preAdvance.controlMode === 'note_position' &&
+                argConfig.preAdvance.invertYAxis) ||
+              (isArgActive &&
+                !isArgPreCurveActive &&
+                argConfig.controlMode === 'note_position' &&
+                argConfig.invertYAxis)
+            }
+            showInvertYAxisToggle={
+              isQuickPosActive ||
+              (isArgPreCurveActive && argConfig.preAdvance.controlMode === 'note_position') ||
+              (isArgActive && !isArgPreCurveActive && argConfig.controlMode === 'note_position')
+            }
+            onInvertYAxisChange={(invertYAxis) => {
+              if (isArgPreCurveActive) handleArgPreChange({ invertYAxis });
+              else if (isArgActive) handleArgChange({ invertYAxis });
+              else handleQuickChange({ invertYAxis });
+            }}
+            lockEndAnchor={
+              (isQuickPosActive && quickConfig.positionMode !== 'slide') ||
+              (isArgPreCurveActive && argConfig.preAdvance.controlMode === 'note_position') ||
+              (isArgActive && !isArgPreCurveActive && argConfig.controlMode === 'note_position')
+            }
             activeHighlightRange={
               isQuickPosActive
                 ? quickConfig.positionMode === 'slide'
@@ -2046,14 +2386,66 @@ export const App: React.FC = () => {
                       jlineNeg: -4.8,
                       jlinePos: 4.8,
                     }
+                : isArgPreCurveActive && argConfig.preAdvance.controlMode === 'note_position'
+                ? {
+                    spawnVal: argConfig.preAdvance.spawnRadius,
+                    destroyVal: argConfig.preAdvance.destroyRadius,
+                    appearVal:
+                      argConfig.preAdvance.spawnRadius -
+                      (Math.abs(
+                        argConfig.preAdvance.destroyRadius - argConfig.preAdvance.spawnRadius
+                      ) <= 1e-6
+                        ? 1
+                        : Math.sign(
+                            argConfig.preAdvance.destroyRadius - argConfig.preAdvance.spawnRadius
+                          )) *
+                        2.5,
+                    jlineNeg: -4.8,
+                    jlinePos: 4.8,
+                  }
+                : isArgActive && !isArgPreCurveActive && argConfig.controlMode === 'note_position'
+                ? {
+                    spawnVal: argConfig.spawnRadius,
+                    destroyVal: argConfig.destroyRadius,
+                    appearVal:
+                      argConfig.spawnRadius -
+                      (Math.abs(argConfig.destroyRadius - argConfig.spawnRadius) <= 1e-6
+                        ? 1
+                        : Math.sign(argConfig.destroyRadius - argConfig.spawnRadius)) *
+                        2.5,
+                    jlineNeg: -4.8,
+                    jlinePos: 4.8,
+                  }
                 : null
             }
             playbackDurationOverrideSec={
-              isQuickPosActive && quickDurRes.ok ? quickDurRes.actualDurationSec : null
+              isQuickPosActive && quickDurRes.ok
+                ? quickDurRes.actualDurationSec
+                : isArgPreCurveActive && argResult.argPreDurSec
+                ? argResult.argPreDurSec
+                : isArgActive && argDurRes.ok
+                ? argDurRes.actualDurationSec
+                : null
             }
-            isNotePositionMode={isQuickPosActive}
-            notePositionBpm={quickConfig.bpm}
-            notePositionDurationSec={quickDurRes.ok ? quickDurRes.actualDurationSec : 0}
+            isNotePositionMode={
+              isQuickPosActive ||
+              (isArgPreCurveActive && argConfig.preAdvance.controlMode === 'note_position') ||
+              (isArgActive && !isArgPreCurveActive && argConfig.controlMode === 'note_position')
+            }
+            notePositionBpm={
+              isArgActive ? argResult.hoistedBpm ?? argConfig.fallbackBpm : quickConfig.bpm
+            }
+            notePositionDurationSec={
+              isArgPreCurveActive
+                ? argResult.argPreDurSec ?? 0
+                : isArgActive
+                ? argDurRes.ok
+                  ? argDurRes.actualDurationSec
+                  : 0
+                : quickDurRes.ok
+                ? quickDurRes.actualDurationSec
+                : 0
+            }
             onPlaybackBpmChange={setPlaybackBpm}
             onPlaybackDivChange={setPlaybackDiv}
             onAnchorsChange={handleAnchorsChange}
@@ -2091,6 +2483,8 @@ export const App: React.FC = () => {
               previewModeToggle={
                 isOrganizeActive
                   ? { mode: organizePreviewMode, onChange: setOrganizePreviewMode }
+                  : isArgActive
+                  ? { mode: argPreviewMode, onChange: setArgPreviewMode }
                   : undefined
               }
               emptySubtitle={
@@ -2100,6 +2494,8 @@ export const App: React.FC = () => {
                   ? '请在左侧输入谱面段落并生成拍位互换/特效预览'
                   : isFakeFixActive
                   ? '请在左侧输入包含 FAKE 音符的谱面段落'
+                  : isArgActive
+                  ? '请在左侧输入待转换的谱面段落'
                   : isOrganizeActive
                   ? '请在左侧输入待整理的谱面段落'
                   : undefined
@@ -2126,6 +2522,8 @@ export const App: React.FC = () => {
               previewModeToggle={
                 isOrganizeActive
                   ? { mode: organizePreviewMode, onChange: setOrganizePreviewMode }
+                  : isArgActive
+                  ? { mode: argPreviewMode, onChange: setArgPreviewMode }
                   : undefined
               }
               onBaseRingSpeedChange={setBaseRingSpeed}

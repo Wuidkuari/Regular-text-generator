@@ -582,6 +582,25 @@ export const ChartOrganizeSection: React.FC<ChartOrganizeSectionProps> = ({
             <span className="preserve-check-label">移动分音符号至段首</span>
           </label>
 
+          <label
+            className="preserve-check"
+            title={'清除谱面中的全部单行注释（||...）与块级注释（|*...|*），\n纯注释行将被自动移除，不影响正常音符与特效。'}
+          >
+            <input
+              type="checkbox"
+              checked={organizeConfig.stripComments}
+              onChange={(e) => {
+                const next = e.target.checked;
+                playToggle(next);
+                onOrganizeChange({ stripComments: next });
+              }}
+            />
+            <span className="preserve-check-box" aria-hidden="true">
+              {organizeConfig.stripComments && <Check size={11} strokeWidth={3} />}
+            </span>
+            <span className="preserve-check-label">清除注释</span>
+          </label>
+
           {/* High-Division Approximation */}
           <div
             className="wrap-inline-input org-approx-row"

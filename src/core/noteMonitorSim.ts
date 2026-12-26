@@ -1029,12 +1029,30 @@ export function parseChartForMonitor(
   let maxStreamTime = 0;
   let streamIndex = 0;
   let nextOverlayStreamId = 1;
+  let inSingleLineOverlay = false;
+  let atLineStart = true;
   let savedMainState: {
     time: number;
     bpm: number;
     div: number;
     fixedSlotSec: number | null;
   } | null = null;
+
+  const closeOverlayStream = (nextIdx: number) => {
+    curChunk = '';
+    slotNoteBuf = [];
+    if (savedMainState) {
+      currentTime = savedMainState.time;
+      bpm = savedMainState.bpm;
+      div = savedMainState.div;
+      fixedSlotSec = savedMainState.fixedSlotSec;
+      savedMainState = null;
+    }
+    streamIndex = 0;
+    inSingleLineOverlay = false;
+    slotStart = nextIdx;
+    curChunkStart = nextIdx;
+  };
 
   const len = source.length;
   let i = 0;
@@ -1139,37 +1157,58 @@ export function parseChartForMonitor(
     if (ch === '|' && source[i + 1] === '|') {
       pushCurrentChunk();
       const nl = source.indexOf('\n', i + 2);
-      i = nl < 0 ? len : nl + 1;
-      curChunkStart = i;
+      if (inSingleLineOverlay) {
+        const nextIdx = nl < 0 ? len : nl + 1;
+        closeOverlayStream(nextIdx);
+        i = nextIdx;
+        atLineStart = true;
+      } else {
+        i = nl < 0 ? len : nl + 1;
+        curChunkStart = i;
+        if (nl >= 0) atLineStart = true;
+      }
       continue;
     }
 
-    // Overlay stream markers `@* ... *@`
+    // Overlay stream markers `@* ... *@` and single-line `@...` (excluding `@NULL` / `@RRGGBB`)
     if (ch === '@' && source[i + 1] === '*') {
       pushCurrentChunk();
       if (streamIndex === 0) {
         savedMainState = { time: currentTime, bpm, div, fixedSlotSec };
         streamIndex = nextOverlayStreamId++;
+        inSingleLineOverlay = false;
       }
       i += 2;
       curChunkStart = i;
+      atLineStart = false;
+      continue;
+    }
+    if (atLineStart && ch === '@' && source[i + 1] !== '*') {
+      const rest = source.slice(i);
+      const secM = rest.match(/^@(?:NULL|[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?)(?![0-9a-zA-Z_])/);
+      if (secM) {
+        pushCurrentChunk();
+        i += secM[0].length;
+        curChunkStart = i;
+        atLineStart = false;
+        continue;
+      }
+      pushCurrentChunk();
+      if (streamIndex === 0) {
+        savedMainState = { time: currentTime, bpm, div, fixedSlotSec };
+        streamIndex = nextOverlayStreamId++;
+        inSingleLineOverlay = true;
+      }
+      i += 1;
+      slotStart = i;
+      curChunkStart = i;
+      atLineStart = false;
       continue;
     }
     if (ch === '*' && source[i + 1] === '@') {
-      // Trailing text without a comma `,` is not a valid Simai slot
-      curChunk = '';
-      slotNoteBuf = [];
-      if (savedMainState) {
-        currentTime = savedMainState.time;
-        bpm = savedMainState.bpm;
-        div = savedMainState.div;
-        fixedSlotSec = savedMainState.fixedSlotSec;
-        savedMainState = null;
-      }
-      streamIndex = 0;
+      closeOverlayStream(i + 2);
       i += 2;
-      slotStart = i;
-      curChunkStart = i;
+      atLineStart = false;
       continue;
     }
 
@@ -1181,6 +1220,7 @@ export function parseChartForMonitor(
         parseAlphaCommandTag(source.slice(i + 1, close), currentTime, i, streamIndex, bpm, events);
         i = close + 1;
         curChunkStart = i;
+        atLineStart = false;
         continue;
       }
     }
@@ -1194,6 +1234,7 @@ export function parseChartForMonitor(
         if (Number.isFinite(v) && v > 0) bpm = v;
         i = close + 1;
         curChunkStart = i;
+        atLineStart = false;
         continue;
       }
     }
@@ -1216,6 +1257,7 @@ export function parseChartForMonitor(
         }
         i = close + 1;
         curChunkStart = i;
+        atLineStart = false;
         continue;
       }
     }
@@ -1223,11 +1265,25 @@ export function parseChartForMonitor(
     // Slot separator `,`
     if (ch === ',') {
       flushSlot(i, true);
+      atLineStart = false;
       i++;
       continue;
     }
 
-    if (ch === '\n' || ch === '\r' || ch === ' ' || ch === '\t') {
+    if (ch === '\n' || ch === '\r') {
+      if (inSingleLineOverlay) {
+        closeOverlayStream(i + 1);
+      } else if (curChunk.length === 0) {
+        curChunkStart = i + 1;
+      } else {
+        curChunk += ch;
+      }
+      atLineStart = true;
+      i++;
+      continue;
+    }
+
+    if (ch === ' ' || ch === '\t') {
       if (curChunk.length === 0) {
         curChunkStart = i + 1;
       } else {
@@ -1237,6 +1293,7 @@ export function parseChartForMonitor(
       continue;
     }
 
+    atLineStart = false;
     if (curChunk.length === 0) curChunkStart = i;
     curChunk += ch;
     i++;

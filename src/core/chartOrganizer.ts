@@ -17,6 +17,8 @@ import {
   ALPHA_COMMANDS,
   analyzeAlphaOutput,
   findKnownAlphaTagEnd,
+  formatNoteStreamBlock,
+  normalizeNoteStreamBlocksInText,
 } from './alphaSyntax';
 import { GenerationResult, WrapMode } from './generator';
 import {
@@ -78,6 +80,8 @@ export interface ChartOrganizeConfig {
   removeNoteAttrs: OrganizeNoteAttr[];
   /** In 'format_chart' mode: move mid-line {div} to line start and merge non-{div} lines */
   moveDivToLineStart: boolean;
+  /** In 'format_chart' mode: remove all line (`||...`) and block (`|*...*|`) comments */
+  stripComments: boolean;
   /** In 'format_chart' mode: approximate subdivisions exceeding this value (0 = disabled) */
   maxApproxDiv: number;
   /** In 'format_chart' mode: BPM transform ('none' | 'double' | 'half' | 'custom') */
@@ -114,6 +118,7 @@ export function createDefaultChartOrganizeConfig(): ChartOrganizeConfig {
     removeNoteCategories: [],
     removeNoteAttrs: [],
     moveDivToLineStart: true,
+    stripComments: false,
     maxApproxDiv: 0,
     bpmTransformMode: 'none',
     bpmTargetValue: 120,
@@ -797,6 +802,11 @@ export function runChartOrganize(cfg: ChartOrganizeConfig): GenerationResult {
     const parts: string[] = [];
     let approxInfo: { maxNoteOffsetMs: number; runsSimplified: number } | null = null;
 
+    if (cfg.stripComments) {
+      formatted = stripChartComments(formatted);
+      parts.push('清除注释');
+    }
+
     if (cfg.bpmTransformMode !== 'none') {
       // Reuse the preceding "过高分音近似至 ... 以下" cap directly (no redundant BPM max-div setting)
       const effectiveBpmMaxDiv =
@@ -863,6 +873,12 @@ export function runChartOrganize(cfg: ChartOrganizeConfig): GenerationResult {
     }
   }
 
+  const streamMaxChars =
+    cfg.action === 'format_chart' && cfg.wrapMode === 'chars' && cfg.wrapChars > 0
+      ? cfg.wrapChars
+      : 0;
+  outputText = normalizeNoteStreamBlocksInText(outputText, streamMaxChars);
+
   const alphaOutputReport = analyzeAlphaOutput(outputText);
   if (bpmWarningMsg) {
     alphaOutputReport.issues.unshift({
@@ -904,6 +920,7 @@ export function describeOrganizeAction(cfg: ChartOrganizeConfig): string {
     return `清空特效(${cmdLabel})`;
   }
   const parts: string[] = [];
+  if (cfg.stripComments) parts.push('清除注释');
   if (cfg.bpmTransformMode === 'double') parts.push('BPM×2');
   else if (cfg.bpmTransformMode === 'half') parts.push('BPM÷2');
   else if (cfg.bpmTransformMode === 'custom') parts.push(`BPM→${cfg.bpmTargetValue}`);
@@ -911,6 +928,65 @@ export function describeOrganizeAction(cfg: ChartOrganizeConfig): string {
   if (cfg.wrapMode === 'items' && cfg.wrapEvery > 0) parts.push(`每${cfg.wrapEvery}槽`);
   else if (cfg.wrapMode === 'chars' && cfg.wrapChars > 0) parts.push(`每${cfg.wrapChars}字`);
   return parts.length > 0 ? `整理(${parts.join('·')})` : '整理谱面';
+}
+
+/**
+ * Remove all `||...` line comments and `|*...*|` block comments from a chart.
+ * Lines that consisted solely of comments and whitespace are removed cleanly without leaving extra blank lines.
+ */
+export function stripChartComments(source: string): string {
+  const normalized = source.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const outLines: string[] = [];
+  let inBlock = false;
+
+  for (const rawLine of normalized.split('\n')) {
+    let cleaned = '';
+    let hadCommentOnLine = false;
+    let i = 0;
+    const len = rawLine.length;
+
+    while (i < len) {
+      if (inBlock) {
+        hadCommentOnLine = true;
+        const end = rawLine.indexOf('*|', i);
+        if (end === -1) {
+          i = len;
+        } else {
+          inBlock = false;
+          i = end + 2;
+        }
+        continue;
+      }
+      if (rawLine[i] === '|' && rawLine[i + 1] === '*') {
+        hadCommentOnLine = true;
+        const end = rawLine.indexOf('*|', i + 2);
+        if (end === -1) {
+          inBlock = true;
+          i = len;
+        } else {
+          i = end + 2;
+        }
+        continue;
+      }
+      if (rawLine[i] === '|' && rawLine[i + 1] === '|') {
+        hadCommentOnLine = true;
+        break;
+      }
+      cleaned += rawLine[i++];
+    }
+
+    if (hadCommentOnLine) {
+      if (cleaned.trim() === '') {
+        // Pure-comment line: drop cleanly
+        continue;
+      }
+      outLines.push(cleaned.replace(/[ \t]+$/, ''));
+    } else {
+      outLines.push(rawLine);
+    }
+  }
+
+  return outLines.join('\n');
 }
 
 function splitLineIntoChartSlots(line: string): { items: string[]; trailingComment: string } {
@@ -1076,12 +1152,13 @@ function applyPerLineWrap(source: string, cfg: ChartOrganizeConfig): string {
         cfg.wrapChars,
         cfg.wrapPreserveItems
       );
+      const streamMaxChars = byChars ? cfg.wrapChars : 0;
       if (wrapped.length > 1) {
         out.push('@*');
         out.push(...wrapped);
         out.push('*@');
       } else {
-        out.push(rawLine);
+        out.push(formatNoteStreamBlock(wrapped[0], streamMaxChars));
       }
       continue;
     }

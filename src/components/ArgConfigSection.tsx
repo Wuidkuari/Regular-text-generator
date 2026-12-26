@@ -1,0 +1,1783 @@
+import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  RotateCcw,
+  Wand2,
+} from 'lucide-react';
+import {
+  EASING_GROUPS,
+  EASING_MAP,
+  EASINGS,
+  formatPiecewiseBezierCss,
+} from '../easings/easings';
+import {
+  ARG_NOTE_TARGETS,
+  ARG_PRE_VAR_ID,
+  ARG_VAR_ID,
+  ArgControlMode,
+  ArgConvertConfig,
+  ArgNoteTarget,
+  ArgPreAdvanceConfig,
+  analyzeArgSourceMeta,
+  createDefaultArgConvertConfig,
+} from '../core/argConverter';
+import { AlphaIssue, analyzeAlphaOutput } from '../core/alphaSyntax';
+import { CurveChannelConfig } from '../core/generator';
+import {
+  computeQuickFormulaAlignOffset,
+  formatAlignOffsetGhost,
+  resolveQuickDuration,
+} from '../core/quickGen';
+import { UI_TEXT } from '../config/uiText';
+import {
+  computeGutterWidthPx,
+  countTextLines,
+  jumpTextareaToIssue,
+  renderAlphaSourceBackdropWithLines,
+} from '../utils/codeEditorHelpers';
+import { playTap, playToggle } from '../utils/sound';
+import { ExpandableDiagPill } from './ExpandableDiagPill';
+import { FormulaEditor } from './FormulaEditor';
+import { NumericInput } from './NumericInput';
+import { useAlphaTextareaAssist } from './useAlphaTextareaAssist';
+
+interface ArgConfigSectionProps {
+  argConfig: ArgConvertConfig;
+  argPreEndSv: number;
+  activeCurveTarget: 'main' | 'pre';
+  formulaErrors: Record<string, string>;
+  pulseGenerate: boolean;
+  onArgChange: (patch: Partial<ArgConvertConfig>) => void;
+  onArgChannelChange: (patch: Partial<CurveChannelConfig>) => void;
+  onArgPreChange: (patch: Partial<ArgPreAdvanceConfig>) => void;
+  onArgPreChannelChange: (patch: Partial<CurveChannelConfig>) => void;
+  onActiveCurveTargetChange: (target: 'main' | 'pre') => void;
+  onGenerate: () => void;
+}
+
+const LEAD_DURATION_PRESETS = ['4:1', '2:1', '1:1', '2:3'];
+const PRE_DURATION_PRESETS = ['4:1', '2:1', '1:1', '2:3'];
+const POST_PRE_SV_PRESETS = [0, 0.5, 1, 2];
+const GROUP_SLOT_PRESETS = [1, 2, 4, 8];
+const SAMPLE_DIV_PRESETS = [16, 32, 64, 128];
+const MAX_FUNC_DIV_PRESETS = [32, 64, 128, 256];
+const WRAP_PRESETS = [2, 4, 8, 16];
+const POWER_PRESETS = [1.5, 2, 3, 4, 5];
+
+export const ArgConfigSection: React.FC<ArgConfigSectionProps> = ({
+  argConfig,
+  argPreEndSv,
+  activeCurveTarget,
+  formulaErrors,
+  pulseGenerate,
+  onArgChange,
+  onArgChannelChange,
+  onArgPreChange,
+  onArgPreChannelChange,
+  onActiveCurveTargetChange,
+  onGenerate,
+}) => {
+  const taRef = useRef<HTMLTextAreaElement>(null);
+  const backdropRef = useRef<HTMLDivElement>(null);
+  const [editorHeight, setEditorHeight] = useState<number>(88);
+  const [preEditorOpen, setPreEditorOpen] = useState<boolean>(false);
+  const resizeDragRef = useRef<{ startY: number; startH: number } | null>(null);
+
+  const ch = argConfig.channel;
+  const easing = EASING_MAP[ch.easingId] ?? EASINGS[0];
+  const isPosMode = argConfig.controlMode === 'note_position';
+  const useSvFunc = argConfig.svSynthesisMode === 'sv_func';
+  const isDirectNativeEasing = !isPosMode && useSvFunc && argConfig.mode === 'curve' && !ch.useBezierEdit;
+  const isGlobalTarget = argConfig.targets.length === 0;
+  const formulaErr = formulaErrors[ARG_VAR_ID];
+
+  const pre = argConfig.preAdvance;
+  const preCh = pre.channel;
+  const preEasing = EASING_MAP[preCh.easingId] ?? EASINGS[0];
+  const isPrePosMode = pre.controlMode === 'note_position';
+  const preUseSvFunc = pre.svSynthesisMode === 'sv_func';
+  const isPreDirectNativeEasing =
+    !isPrePosMode && preUseSvFunc && pre.mode === 'curve' && !preCh.useBezierEdit;
+  const preFormulaErr = formulaErrors[ARG_PRE_VAR_ID];
+
+  const sourceMeta = useMemo(
+    () => analyzeArgSourceMeta(argConfig.sourceChart),
+    [argConfig.sourceChart]
+  );
+  const sourceReport = useMemo(
+    () => (argConfig.sourceChart.trim() ? analyzeAlphaOutput(argConfig.sourceChart) : null),
+    [argConfig.sourceChart]
+  );
+  const sourceErrors = useMemo(
+    () => sourceReport?.issues.filter((i) => i.severity === 'error') ?? [],
+    [sourceReport]
+  );
+  const sourceWarnings = useMemo(
+    () => sourceReport?.issues.filter((i) => i.severity === 'warning') ?? [],
+    [sourceReport]
+  );
+
+  const lineCount = useMemo(() => countTextLines(argConfig.sourceChart), [argConfig.sourceChart]);
+  const gutterWidthPx = useMemo(() => computeGutterWidthPx(lineCount), [lineCount]);
+  const backdropNodes = useMemo(
+    () => renderAlphaSourceBackdropWithLines(argConfig.sourceChart),
+    [argConfig.sourceChart]
+  );
+
+  const alphaAssist = useAlphaTextareaAssist({
+    enabled: true,
+    value: argConfig.sourceChart,
+    onChange: (sourceChart) => onArgChange({ sourceChart }),
+  });
+
+  const syncScroll = useCallback(() => {
+    if (!taRef.current || !backdropRef.current) return;
+    backdropRef.current.scrollTop = taRef.current.scrollTop;
+    backdropRef.current.scrollLeft = taRef.current.scrollLeft;
+  }, []);
+
+  useLayoutEffect(() => {
+    syncScroll();
+  }, [argConfig.sourceChart, editorHeight, gutterWidthPx, syncScroll]);
+
+  const handleJumpToIssue = useCallback(
+    (issue: AlphaIssue) => {
+      jumpTextareaToIssue(taRef.current, backdropRef.current, argConfig.sourceChart, issue);
+    },
+    [argConfig.sourceChart]
+  );
+
+  const handleResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    resizeDragRef.current = { startY: e.clientY, startH: editorHeight };
+  };
+
+  const handleResizePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!resizeDragRef.current || !e.currentTarget.hasPointerCapture(e.pointerId)) return;
+    const nextH = Math.max(
+      72,
+      Math.min(340, Math.round(resizeDragRef.current.startH + (e.clientY - resizeDragRef.current.startY)))
+    );
+    setEditorHeight(nextH);
+  };
+
+  const handleResizePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    resizeDragRef.current = null;
+  };
+
+  const effectiveBpm =
+    sourceMeta.bpmState.kind === 'single'
+      ? Number(sourceMeta.bpmState.display) || Math.max(1, argConfig.fallbackBpm || 185)
+      : Math.max(1, argConfig.fallbackBpm || 185);
+
+  const leadDurRes = useMemo(
+    () =>
+      resolveQuickDuration(
+        argConfig.leadDurationExpr,
+        effectiveBpm,
+        useSvFunc ? argConfig.maxFuncDiv : argConfig.sampleDiv,
+        2048
+      ),
+    [
+      argConfig.leadDurationExpr,
+      effectiveBpm,
+      useSvFunc,
+      argConfig.maxFuncDiv,
+      argConfig.sampleDiv,
+    ]
+  );
+
+  const alignOffsetGhost = useMemo(() => {
+    if (!isPosMode || argConfig.mode !== 'formula' || !argConfig.alignFormulaEndToDestroy) {
+      return null;
+    }
+    const offset = computeQuickFormulaAlignOffset(
+      argConfig.formula,
+      argConfig.destroyRadius,
+      argConfig.randomSeed
+    );
+    return formatAlignOffsetGhost(offset);
+  }, [
+    isPosMode,
+    argConfig.mode,
+    argConfig.alignFormulaEndToDestroy,
+    argConfig.formula,
+    argConfig.destroyRadius,
+    argConfig.randomSeed,
+  ]);
+
+  const preDurRes = useMemo(
+    () =>
+      resolveQuickDuration(
+        pre.durationExpr,
+        effectiveBpm,
+        preUseSvFunc ? pre.maxFuncDiv : pre.sampleDiv,
+        2048
+      ),
+    [pre.durationExpr, effectiveBpm, preUseSvFunc, pre.maxFuncDiv, pre.sampleDiv]
+  );
+
+  const preAlignOffsetGhost = useMemo(() => {
+    if (!isPrePosMode || pre.mode !== 'formula' || !pre.alignFormulaEndToDestroy) {
+      return null;
+    }
+    const offset = computeQuickFormulaAlignOffset(
+      pre.formula,
+      pre.destroyRadius,
+      argConfig.randomSeed
+    );
+    return formatAlignOffsetGhost(offset);
+  }, [
+    isPrePosMode,
+    pre.mode,
+    pre.alignFormulaEndToDestroy,
+    pre.formula,
+    pre.destroyRadius,
+    argConfig.randomSeed,
+  ]);
+
+  const handleSwitchPreControlMode = (nextMode: ArgControlMode) => {
+    if (pre.controlMode === nextMode) return;
+    playToggle(nextMode === 'note_position');
+    onActiveCurveTargetChange('pre');
+    if (nextMode === 'note_position') {
+      const patch: Partial<ArgPreAdvanceConfig> = { controlMode: 'note_position' };
+      if (pre.formula.trim() === '1' || pre.formula.trim() === 't') {
+        patch.formula = `${pre.spawnRadius} + (${pre.destroyRadius} - ${pre.spawnRadius}) * t`;
+      }
+      onArgPreChange(patch);
+      onArgPreChannelChange({
+        leftValue: pre.spawnRadius,
+        rightValue: pre.destroyRadius,
+      });
+    } else {
+      const patch: Partial<ArgPreAdvanceConfig> = { controlMode: 'sv_direct' };
+      if (pre.formula.includes('1.225') || pre.formula.includes('4.8')) {
+        patch.formula = '1';
+      }
+      onArgPreChange(patch);
+      onArgPreChannelChange({
+        leftValue: 1,
+        rightValue: 1,
+      });
+    }
+  };
+
+  const handleCommitPreSpawn = (nextSpawn: number) => {
+    const syncLeft = Math.abs(preCh.leftValue - pre.spawnRadius) < 1e-4;
+    onArgPreChange({ spawnRadius: nextSpawn });
+    if (isPrePosMode && syncLeft) {
+      onArgPreChannelChange({ leftValue: nextSpawn });
+    }
+  };
+
+  const handleCommitPreDestroy = (nextDestroy: number) => {
+    onArgPreChange({ destroyRadius: nextDestroy });
+    if (isPrePosMode) {
+      onArgPreChannelChange({ rightValue: nextDestroy });
+    }
+  };
+
+  const handleSwitchControlMode = (nextMode: ArgControlMode) => {
+    if (argConfig.controlMode === nextMode) return;
+    playToggle(nextMode === 'note_position');
+    if (nextMode === 'note_position') {
+      const patch: Partial<ArgConvertConfig> = { controlMode: 'note_position' };
+      if (argConfig.formula.trim() === 't') {
+        patch.formula = `${argConfig.spawnRadius} + (${argConfig.destroyRadius} - ${argConfig.spawnRadius}) * t`;
+      }
+      onArgChange(patch);
+      onArgChannelChange({
+        leftValue: argConfig.spawnRadius,
+        rightValue: argConfig.destroyRadius,
+      });
+    } else {
+      const patch: Partial<ArgConvertConfig> = { controlMode: 'sv_direct' };
+      if (argConfig.formula.includes('1.225') || argConfig.formula.includes('4.8')) {
+        patch.formula = 't';
+      }
+      onArgChange(patch);
+      onArgChannelChange({
+        leftValue: 0,
+        rightValue: 1,
+      });
+    }
+  };
+
+  const handleTargetClick = (clicked: 'global' | ArgNoteTarget) => {
+    playTap();
+    if (clicked === 'global') {
+      onArgChange({ targets: [] });
+      return;
+    }
+    const exists = argConfig.targets.includes(clicked);
+    const next = exists
+      ? argConfig.targets.filter((t) => t !== clicked)
+      : [...argConfig.targets, clicked];
+    onArgChange({ targets: next });
+  };
+
+  const handleCommitSpawn = (nextSpawn: number) => {
+    const syncLeft = Math.abs(ch.leftValue - argConfig.spawnRadius) < 1e-4;
+    onArgChange({ spawnRadius: nextSpawn });
+    if (isPosMode && syncLeft) {
+      onArgChannelChange({ leftValue: nextSpawn });
+    }
+  };
+
+  const handleCommitDestroy = (nextDestroy: number) => {
+    onArgChange({ destroyRadius: nextDestroy });
+    if (isPosMode) {
+      onArgChannelChange({ rightValue: nextDestroy });
+    }
+  };
+
+  return (
+    <>
+      {/* Source Simai Chart Segment Editor */}
+      <div className="field-group">
+        <div className="field-label-row">
+          <label className="field-label" htmlFor="textarea-arg-source">
+            待转换谱面段落
+          </label>
+        </div>
+        <div
+          className="aq-source-editor-wrap with-line-numbers"
+          style={
+            {
+              height: `${editorHeight}px`,
+              ['--editor-gutter-w' as string]: `${gutterWidthPx}px`,
+            } as React.CSSProperties
+          }
+        >
+          <div
+            ref={backdropRef}
+            className="aq-source-textarea aq-source-backdrop"
+            aria-hidden="true"
+          >
+            {backdropNodes}
+          </div>
+          <textarea
+            ref={taRef}
+            id="textarea-arg-source"
+            className="dark-input aq-source-textarea has-highlight-backdrop"
+            value={argConfig.sourceChart}
+            placeholder={'例如：\n(185){16}1,2,3,1,2,3,1,2,3,1,2,3,'}
+            spellCheck={false}
+            onChange={alphaAssist.handleChange}
+            onKeyDown={alphaAssist.handleKeyDown}
+            onFocus={alphaAssist.handleFocus}
+            onBlur={alphaAssist.handleBlur}
+            onClick={(e) => alphaAssist.refreshAssist(e.currentTarget)}
+            onKeyUp={(e) => alphaAssist.refreshAssist(e.currentTarget)}
+            onScroll={() => {
+              syncScroll();
+              alphaAssist.refreshAssist(taRef.current);
+            }}
+          />
+          <div
+            className="aq-resize-grip"
+            title="拖动调整输入框高度"
+            onPointerDown={handleResizePointerDown}
+            onPointerMove={handleResizePointerMove}
+            onPointerUp={handleResizePointerUp}
+            onPointerCancel={handleResizePointerUp}
+          >
+            <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true">
+              <line x1="8.5" y1="2.5" x2="2.5" y2="8.5" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+              <line x1="8.5" y1="6" x2="6" y2="8.5" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+            </svg>
+          </div>
+        </div>
+        {sourceErrors.length > 0 && (
+          <ExpandableDiagPill
+            variant="err"
+            icon={<AlertCircle size={12} />}
+            text={`谱面语法错误：${sourceErrors[0].message}`}
+            items={sourceErrors}
+            onSelectIssue={handleJumpToIssue}
+          />
+        )}
+        {sourceWarnings.length > 0 && (
+          <ExpandableDiagPill
+            variant="warn"
+            icon={<AlertTriangle size={12} />}
+            text={sourceWarnings[0].message}
+            items={sourceWarnings}
+            onSelectIssue={handleJumpToIssue}
+          />
+        )}
+        {sourceReport && sourceErrors.length === 0 && sourceWarnings.length === 0 && (
+          <ExpandableDiagPill
+            variant="ok"
+            icon={<CheckCircle2 size={12} />}
+            text="输入谱面语法通过"
+          />
+        )}
+      </div>
+
+      {/* Parameter Section Header + Reset Settings Button (preserves user's source chart!) */}
+      <div className="field-label-row arg-params-header">
+        <span className="field-label">变速参数</span>
+        <button
+          type="button"
+          className="ghost-btn compact-btn quick-reset-btn"
+          title="仅重置下方变速参数为 Arghena 预设（保留上方谱面段落）"
+          onClick={() => {
+            playTap();
+            const def = createDefaultArgConvertConfig();
+            onArgChange({
+              ...def,
+              sourceChart: argConfig.sourceChart,
+            });
+          }}
+        >
+          <RotateCcw size={11} />
+          <span>重置参数</span>
+        </button>
+      </div>
+
+      {/* Auto-extracted BPM & Division */}
+      <div className="two-col">
+        <div className="field-group">
+          <label className="field-label" htmlFor="input-arg-bpm">
+            BPM
+          </label>
+          {sourceMeta.bpmState.kind === 'none' ? (
+            <NumericInput
+              id="input-arg-bpm"
+              className="dark-input"
+              value={argConfig.fallbackBpm}
+              mode="decimal"
+              allowNegative={false}
+              min={1}
+              max={9999}
+              fallback={185}
+              onCommit={(fallbackBpm) => onArgChange({ fallbackBpm })}
+            />
+          ) : (
+            <input
+              id="input-arg-bpm"
+              type="text"
+              className="dark-input locked-input"
+              value={sourceMeta.bpmState.kind === 'varying' ? '—' : sourceMeta.bpmState.display}
+              disabled
+              readOnly
+              title="已从谱面段落自动提取"
+            />
+          )}
+        </div>
+        <div className="field-group">
+          <label className="field-label" htmlFor="input-arg-div">
+            分音
+          </label>
+          {sourceMeta.divState.kind === 'none' ? (
+            <NumericInput
+              id="input-arg-div"
+              className="dark-input"
+              value={argConfig.fallbackDiv}
+              mode="integer"
+              allowNegative={false}
+              min={1}
+              max={9999}
+              fallback={16}
+              onCommit={(fallbackDiv) => onArgChange({ fallbackDiv })}
+            />
+          ) : (
+            <input
+              id="input-arg-div"
+              type="text"
+              className="dark-input locked-input"
+              value={sourceMeta.divState.kind === 'varying' ? '—' : sourceMeta.divState.display}
+              disabled
+              readOnly
+              title="已从谱面段落自动提取"
+            />
+          )}
+        </div>
+      </div>
+
+      {/* Approach Mode: Unified Pack Decompression (default) vs Independent Staggered */}
+      <div className="field-group">
+        <div className="field-label-row">
+          <span className="field-label">行进模式</span>
+          <div className="mini-segment" role="tablist" aria-label="arg 变速行进模式">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={argConfig.approachMode !== 'independent'}
+              className={`mini-seg-btn seg-cyan ${
+                argConfig.approachMode !== 'independent' ? 'active' : ''
+              }`}
+              title="所有音符进入变速段前保持指定间距同步推进，进入变速段后依次解压展开"
+              onClick={() => {
+                if (argConfig.approachMode === 'independent') {
+                  playTap();
+                  onArgChange({ approachMode: 'unified_pack' });
+                }
+              }}
+            >
+              整体解压
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={argConfig.approachMode === 'independent'}
+              className={`mini-seg-btn seg-cyan ${
+                argConfig.approachMode === 'independent' ? 'active' : ''
+              }`}
+              title="各组音符在进入变速段前按原谱拍距分开独立行进"
+              onClick={() => {
+                if (argConfig.approachMode !== 'independent') {
+                  playTap();
+                  onActiveCurveTargetChange('main');
+                  onArgChange({ approachMode: 'independent' });
+                }
+              }}
+            >
+              独立推进
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {argConfig.approachMode !== 'independent' && (
+        <>
+          {/* Pre-Advance ("预行进") Duration */}
+          <div className="field-group">
+            <div className="field-label-row">
+              <label className="field-label" htmlFor="input-arg-pre-dur">
+                预行进时长
+              </label>
+              <span className="meta-muted">全体音符流同时应用预行进变速</span>
+            </div>
+            <div className="divisions-row">
+              <input
+                id="input-arg-pre-dur"
+                type="text"
+                className={`dark-input ${!preDurRes.ok ? 'input-error' : ''}`}
+                value={pre.durationExpr}
+                placeholder="1:1、2:1 或秒数"
+                spellCheck={false}
+                autoComplete="off"
+                onChange={(e) => onArgPreChange({ durationExpr: e.target.value })}
+              />
+              <div className="preset-group" role="group">
+                {PRE_DURATION_PRESETS.map((preset) => {
+                  const isAct = pre.durationExpr.trim().replace(/：/g, ':') === preset;
+                  return (
+                    <button
+                      key={preset}
+                      type="button"
+                      className={`preset-btn preset-btn-sm ${isAct ? 'active' : ''}`}
+                      onClick={() => {
+                        playTap();
+                        onArgPreChange({ durationExpr: preset });
+                      }}
+                    >
+                      {preset}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+            {preDurRes.ok ? (
+              <div
+                className={
+                  !isPreDirectNativeEasing && preDurRes.inexact
+                    ? 'quick-duration-warn'
+                    : 'quick-duration-ok'
+                }
+              >
+                {!isPreDirectNativeEasing && preDurRes.inexact && <AlertTriangle size={12} />}
+                <span>
+                  {isPreDirectNativeEasing
+                    ? `预行进 ${pre.durationExpr.trim().replace(/：/g, ':')}（约 ${preDurRes.targetDurationSec.toFixed(2)}s · 结束 SV=${Number(argPreEndSv.toFixed(argConfig.precision))}）`
+                    : preUseSvFunc
+                    ? `预行进拟合 ${preDurRes.actualBeatLabel}（${preDurRes.actualDurationSec.toFixed(2)}s · 结束 SV=${Number(argPreEndSv.toFixed(argConfig.precision))}）`
+                    : `预行进采样 ${preDurRes.actualBeatLabel}（${preDurRes.actualDurationSec.toFixed(2)}s · ${preDurRes.svSlotCount} 槽）`}
+                </span>
+              </div>
+            ) : (
+              <div className="error-hint">{preDurRes.error}</div>
+            )}
+          </div>
+
+          {/* Collapsible Independent Pre-Advance SV Curve Editor */}
+          <div className="aq-more-settings">
+            <button
+              type="button"
+              className={`aq-more-toggle ${preEditorOpen ? 'open' : ''}`}
+              aria-expanded={preEditorOpen}
+              onClick={() => {
+                const next = !preEditorOpen;
+                playTap();
+                setPreEditorOpen(next);
+                onActiveCurveTargetChange(next ? 'pre' : 'main');
+              }}
+            >
+              <span>
+                编辑预行进SV曲线
+                {activeCurveTarget === 'pre' ? '（当前预览）' : ''}
+              </span>
+              <ChevronDown
+                size={13}
+                className={`aq-more-chevron ${preEditorOpen ? 'open' : ''}`}
+              />
+            </button>
+
+            {preEditorOpen && (
+              <div
+                className="aq-more-body"
+                onMouseDown={() => {
+                  if (activeCurveTarget !== 'pre') onActiveCurveTargetChange('pre');
+                }}
+              >
+                <div className="field-group">
+                  <div className="field-label-row">
+                    <span className="field-label">预行进调控方式</span>
+                    <div className="mini-segment" role="tablist" aria-label="预行进调控方式">
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={!isPrePosMode}
+                        className={`mini-seg-btn seg-cyan ${!isPrePosMode ? 'active' : ''}`}
+                        onClick={() => handleSwitchPreControlMode('sv_direct')}
+                      >
+                        直接调控 SV
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={isPrePosMode}
+                        className={`mini-seg-btn seg-cyan ${isPrePosMode ? 'active' : ''}`}
+                        title="假设在预行进段结束时刻存在参考音符，按该参考音符轨迹反推预行进 SV"
+                        onClick={() => handleSwitchPreControlMode('note_position')}
+                      >
+                        音符位置调控
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="field-group">
+                  <div className="field-label-row">
+                    <span className="field-label">预行进 SV 输出方式</span>
+                    <div className="mini-segment" role="group" aria-label="预行进 SV 输出方式">
+                      <button
+                        type="button"
+                        className={`mini-seg-btn seg-cyan ${preUseSvFunc ? 'active' : ''}`}
+                        onClick={() => {
+                          if (!preUseSvFunc) playTap();
+                          onActiveCurveTargetChange('pre');
+                          onArgPreChange({ svSynthesisMode: 'sv_func' });
+                        }}
+                      >
+                        SV 函数
+                      </button>
+                      <button
+                        type="button"
+                        className={`mini-seg-btn seg-cyan ${!preUseSvFunc ? 'active' : ''}`}
+                        onClick={() => {
+                          if (preUseSvFunc) playTap();
+                          onActiveCurveTargetChange('pre');
+                          onArgPreChange({ svSynthesisMode: 'sampled' });
+                        }}
+                      >
+                        离散采样
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="field-group">
+                  <div className="field-label-row">
+                    <span className="field-label">
+                      {isPrePosMode ? '预行进运动曲线模式' : '预行进 SV 曲线模式'}
+                    </span>
+                    <div className="mini-segment" role="group">
+                      <button
+                        type="button"
+                        className={`mini-seg-btn seg-cyan ${pre.mode === 'curve' ? 'active' : ''}`}
+                        onClick={() => {
+                          if (pre.mode !== 'curve') playTap();
+                          onActiveCurveTargetChange('pre');
+                          onArgPreChange({ mode: 'curve' });
+                        }}
+                      >
+                        独立曲线
+                      </button>
+                      <button
+                        type="button"
+                        className={`mini-seg-btn seg-cyan ${pre.mode === 'formula' ? 'active' : ''}`}
+                        onClick={() => {
+                          if (pre.mode !== 'formula') playTap();
+                          onActiveCurveTargetChange('pre');
+                          onArgPreChange({ mode: 'formula' });
+                        }}
+                      >
+                        函数
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {preUseSvFunc ? (
+                  !isPreDirectNativeEasing && (
+                    <div className="field-group">
+                      <div className="field-label-row">
+                        <label className="field-label" htmlFor="input-arg-pre-maxfuncdiv">
+                          拟合最高分音
+                        </label>
+                      </div>
+                      <div className="divisions-row">
+                        <NumericInput
+                          id="input-arg-pre-maxfuncdiv"
+                          className="dark-input"
+                          value={pre.maxFuncDiv}
+                          mode="integer"
+                          allowNegative={false}
+                          min={4}
+                          max={4096}
+                          fallback={64}
+                          onCommit={(maxFuncDiv) => onArgPreChange({ maxFuncDiv })}
+                        />
+                        <div className="preset-group" role="group">
+                          {MAX_FUNC_DIV_PRESETS.map((d) => (
+                            <button
+                              key={d}
+                              type="button"
+                              className={`preset-btn preset-btn-sm ${
+                                pre.maxFuncDiv === d ? 'active' : ''
+                              }`}
+                              onClick={() => {
+                                playTap();
+                                onArgPreChange({ maxFuncDiv: d });
+                              }}
+                            >
+                              {d}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  )
+                ) : (
+                  <div className="field-group">
+                    <div className="field-label-row">
+                      <label className="field-label" htmlFor="input-arg-pre-samplediv">
+                        采样分音
+                      </label>
+                    </div>
+                    <div className="divisions-row">
+                      <NumericInput
+                        id="input-arg-pre-samplediv"
+                        className="dark-input"
+                        value={pre.sampleDiv}
+                        mode="integer"
+                        allowNegative={false}
+                        min={1}
+                        max={4096}
+                        fallback={64}
+                        onCommit={(sampleDiv) => onArgPreChange({ sampleDiv })}
+                      />
+                      <div className="preset-group" role="group">
+                        {SAMPLE_DIV_PRESETS.map((d) => (
+                          <button
+                            key={d}
+                            type="button"
+                            className={`preset-btn preset-btn-sm ${
+                              pre.sampleDiv === d ? 'active' : ''
+                            }`}
+                            onClick={() => {
+                              playTap();
+                              onArgPreChange({ sampleDiv: d });
+                            }}
+                          >
+                            {d}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {isPrePosMode && (
+                  <div className="two-col">
+                    <div className="field-group">
+                      <label className="field-label" htmlFor="input-arg-pre-spawn">
+                        SPAWN
+                      </label>
+                      <NumericInput
+                        id="input-arg-pre-spawn"
+                        className="dark-input"
+                        value={pre.spawnRadius}
+                        mode="decimal"
+                        allowNegative
+                        min={-4.8}
+                        max={4.8}
+                        fallback={1.225}
+                        onCommit={handleCommitPreSpawn}
+                      />
+                    </div>
+                    <div className="field-group">
+                      <label className="field-label" htmlFor="input-arg-pre-destroy">
+                        DESTROY
+                      </label>
+                      <NumericInput
+                        id="input-arg-pre-destroy"
+                        className="dark-input"
+                        value={pre.destroyRadius}
+                        mode="decimal"
+                        allowNegative
+                        min={-4.8}
+                        max={4.8}
+                        fallback={4.8}
+                        onCommit={handleCommitPreDestroy}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {pre.mode === 'curve' ? (
+                  <>
+                    <div className="field-group">
+                      <label className="field-label" htmlFor="select-arg-pre-easing">
+                        {UI_TEXT.config.easingLabel}
+                      </label>
+                      <div className="select-wrap">
+                        <select
+                          id="select-arg-pre-easing"
+                          className="dark-select"
+                          value={preCh.easingId}
+                          onChange={(e) => {
+                            playTap();
+                            onActiveCurveTargetChange('pre');
+                            onArgPreChannelChange({ easingId: e.target.value });
+                          }}
+                        >
+                          {EASING_GROUPS.map((group) => (
+                            <optgroup
+                              key={group.group}
+                              label={group.group}
+                              style={{ background: 'var(--bg-well)', color: 'var(--text-secondary)' }}
+                            >
+                              {group.items.map((item) => (
+                                <option
+                                  key={item.id}
+                                  value={item.id}
+                                  style={{ background: 'var(--bg-card)', color: 'var(--text-primary)' }}
+                                >
+                                  {item.selectLabel}
+                                </option>
+                              ))}
+                            </optgroup>
+                          ))}
+                        </select>
+                        <ChevronDown size={15} className="select-chevron" />
+                      </div>
+                      <div className="meta-line">
+                        <span className={`pill ${preCh.useBezierEdit ? 'pill-purple' : 'pill-cyan'}`}>
+                          {preCh.useBezierEdit ? UI_TEXT.curve.modeBezier : UI_TEXT.curve.modeMath}
+                        </span>
+                        <span className="meta-muted" title={preEasing.cssText ?? preEasing.subtitle}>
+                          {preCh.useBezierEdit
+                            ? formatPiecewiseBezierCss(preCh.bezierAnchors)
+                            : preEasing.cssText ?? UI_TEXT.curve.mathFormulaFallback}
+                        </span>
+                      </div>
+                      {preEasing.supportsPower && !preCh.useBezierEdit && (
+                        <div className="divisions-row">
+                          <NumericInput
+                            className="dark-input"
+                            value={preCh.power}
+                            mode="decimal"
+                            allowNegative={false}
+                            min={0.2}
+                            max={20}
+                            fallback={2}
+                            onCommit={(power) => onArgPreChannelChange({ power })}
+                          />
+                          <div className="preset-group">
+                            {POWER_PRESETS.map((p) => (
+                              <button
+                                key={p}
+                                type="button"
+                                className={`preset-btn preset-btn-sm ${
+                                  Math.abs(preCh.power - p) < 0.01 ? 'active' : ''
+                                }`}
+                                onClick={() => {
+                                  playTap();
+                                  onArgPreChannelChange({ power: p });
+                                }}
+                              >
+                                {p}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="two-col">
+                      <div className="field-group">
+                        <label className="field-label" htmlFor="input-arg-pre-left">
+                          {isPrePosMode ? '起点位置' : '起始 SV'}
+                        </label>
+                        <NumericInput
+                          id="input-arg-pre-left"
+                          className="dark-input"
+                          value={preCh.leftValue}
+                          mode="decimal"
+                          allowNegative
+                          fallback={isPrePosMode ? pre.spawnRadius : 1}
+                          onCommit={(leftValue) => onArgPreChannelChange({ leftValue })}
+                        />
+                      </div>
+                      <div className="field-group">
+                        <label className="field-label" htmlFor="input-arg-pre-right">
+                          {isPrePosMode ? '终点位置' : '结束 SV'}
+                        </label>
+                        {isPrePosMode ? (
+                          <input
+                            id="input-arg-pre-right"
+                            type="text"
+                            className="dark-input locked-input"
+                            value={String(pre.destroyRadius)}
+                            disabled
+                            readOnly
+                            title="终点位置固定等于 DESTROY，请修改上方 DESTROY"
+                          />
+                        ) : (
+                          <NumericInput
+                            id="input-arg-pre-right"
+                            className="dark-input"
+                            value={preCh.rightValue}
+                            mode="decimal"
+                            allowNegative
+                            fallback={1}
+                            onCommit={(rightValue) => onArgPreChannelChange({ rightValue })}
+                          />
+                        )}
+                      </div>
+                    </div>
+
+                    <div
+                      className="toggle-card compact"
+                      role="switch"
+                      aria-checked={preCh.useBezierEdit}
+                      tabIndex={0}
+                      onClick={() => {
+                        const next = !preCh.useBezierEdit;
+                        playToggle(next);
+                        onActiveCurveTargetChange('pre');
+                        onArgPreChannelChange({ useBezierEdit: next });
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          const next = !preCh.useBezierEdit;
+                          playToggle(next);
+                          onActiveCurveTargetChange('pre');
+                          onArgPreChannelChange({ useBezierEdit: next });
+                        }
+                      }}
+                    >
+                      <div className={`switch-track ${preCh.useBezierEdit ? 'checked' : ''}`}>
+                        <div className="switch-thumb" />
+                      </div>
+                      <div className="toggle-title">{UI_TEXT.config.bezierToggleTitle}</div>
+                    </div>
+                  </>
+                ) : (
+                  <div className="field-group">
+                    <div className="field-label-row">
+                      <span className="field-label">
+                        {isPrePosMode ? '预行进位置函数 r(t)' : '预行进 SV 函数 sv(t)'}
+                      </span>
+                      {isPrePosMode && (
+                        <div
+                          className="quick-align-toggle"
+                          title="开启后自动在公式末尾加上常偏移 C = DESTROY - r(1)，使函数终点严格对齐至 DESTROY"
+                        >
+                          <span className="quick-align-label">终点对齐至DESTROY</span>
+                          <label className="mini-switch-btn" aria-label="终点对齐至DESTROY">
+                            <input
+                              type="checkbox"
+                              checked={pre.alignFormulaEndToDestroy}
+                              onChange={(e) => {
+                                playToggle(e.target.checked);
+                                onArgPreChange({ alignFormulaEndToDestroy: e.target.checked });
+                              }}
+                            />
+                            <span className="mini-switch-track" aria-hidden="true">
+                              <span className="mini-switch-thumb" />
+                            </span>
+                          </label>
+                        </div>
+                      )}
+                    </div>
+                    <FormulaEditor
+                      value={pre.formula}
+                      prefixName={isPrePosMode ? 'r' : 'sv'}
+                      prefixColorClass="var-x"
+                      availableVars={['t']}
+                      error={preFormulaErr}
+                      suffixGhostText={isPrePosMode ? preAlignOffsetGhost : null}
+                      suffixGhostTitle="自动计算的偏移常数，使函数终点对齐至 DESTROY"
+                      onChange={(formula) => {
+                        onActiveCurveTargetChange('pre');
+                        onArgPreChange({ formula });
+                      }}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Post-Pre Uniform Constant SV ("预行进段统一应用定值SV") */}
+          <div className="field-group">
+            <div className="field-label-row">
+              <label className="field-label" htmlFor="input-arg-post-pre-sv">
+                预行进段统一应用定值SV
+              </label>
+            </div>
+            <div className="divisions-row">
+              {argConfig.syncPostPreSvWithPreEnd ? (
+                <input
+                  id="input-arg-post-pre-sv"
+                  type="text"
+                  className="dark-input locked-input"
+                  value={String(Number(argPreEndSv.toFixed(argConfig.precision)))}
+                  disabled
+                  readOnly
+                  title="当前与预行进 SV 调控的结束值实时保持一致，取消勾选下方选项后可手动编辑"
+                />
+              ) : (
+                <NumericInput
+                  id="input-arg-post-pre-sv"
+                  className="dark-input"
+                  value={argConfig.postPreSvValue}
+                  mode="decimal"
+                  allowNegative
+                  fallback={1}
+                  onCommit={(postPreSvValue) => onArgChange({ postPreSvValue })}
+                />
+              )}
+              {!argConfig.syncPostPreSvWithPreEnd && (
+                <div className="preset-group" role="group">
+                  {POST_PRE_SV_PRESETS.map((sv) => (
+                    <button
+                      key={sv}
+                      type="button"
+                      className={`preset-btn preset-btn-sm ${
+                        Math.abs(argConfig.postPreSvValue - sv) < 1e-4 ? 'active' : ''
+                      }`}
+                      onClick={() => {
+                        playTap();
+                        onArgChange({ postPreSvValue: sv });
+                      }}
+                    >
+                      {sv}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+            <label
+              className="preserve-check"
+              style={{ marginTop: 6 }}
+              title="勾选后实时取预行进 SV 曲线的结束值，取消勾选后可自定义预行进结束至各自变速段之间的统一等待 SV"
+            >
+              <input
+                type="checkbox"
+                checked={argConfig.syncPostPreSvWithPreEnd}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  playToggle(next);
+                  onArgChange({
+                    syncPostPreSvWithPreEnd: next,
+                    postPreSvValue: next ? argPreEndSv : argPreEndSv,
+                  });
+                }}
+              />
+              <span className="preserve-check-box" aria-hidden="true">
+                {argConfig.syncPostPreSvWithPreEnd && <Check size={11} strokeWidth={3} />}
+              </span>
+              <span className="preserve-check-label">与预行进SV调控的结束值一致</span>
+            </label>
+          </div>
+        </>
+      )}
+
+      {/* Lead-in Duration & Group Slot Count */}
+      <div className="field-group">
+        <div className="field-label-row">
+          <label className="field-label" htmlFor="input-arg-lead">
+            提前变速时长
+          </label>
+        </div>
+        <div className="divisions-row">
+          <input
+            id="input-arg-lead"
+            type="text"
+            className={`dark-input ${!leadDurRes.ok ? 'input-error' : ''}`}
+            value={argConfig.leadDurationExpr}
+            placeholder="1:1、2:3 或秒数"
+            spellCheck={false}
+            autoComplete="off"
+            onChange={(e) => onArgChange({ leadDurationExpr: e.target.value })}
+          />
+          <div className="preset-group" role="group">
+            {LEAD_DURATION_PRESETS.map((preset) => {
+              const isAct = argConfig.leadDurationExpr.trim().replace(/：/g, ':') === preset;
+              return (
+                <button
+                  key={preset}
+                  type="button"
+                  className={`preset-btn preset-btn-sm ${isAct ? 'active' : ''}`}
+                  onClick={() => {
+                    playTap();
+                    onArgChange({ leadDurationExpr: preset });
+                  }}
+                >
+                  {preset}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+        {leadDurRes.ok ? (
+          <div className={!isDirectNativeEasing && leadDurRes.inexact ? 'quick-duration-warn' : 'quick-duration-ok'}>
+            {!isDirectNativeEasing && leadDurRes.inexact && <AlertTriangle size={12} />}
+            <span>
+              {isDirectNativeEasing
+                ? `原生 SV 函数直出 · 提前 ${argConfig.leadDurationExpr.trim().replace(/：/g, ':')}（约 ${leadDurRes.targetDurationSec.toFixed(2)}s）`
+                : useSvFunc
+                ? `SV 函数拟合 · 提前 ${leadDurRes.actualBeatLabel}（${leadDurRes.actualDurationSec.toFixed(2)}s · 最高分音 ≤{${argConfig.maxFuncDiv}}）`
+                : `离散采样 · 提前 ${leadDurRes.actualBeatLabel}（${leadDurRes.actualDurationSec.toFixed(2)}s · ${leadDurRes.svSlotCount} 槽）`}
+            </span>
+          </div>
+        ) : (
+          <div className="error-hint">{leadDurRes.error}</div>
+        )}
+      </div>
+
+      {/* Group Slot Count */}
+      <div className="field-group">
+        <div className="field-label-row">
+          <label className="field-label" htmlFor="input-arg-group">
+            分组槽位数
+          </label>
+          <span className="meta-muted">空槽计入分组，全空组自动忽略</span>
+        </div>
+        <div className="divisions-row">
+          <NumericInput
+            id="input-arg-group"
+            className="dark-input"
+            value={argConfig.groupSlotCount}
+            mode="integer"
+            allowNegative={false}
+            min={1}
+            max={256}
+            fallback={1}
+            onCommit={(groupSlotCount) => onArgChange({ groupSlotCount })}
+          />
+          <div className="preset-group" role="group">
+            {GROUP_SLOT_PRESETS.map((n) => (
+              <button
+                key={n}
+                type="button"
+                className={`preset-btn preset-btn-sm ${argConfig.groupSlotCount === n ? 'active' : ''}`}
+                onClick={() => {
+                  playTap();
+                  onArgChange({ groupSlotCount: n });
+                }}
+              >
+                {n}槽
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {/* Target Note Type Filter */}
+      <div className="field-group">
+        <div className="field-label-row">
+          <span className="field-label">应用音符类型</span>
+          <span className="meta-muted">未选中类型留在原流</span>
+        </div>
+        <div className="quick-target-grid" role="group" aria-label="应用音符类型">
+          <button
+            type="button"
+            className={`quick-target-btn global-btn ${isGlobalTarget ? 'active' : ''}`}
+            aria-pressed={isGlobalTarget}
+            onClick={() => handleTargetClick('global')}
+          >
+            全部
+          </button>
+          {ARG_NOTE_TARGETS.map((tg) => {
+            const active = argConfig.targets.includes(tg.id);
+            return (
+              <button
+                key={tg.id}
+                type="button"
+                className={`quick-target-btn ${active ? 'active' : ''}`}
+                aria-pressed={active}
+                onClick={() => handleTargetClick(tg.id)}
+              >
+                {tg.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* SV Control Mode & Synthesis Mode — keep all 3 mode toggles pinned at the top */}
+      <div
+        className="curve-config-section"
+        onMouseDown={() => {
+          if (activeCurveTarget !== 'main') onActiveCurveTargetChange('main');
+        }}
+      >
+        <div className="field-group">
+          <div className="field-label-row">
+            <span className="field-label">调控方式</span>
+            <div className="mini-segment" role="tablist" aria-label="arg 变速调控方式">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={!isPosMode}
+                className={`mini-seg-btn seg-cyan ${!isPosMode ? 'active' : ''}`}
+                onClick={() => handleSwitchControlMode('sv_direct')}
+              >
+                直接调控 SV
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={isPosMode}
+                className={`mini-seg-btn seg-cyan ${isPosMode ? 'active' : ''}`}
+                onClick={() => handleSwitchControlMode('note_position')}
+              >
+                音符位置调控
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div className="field-group">
+          <div className="field-label-row">
+            <span className="field-label">SV 输出方式</span>
+            <div className="mini-segment" role="group" aria-label="SV 输出方式">
+              <button
+                type="button"
+                className={`mini-seg-btn seg-cyan ${useSvFunc ? 'active' : ''}`}
+                onClick={() => {
+                  if (!useSvFunc) playTap();
+                  onArgChange({ svSynthesisMode: 'sv_func' });
+                }}
+              >
+                SV 函数
+              </button>
+              <button
+                type="button"
+                className={`mini-seg-btn seg-cyan ${!useSvFunc ? 'active' : ''}`}
+                onClick={() => {
+                  if (useSvFunc) playTap();
+                  onArgChange({ svSynthesisMode: 'sampled' });
+                }}
+              >
+                离散采样
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Curve vs Formula Switch (pinned as 3rd toggle row before conditional inputs) */}
+        <div className="field-group">
+          <div className="field-label-row">
+            <span className="field-label">{isPosMode ? '运动曲线模式' : 'SV 曲线模式'}</span>
+            <div className="mini-segment" role="group">
+              <button
+                type="button"
+                className={`mini-seg-btn seg-cyan ${argConfig.mode === 'curve' ? 'active' : ''}`}
+                onClick={() => {
+                  if (argConfig.mode !== 'curve') playTap();
+                  onArgChange({ mode: 'curve' });
+                }}
+              >
+                独立曲线
+              </button>
+              <button
+                type="button"
+                className={`mini-seg-btn seg-cyan ${argConfig.mode === 'formula' ? 'active' : ''}`}
+                onClick={() => {
+                  if (argConfig.mode !== 'formula') playTap();
+                  onArgChange({ mode: 'formula' });
+                }}
+              >
+                函数
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Conditional numeric inputs placed BELOW the 3 toggle rows */}
+        {useSvFunc ? (
+          !isDirectNativeEasing && (
+            <div className="field-group">
+              <div className="field-label-row">
+                <label className="field-label" htmlFor="input-arg-maxfuncdiv">
+                  拟合最高分音
+                </label>
+              </div>
+              <div className="divisions-row">
+                <NumericInput
+                  id="input-arg-maxfuncdiv"
+                  className="dark-input"
+                  value={argConfig.maxFuncDiv}
+                  mode="integer"
+                  allowNegative={false}
+                  min={4}
+                  max={4096}
+                  fallback={64}
+                  onCommit={(maxFuncDiv) => onArgChange({ maxFuncDiv })}
+                />
+                <div className="preset-group" role="group">
+                  {MAX_FUNC_DIV_PRESETS.map((d) => (
+                    <button
+                      key={d}
+                      type="button"
+                      className={`preset-btn preset-btn-sm ${argConfig.maxFuncDiv === d ? 'active' : ''}`}
+                      onClick={() => {
+                        playTap();
+                        onArgChange({ maxFuncDiv: d });
+                      }}
+                    >
+                      {d}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )
+        ) : (
+          <div className="field-group">
+            <div className="field-label-row">
+              <label className="field-label" htmlFor="input-arg-samplediv">
+                采样分音
+              </label>
+            </div>
+            <div className="divisions-row">
+              <NumericInput
+                id="input-arg-samplediv"
+                className="dark-input"
+                value={argConfig.sampleDiv}
+                mode="integer"
+                allowNegative={false}
+                min={1}
+                max={4096}
+                fallback={64}
+                onCommit={(sampleDiv) => onArgChange({ sampleDiv })}
+              />
+              <div className="preset-group" role="group">
+                {SAMPLE_DIV_PRESETS.map((d) => (
+                  <button
+                    key={d}
+                    type="button"
+                    className={`preset-btn preset-btn-sm ${argConfig.sampleDiv === d ? 'active' : ''}`}
+                    onClick={() => {
+                      playTap();
+                      onArgChange({ sampleDiv: d });
+                    }}
+                  >
+                    {d}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* SPAWN & DESTROY when in note_position mode */}
+        {isPosMode && (
+          <div className="two-col">
+            <div className="field-group">
+              <label className="field-label" htmlFor="input-arg-spawn">
+                SPAWN
+              </label>
+              <NumericInput
+                id="input-arg-spawn"
+                className="dark-input"
+                value={argConfig.spawnRadius}
+                mode="decimal"
+                allowNegative
+                min={-4.8}
+                max={4.8}
+                fallback={1.225}
+                onCommit={handleCommitSpawn}
+              />
+            </div>
+            <div className="field-group">
+              <label className="field-label" htmlFor="input-arg-destroy">
+                DESTROY
+              </label>
+              <NumericInput
+                id="input-arg-destroy"
+                className="dark-input"
+                value={argConfig.destroyRadius}
+                mode="decimal"
+                allowNegative
+                min={-4.8}
+                max={4.8}
+                fallback={4.8}
+                onCommit={handleCommitDestroy}
+              />
+            </div>
+          </div>
+        )}
+
+        {argConfig.mode === 'curve' ? (
+          <>
+            <div className="field-group">
+              <label className="field-label" htmlFor="select-arg-easing">
+                {UI_TEXT.config.easingLabel}
+              </label>
+              <div className="select-wrap">
+                <select
+                  id="select-arg-easing"
+                  className="dark-select"
+                  value={ch.easingId}
+                  onChange={(e) => {
+                    playTap();
+                    onArgChannelChange({ easingId: e.target.value });
+                  }}
+                >
+                  {EASING_GROUPS.map((group) => (
+                    <optgroup
+                      key={group.group}
+                      label={group.group}
+                      style={{ background: 'var(--bg-well)', color: 'var(--text-secondary)' }}
+                    >
+                      {group.items.map((item) => (
+                        <option
+                          key={item.id}
+                          value={item.id}
+                          style={{ background: 'var(--bg-card)', color: 'var(--text-primary)' }}
+                        >
+                          {item.selectLabel}
+                        </option>
+                      ))}
+                    </optgroup>
+                  ))}
+                </select>
+                <ChevronDown size={15} className="select-chevron" />
+              </div>
+
+              <div className="meta-line">
+                <span className={`pill ${ch.useBezierEdit ? 'pill-purple' : 'pill-cyan'}`}>
+                  {ch.useBezierEdit ? UI_TEXT.curve.modeBezier : UI_TEXT.curve.modeMath}
+                </span>
+                <span className="meta-muted" title={easing.cssText ?? easing.subtitle}>
+                  {ch.useBezierEdit
+                    ? formatPiecewiseBezierCss(ch.bezierAnchors)
+                    : easing.cssText ?? UI_TEXT.curve.mathFormulaFallback}
+                </span>
+              </div>
+
+              {easing.supportsPower && !ch.useBezierEdit && (
+                <div className="divisions-row">
+                  <NumericInput
+                    className="dark-input"
+                    value={ch.power}
+                    mode="decimal"
+                    allowNegative={false}
+                    min={0.2}
+                    max={20}
+                    fallback={2}
+                    onCommit={(power) => onArgChannelChange({ power })}
+                  />
+                  <div className="preset-group">
+                    {POWER_PRESETS.map((p) => (
+                      <button
+                        key={p}
+                        type="button"
+                        className={`preset-btn preset-btn-sm ${
+                          Math.abs(ch.power - p) < 0.01 ? 'active' : ''
+                        }`}
+                        onClick={() => {
+                          playTap();
+                          onArgChannelChange({ power: p });
+                        }}
+                      >
+                        {p}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="three-col">
+              <div className="field-group">
+                <label className="field-label" htmlFor="input-arg-left">
+                  {isPosMode ? '起点位置' : '起始 SV'}
+                </label>
+                <NumericInput
+                  id="input-arg-left"
+                  className="dark-input"
+                  value={ch.leftValue}
+                  mode="decimal"
+                  allowNegative
+                  fallback={isPosMode ? argConfig.spawnRadius : 0}
+                  onCommit={(leftValue) => onArgChannelChange({ leftValue })}
+                />
+              </div>
+
+              <div className="field-group">
+                <label className="field-label" htmlFor="input-arg-right">
+                  {isPosMode ? '终点位置' : '结束 SV'}
+                </label>
+                {isPosMode ? (
+                  <input
+                    id="input-arg-right"
+                    type="text"
+                    className="dark-input locked-input"
+                    value={String(argConfig.destroyRadius)}
+                    disabled
+                    readOnly
+                    title="终点位置固定等于 DESTROY，请修改上方 DESTROY"
+                  />
+                ) : (
+                  <NumericInput
+                    id="input-arg-right"
+                    className="dark-input"
+                    value={ch.rightValue}
+                    mode="decimal"
+                    allowNegative
+                    fallback={1}
+                    onCommit={(rightValue) => onArgChannelChange({ rightValue })}
+                  />
+                )}
+              </div>
+
+              <div className="field-group">
+                <label className="field-label" htmlFor="input-arg-prec">
+                  小数位数
+                </label>
+                <NumericInput
+                  id="input-arg-prec"
+                  className="dark-input"
+                  value={argConfig.precision}
+                  mode="integer"
+                  allowNegative={false}
+                  min={0}
+                  max={6}
+                  fallback={3}
+                  onCommit={(precision) => onArgChange({ precision })}
+                />
+              </div>
+            </div>
+
+            <div
+              className="toggle-card compact"
+              role="switch"
+              aria-checked={ch.useBezierEdit}
+              tabIndex={0}
+              onClick={() => {
+                const next = !ch.useBezierEdit;
+                playToggle(next);
+                onArgChannelChange({ useBezierEdit: next });
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  const next = !ch.useBezierEdit;
+                  playToggle(next);
+                  onArgChannelChange({ useBezierEdit: next });
+                }
+              }}
+            >
+              <div className={`switch-track ${ch.useBezierEdit ? 'checked' : ''}`}>
+                <div className="switch-thumb" />
+              </div>
+              <div className="toggle-title">{UI_TEXT.config.bezierToggleTitle}</div>
+            </div>
+          </>
+        ) : (
+          <div className="field-group">
+            <div className="field-label-row">
+              <span className="field-label">{isPosMode ? '位置函数 r(t)' : 'SV 函数 sv(t)'}</span>
+              {isPosMode && (
+                <div
+                  className="quick-align-toggle"
+                  title="开启后自动在公式末尾加上常偏移 C = DESTROY - r(1)，使函数终点严格对齐至 DESTROY"
+                >
+                  <span className="quick-align-label">终点对齐至DESTROY</span>
+                  <label className="mini-switch-btn" aria-label="终点对齐至DESTROY">
+                    <input
+                      type="checkbox"
+                      checked={argConfig.alignFormulaEndToDestroy}
+                      onChange={(e) => {
+                        playToggle(e.target.checked);
+                        onArgChange({ alignFormulaEndToDestroy: e.target.checked });
+                      }}
+                    />
+                    <span className="mini-switch-track" aria-hidden="true">
+                      <span className="mini-switch-thumb" />
+                    </span>
+                  </label>
+                </div>
+              )}
+            </div>
+            <FormulaEditor
+              value={argConfig.formula}
+              prefixName={isPosMode ? 'r' : 'sv'}
+              prefixColorClass="var-x"
+              availableVars={['t']}
+              error={formulaErr}
+              suffixGhostText={isPosMode ? alignOffsetGhost : null}
+              suffixGhostTitle="自动计算的偏移常数，使函数终点对齐至 DESTROY"
+              onChange={(formula) => onArgChange({ formula })}
+            />
+            <div className="quick-formula-prec-row">
+              <label className="field-label" htmlFor="input-arg-prec-f">
+                SV 小数位数
+              </label>
+              <NumericInput
+                id="input-arg-prec-f"
+                className="dark-input quick-prec-input"
+                value={argConfig.precision}
+                mode="integer"
+                allowNegative={false}
+                min={0}
+                max={6}
+                fallback={3}
+                onCommit={(precision) => onArgChange({ precision })}
+              />
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Line Wrap (for split note streams; separator comment line is NEVER wrapped) */}
+      <div className="field-group">
+        <div className="field-label-row">
+          <span className="field-label">{UI_TEXT.config.wrapLabel}</span>
+          <div className="mini-segment" role="group">
+            <button
+              type="button"
+              className={`mini-seg-btn seg-cyan ${argConfig.wrapMode === 'items' ? 'active' : ''}`}
+              onClick={() => {
+                if (argConfig.wrapMode !== 'items') playTap();
+                onArgChange({ wrapMode: 'items' });
+              }}
+            >
+              {UI_TEXT.config.wrapModeItems}
+            </button>
+            <button
+              type="button"
+              className={`mini-seg-btn seg-cyan ${argConfig.wrapMode === 'chars' ? 'active' : ''}`}
+              onClick={() => {
+                if (argConfig.wrapMode !== 'chars') playTap();
+                onArgChange({ wrapMode: 'chars' });
+              }}
+            >
+              {UI_TEXT.config.wrapModeChars}
+            </button>
+          </div>
+        </div>
+
+        {argConfig.wrapMode === 'items' ? (
+          <div className="wrap-row">
+            <div className="wrap-inline-input">
+              <span className="wrap-affix">{UI_TEXT.config.wrapPrefix}</span>
+              <NumericInput
+                className="dark-input wrap-num-input"
+                value={argConfig.wrapItemsPerLine}
+                mode="integer"
+                allowNegative={false}
+                emptyAsZero
+                placeholder="—"
+                onCommit={(wrapItemsPerLine) => onArgChange({ wrapItemsPerLine })}
+              />
+              <span className="wrap-affix">{UI_TEXT.config.wrapItemsSuffix}</span>
+            </div>
+            <div className="preset-group" role="group">
+              {WRAP_PRESETS.map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  className={`preset-btn preset-btn-sm ${
+                    argConfig.wrapItemsPerLine === preset ? 'active' : ''
+                  }`}
+                  onClick={() => {
+                    playTap();
+                    onArgChange({
+                      wrapItemsPerLine: argConfig.wrapItemsPerLine === preset ? 0 : preset,
+                    });
+                  }}
+                >
+                  {preset}
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : (
+          <div className="wrap-row">
+            <div className="wrap-inline-input">
+              <span className="wrap-affix">{UI_TEXT.config.wrapPrefix}</span>
+              <NumericInput
+                className="dark-input wrap-num-input wrap-chars-input"
+                value={argConfig.wrapMaxCharsPerLine}
+                mode="integer"
+                allowNegative={false}
+                emptyAsZero
+                placeholder="—"
+                onCommit={(wrapMaxCharsPerLine) => onArgChange({ wrapMaxCharsPerLine })}
+              />
+              <span className="wrap-affix">{UI_TEXT.config.wrapCharsSuffix}</span>
+            </div>
+            <label className="preserve-check">
+              <input
+                type="checkbox"
+                checked={argConfig.wrapPreserveItems}
+                onChange={(e) => {
+                  playToggle(e.target.checked);
+                  onArgChange({ wrapPreserveItems: e.target.checked });
+                }}
+              />
+              <span className="preserve-check-box" aria-hidden="true">
+                {argConfig.wrapPreserveItems && <Check size={11} strokeWidth={3} />}
+              </span>
+              <span className="preserve-check-label">{UI_TEXT.config.wrapPreserveItems}</span>
+            </label>
+          </div>
+        )}
+      </div>
+
+      {/* CTA Button */}
+      <div className="generate-btn-wrap">
+        <button
+          type="button"
+          className={`generate-btn ${pulseGenerate ? 'pulse' : ''}`}
+          onClick={onGenerate}
+        >
+          <Wand2 size={15} strokeWidth={2.4} />
+          <span>生成 arg 变速</span>
+          <span className="kbd-badge">{UI_TEXT.config.generateShortcut}</span>
+        </button>
+      </div>
+    </>
+  );
+};

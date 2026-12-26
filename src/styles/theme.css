@@ -5250,6 +5250,12 @@ body::before {
   background: rgba(232, 121, 249, 0.14);
 }
 
+.quick-subfeature-pill.arg-pill.active {
+  color: #7dd3fc;
+  border-color: rgba(56, 189, 248, 0.55);
+  background: rgba(56, 189, 248, 0.14);
+}
+
 .spectrum-config-root {
   display: flex;
   flex-direction: column;

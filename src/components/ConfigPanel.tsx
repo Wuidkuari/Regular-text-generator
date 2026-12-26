@@ -60,6 +60,7 @@ import { NumericInput } from './NumericInput';
 import { QuickConfigSection } from './QuickConfigSection';
 import { AppWorkspaceMode, QuickPositionConfig, QuickSubFeature } from '../core/quickGen';
 import { AqConvertConfig } from '../core/aqConverter';
+import { ArgConvertConfig, ArgPreAdvanceConfig } from '../core/argConverter';
 import { BeatSwapConfig } from '../core/beatSwap';
 import { FakeFixConfig } from '../core/fakeOverflowFix';
 import { ChartOrganizeConfig } from '../core/chartOrganizer';
@@ -72,6 +73,9 @@ interface ConfigPanelProps {
   config: GeneratorConfig;
   quickConfig: QuickPositionConfig;
   aqConfig: AqConvertConfig;
+  argConfig: ArgConvertConfig;
+  argPreEndSv: number;
+  argCurveTarget: 'main' | 'pre';
   spectrumConfig: HoldSpectrumConfig;
   audioData: DecodedAudioState | null;
   organizeConfig: ChartOrganizeConfig;
@@ -86,6 +90,11 @@ interface ConfigPanelProps {
   onQuickChange: (patch: Partial<QuickPositionConfig>) => void;
   onQuickChannelChange: (patch: Partial<CurveChannelConfig>) => void;
   onAqChange: (patch: Partial<AqConvertConfig>) => void;
+  onArgChange: (patch: Partial<ArgConvertConfig>) => void;
+  onArgChannelChange: (patch: Partial<CurveChannelConfig>) => void;
+  onArgPreChange: (patch: Partial<ArgPreAdvanceConfig>) => void;
+  onArgPreChannelChange: (patch: Partial<CurveChannelConfig>) => void;
+  onArgCurveTargetChange: (target: 'main' | 'pre') => void;
   onSpectrumChange: (patch: Partial<HoldSpectrumConfig>) => void;
   onAudioDataChange: (next: DecodedAudioState | null) => void;
   onSpectrumAudioSync?: (event: SpectrumAudioSyncEvent) => void;
@@ -237,6 +246,9 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
   config,
   quickConfig,
   aqConfig,
+  argConfig,
+  argPreEndSv,
+  argCurveTarget,
   spectrumConfig,
   audioData,
   organizeConfig,
@@ -251,6 +263,11 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
   onQuickChange,
   onQuickChannelChange,
   onAqChange,
+  onArgChange,
+  onArgChannelChange,
+  onArgPreChange,
+  onArgPreChannelChange,
+  onArgCurveTargetChange,
   onSpectrumChange,
   onAudioDataChange,
   onSpectrumAudioSync,
@@ -415,13 +432,13 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
                 <optgroup
                   key={grp.group}
                   label={grp.group}
-                  style={{ background: '#0b101d', color: '#94a3b8' }}
+                  style={{ background: 'var(--bg-well)', color: 'var(--text-secondary)' }}
                 >
                   {grp.items.map((item) => (
                     <option
                       key={item.id}
                       value={item.id}
-                      style={{ background: '#0e1320', color: '#f1f5f9' }}
+                      style={{ background: 'var(--bg-card)', color: 'var(--text-primary)' }}
                     >
                       {item.selectLabel}
                     </option>
@@ -638,7 +655,7 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
                     <option
                       key={algo.id}
                       value={algo.id}
-                      style={{ background: '#0e1320', color: '#f1f5f9' }}
+                      style={{ background: 'var(--bg-card)', color: 'var(--text-primary)' }}
                     >
                       {algo.label}
                     </option>
@@ -1006,6 +1023,9 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
           quickSubFeature={quickSubFeature}
           quickConfig={quickConfig}
           aqConfig={aqConfig}
+          argConfig={argConfig}
+          argPreEndSv={argPreEndSv}
+          argCurveTarget={argCurveTarget}
           spectrumConfig={spectrumConfig}
           audioData={audioData}
           organizeConfig={organizeConfig}
@@ -1018,6 +1038,11 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
           onQuickChange={onQuickChange}
           onQuickChannelChange={onQuickChannelChange}
           onAqChange={onAqChange}
+          onArgChange={onArgChange}
+          onArgChannelChange={onArgChannelChange}
+          onArgPreChange={onArgPreChange}
+          onArgPreChannelChange={onArgPreChannelChange}
+          onArgCurveTargetChange={onArgCurveTargetChange}
           onSpectrumChange={onSpectrumChange}
           onAudioDataChange={onAudioDataChange}
           onSpectrumAudioSync={onSpectrumAudioSync}
