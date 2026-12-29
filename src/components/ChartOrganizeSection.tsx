@@ -20,7 +20,9 @@ import {
   ChartBpmTransformMode,
   ChartOrganizeAction,
   ChartOrganizeConfig,
+  InheritanceClearKind,
   ORGANIZE_COMMAND_GROUPS,
+  ORGANIZE_INHERITANCE_KIND_OPTIONS,
   ORGANIZE_NOTE_ATTR_OPTIONS,
   ORGANIZE_NOTE_CATEGORY_OPTIONS,
   ORGANIZE_NOTE_TARGET_OPTIONS,
@@ -600,6 +602,67 @@ export const ChartOrganizeSection: React.FC<ChartOrganizeSectionProps> = ({
             </span>
             <span className="preserve-check-label">清除注释</span>
           </label>
+
+          {/* Clear Inheritance ("清空继承") */}
+          <label
+            className="preserve-check"
+            title={'清除谱面中的 ~[...] 与简写继承标记；\n勾选后可选择清空全部继承或分别清除贴图、星星轨迹、Touch 偏移等指定类型。'}
+          >
+            <input
+              type="checkbox"
+              checked={organizeConfig.clearInheritance}
+              onChange={(e) => {
+                const next = e.target.checked;
+                playToggle(next);
+                onOrganizeChange({ clearInheritance: next });
+              }}
+            />
+            <span className="preserve-check-box" aria-hidden="true">
+              {organizeConfig.clearInheritance && <Check size={11} strokeWidth={3} />}
+            </span>
+            <span className="preserve-check-label">清空继承</span>
+          </label>
+
+          {organizeConfig.clearInheritance && (
+            <div className="aq-slide-subchecks">
+              <div className="quick-target-grid" role="group" aria-label="选择要清空的继承类型">
+                <button
+                  type="button"
+                  className={`quick-target-btn global-btn ${
+                    organizeConfig.clearInheritanceTypes.length === 0 ? 'active' : ''
+                  }`}
+                  aria-pressed={organizeConfig.clearInheritanceTypes.length === 0}
+                  onClick={() => {
+                    playTap();
+                    onOrganizeChange({ clearInheritanceTypes: [] });
+                  }}
+                >
+                  全部继承
+                </button>
+                {ORGANIZE_INHERITANCE_KIND_OPTIONS.map((opt) => {
+                  const active = organizeConfig.clearInheritanceTypes.includes(opt.id);
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      className={`quick-target-btn ${active ? 'active' : ''}`}
+                      aria-pressed={active}
+                      title={opt.hint}
+                      onClick={() => {
+                        playTap();
+                        const next: InheritanceClearKind[] = active
+                          ? organizeConfig.clearInheritanceTypes.filter((k) => k !== opt.id)
+                          : [...organizeConfig.clearInheritanceTypes, opt.id];
+                        onOrganizeChange({ clearInheritanceTypes: next });
+                      }}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {/* High-Division Approximation */}
           <div

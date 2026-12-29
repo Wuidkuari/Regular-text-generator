@@ -48,6 +48,23 @@ export type ChartOrganizeAction =
 
 export type ClearEffectScope = 'all' | 'selected';
 
+export type InheritanceClearKind =
+  | 'texture'
+  | 'slide_track'
+  | 'touch_offset'
+  | 'other';
+
+export const ORGANIZE_INHERITANCE_KIND_OPTIONS: ReadonlyArray<{
+  id: InheritanceClearKind;
+  label: string;
+  hint: string;
+}> = [
+  { id: 'texture', label: '贴图继承', hint: '清除 ~[文件] 形式的自定义贴图继承' },
+  { id: 'slide_track', label: '星星轨迹继承', hint: '清除 ~[1-5[4:1]] 等星星路径轨迹继承' },
+  { id: 'touch_offset', label: 'Touch 偏移继承', hint: '清除 A1~[0.5] / B2~[-1] 等非 C Touch 位置偏移继承' },
+  { id: 'other', label: '其他继承', hint: '清除 ~5d / 其他数值或简写轨道继承' },
+];
+
 export const ORGANIZE_NOTE_TARGET_OPTIONS: ReadonlyArray<{ id: string; label: string }> = [
   { id: 'global', label: '全局(无对象)' },
   { id: 'tap', label: 'tap' },
@@ -82,6 +99,10 @@ export interface ChartOrganizeConfig {
   moveDivToLineStart: boolean;
   /** In 'format_chart' mode: remove all line (`||...`) and block (`|*...*|`) comments */
   stripComments: boolean;
+  /** In 'format_chart' mode: clear `~[...]` / `~...` inheritance markers */
+  clearInheritance: boolean;
+  /** Empty = all inheritance kinds; non-empty = strip ONLY selected kinds */
+  clearInheritanceTypes: InheritanceClearKind[];
   /** In 'format_chart' mode: approximate subdivisions exceeding this value (0 = disabled) */
   maxApproxDiv: number;
   /** In 'format_chart' mode: BPM transform ('none' | 'double' | 'half' | 'custom') */
@@ -119,6 +140,8 @@ export function createDefaultChartOrganizeConfig(): ChartOrganizeConfig {
     removeNoteAttrs: [],
     moveDivToLineStart: true,
     stripComments: false,
+    clearInheritance: false,
+    clearInheritanceTypes: [],
     maxApproxDiv: 0,
     bpmTransformMode: 'none',
     bpmTargetValue: 120,
@@ -139,6 +162,7 @@ export function cloneChartOrganizeConfig(cfg: ChartOrganizeConfig): ChartOrganiz
     selectedNoteTargets: [...cfg.selectedNoteTargets],
     removeNoteCategories: [...cfg.removeNoteCategories],
     removeNoteAttrs: [...cfg.removeNoteAttrs],
+    clearInheritanceTypes: [...cfg.clearInheritanceTypes],
   };
 }
 
@@ -807,6 +831,21 @@ export function runChartOrganize(cfg: ChartOrganizeConfig): GenerationResult {
       parts.push('清除注释');
     }
 
+    if (cfg.clearInheritance) {
+      const inhRes = stripChartInheritance(formatted, cfg.clearInheritanceTypes);
+      formatted = inhRes.output;
+      const inhLabel =
+        cfg.clearInheritanceTypes.length === 0
+          ? '清空全部继承'
+          : `清空继承(${cfg.clearInheritanceTypes
+              .map(
+                (k) =>
+                  ORGANIZE_INHERITANCE_KIND_OPTIONS.find((o) => o.id === k)?.label ?? k
+              )
+              .join('+')})`;
+      parts.push(inhRes.removedCount > 0 ? `${inhLabel}·${inhRes.removedCount}处` : inhLabel);
+    }
+
     if (cfg.bpmTransformMode !== 'none') {
       // Reuse the preceding "过高分音近似至 ... 以下" cap directly (no redundant BPM max-div setting)
       const effectiveBpmMaxDiv =
@@ -921,6 +960,7 @@ export function describeOrganizeAction(cfg: ChartOrganizeConfig): string {
   }
   const parts: string[] = [];
   if (cfg.stripComments) parts.push('清除注释');
+  if (cfg.clearInheritance) parts.push('清空继承');
   if (cfg.bpmTransformMode === 'double') parts.push('BPM×2');
   else if (cfg.bpmTransformMode === 'half') parts.push('BPM÷2');
   else if (cfg.bpmTransformMode === 'custom') parts.push(`BPM→${cfg.bpmTargetValue}`);
@@ -928,6 +968,139 @@ export function describeOrganizeAction(cfg: ChartOrganizeConfig): string {
   if (cfg.wrapMode === 'items' && cfg.wrapEvery > 0) parts.push(`每${cfg.wrapEvery}槽`);
   else if (cfg.wrapMode === 'chars' && cfg.wrapChars > 0) parts.push(`每${cfg.wrapChars}字`);
   return parts.length > 0 ? `整理(${parts.join('·')})` : '整理谱面';
+}
+
+/**
+ * Classify a `~[inner]` inheritance block in MajdataViewAlpha:
+ * - `slide_track`: Slide trajectory inside brackets (e.g. `~[5d-1d[2:1]]`, `~[1-5[4:1]]`, `~[1^3[8:1]]`).
+ * - `touch_offset`: Numeric offset attached to a non-C Touch (`[ABDE][1-8]`, e.g. `A1~[0.5]`, `B2~[-1.2]`).
+ * - `texture`: File/skin name inheritance (e.g. `~[my_skin.png]`, `~[custom/tap]`).
+ * - `other`: Other numeric or non-touch bracket inheritance.
+ */
+function classifyBracketInheritance(
+  innerRaw: string,
+  precedingText: string
+): InheritanceClearKind {
+  const inner = innerRaw.trim();
+  // Slide trajectory inheritance: starts with ring key `[1-8]` (optional `d` and modifiers) + slide operator
+  if (/^[1-8]d?(?:[bxhf$!?@m]*)(?:pp|qq|[-^v<>pqszVw])/.test(inner)) {
+    return 'slide_track';
+  }
+  // Plain signed number inside `~[...]`
+  if (/^[+-]?\d+(?:\.\d+)?$/.test(inner)) {
+    // Check whether the immediately preceding note token is a non-C Touch `[ABDE][1-8]`
+    // (stripping any trailing modifiers like `f`, `h`, `m`, `b`, `[dur]`, or earlier `~[...]` on the same note)
+    const cleanPre = precedingText.replace(/~\[[^\]]*\]/g, '').trimEnd();
+    const lastDelim = Math.max(
+      cleanPre.lastIndexOf(','),
+      cleanPre.lastIndexOf('/'),
+      cleanPre.lastIndexOf('>'),
+      cleanPre.lastIndexOf('}'),
+      cleanPre.lastIndexOf(')'),
+      cleanPre.lastIndexOf('\n'),
+      cleanPre.lastIndexOf(' '),
+      cleanPre.lastIndexOf('\t')
+    );
+    const noteHead = cleanPre.slice(lastDelim + 1);
+    if (/^[ABDE][1-8](?:[fhmbe]|\[[^\]]*\])*$/.test(noteHead)) {
+      return 'touch_offset';
+    }
+    return 'other';
+  }
+  // Non-numeric, non-slide-path `~[...]` -> texture / file inheritance (`~[file.png]`, `~[skin]`)
+  return 'texture';
+}
+
+/**
+ * Strip selected `~[...]` and shorthand `~...` inheritance markers from a Simai/Alpha chart,
+ * leaving comments (`||...`, `|*...*|`) and `<CMD*...>` Alpha effect tags untouched.
+ */
+export function stripChartInheritance(
+  source: string,
+  selectedKinds: InheritanceClearKind[]
+): { output: string; removedCount: number } {
+  const matchAll = selectedKinds.length === 0;
+  const kindSet = new Set<InheritanceClearKind>(selectedKinds);
+  const shouldStrip = (k: InheritanceClearKind) => matchAll || kindSet.has(k);
+
+  let out = '';
+  let removedCount = 0;
+  let i = 0;
+  const len = source.length;
+
+  while (i < len) {
+    // Skip block comments `|*...*|`
+    if (source[i] === '|' && source[i + 1] === '*') {
+      const end = source.indexOf('*|', i + 2);
+      const stop = end === -1 ? len : end + 2;
+      out += source.slice(i, stop);
+      i = stop;
+      continue;
+    }
+    // Skip line comments `||...`
+    if (source[i] === '|' && source[i + 1] === '|') {
+      const nl = source.indexOf('\n', i + 2);
+      const stop = nl === -1 ? len : nl;
+      out += source.slice(i, stop);
+      i = stop;
+      continue;
+    }
+    // Skip Alpha effect tags `<CMD*...>`
+    if (source[i] === '<') {
+      const close = findKnownAlphaTagEnd(source, i);
+      if (close !== -1) {
+        out += source.slice(i, close + 1);
+        i = close + 1;
+        continue;
+      }
+    }
+    // Check inheritance marker `~`
+    if (source[i] === '~') {
+      if (i + 1 < len && source[i + 1] === '[') {
+        let depth = 0;
+        let close = -1;
+        for (let k = i + 1; k < len; k++) {
+          if (source[k] === '\n') break;
+          if (source[k] === '[') depth++;
+          else if (source[k] === ']') {
+            depth--;
+            if (depth === 0) {
+              close = k;
+              break;
+            }
+          }
+        }
+        if (close !== -1) {
+          const inner = source.slice(i + 2, close);
+          const kind = classifyBracketInheritance(inner, out);
+          if (shouldStrip(kind)) {
+            removedCount++;
+            i = close + 1;
+            continue;
+          }
+          out += source.slice(i, close + 1);
+          i = close + 1;
+          continue;
+        }
+      } else {
+        const rest = source.slice(i);
+        const shortM = rest.match(/^~(?:[ABDE][1-8]|C[12]?|[1-8]d?)(?:\([+-]?\d+(?:\.\d+)?\))?/);
+        if (shortM) {
+          if (shouldStrip('other')) {
+            removedCount++;
+            i += shortM[0].length;
+            continue;
+          }
+          out += shortM[0];
+          i += shortM[0].length;
+          continue;
+        }
+      }
+    }
+    out += source[i++];
+  }
+
+  return { output: out, removedCount };
 }
 
 /**

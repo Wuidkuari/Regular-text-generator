@@ -24,8 +24,14 @@ import {
   ArgPreAdvanceConfig,
   analyzeArgSourceMeta,
   createDefaultArgConvertConfig,
+  isZeroDurationExpr,
+  validateArgPreOpText,
 } from '../core/argConverter';
-import { AlphaIssue, analyzeAlphaOutput } from '../core/alphaSyntax';
+import {
+  AlphaIssue,
+  analyzeAlphaOutput,
+  tokenizeAlphaChart,
+} from '../core/alphaSyntax';
 import { CurveChannelConfig } from '../core/generator';
 import {
   computeQuickFormulaAlignOffset,
@@ -60,8 +66,8 @@ interface ArgConfigSectionProps {
 }
 
 const LEAD_DURATION_PRESETS = ['4:1', '2:1', '1:1', '2:3'];
-const PRE_DURATION_PRESETS = ['4:1', '2:1', '1:1', '2:3'];
-const POST_PRE_SV_PRESETS = [0, 0.5, 1, 2];
+const PRE_DURATION_PRESETS = ['0', '4:1', '2:1', '1:1'];
+const POST_PRE_SV_PRESETS = [0, 0.05, 0.5, 1];
 const GROUP_SLOT_PRESETS = [1, 2, 4, 8];
 const SAMPLE_DIV_PRESETS = [16, 32, 64, 128];
 const MAX_FUNC_DIV_PRESETS = [32, 64, 128, 256];
@@ -83,6 +89,8 @@ export const ArgConfigSection: React.FC<ArgConfigSectionProps> = ({
 }) => {
   const taRef = useRef<HTMLTextAreaElement>(null);
   const backdropRef = useRef<HTMLDivElement>(null);
+  const preOpTaRef = useRef<HTMLTextAreaElement>(null);
+  const preOpBackdropRef = useRef<HTMLDivElement>(null);
   const [editorHeight, setEditorHeight] = useState<number>(88);
   const [preEditorOpen, setPreEditorOpen] = useState<boolean>(false);
   const resizeDragRef = useRef<{ startY: number; startH: number } | null>(null);
@@ -96,6 +104,7 @@ export const ArgConfigSection: React.FC<ArgConfigSectionProps> = ({
   const formulaErr = formulaErrors[ARG_VAR_ID];
 
   const pre = argConfig.preAdvance;
+  const hasPreAdvance = !isZeroDurationExpr(pre.durationExpr);
   const preCh = pre.channel;
   const preEasing = EASING_MAP[preCh.easingId] ?? EASINGS[0];
   const isPrePosMode = pre.controlMode === 'note_position';
@@ -103,6 +112,57 @@ export const ArgConfigSection: React.FC<ArgConfigSectionProps> = ({
   const isPreDirectNativeEasing =
     !isPrePosMode && preUseSvFunc && pre.mode === 'curve' && !preCh.useBezierEdit;
   const preFormulaErr = formulaErrors[ARG_PRE_VAR_ID];
+
+  const preOpRawText =
+    argConfig.preOpMode === 'stream_start'
+      ? argConfig.preOpStartText
+      : argConfig.preOpBeforeText;
+
+  const preOpValidation = useMemo(
+    () =>
+      argConfig.preOpEnabled
+        ? validateArgPreOpText(argConfig.preOpMode, preOpRawText)
+        : { ok: true },
+    [argConfig.preOpEnabled, argConfig.preOpMode, preOpRawText]
+  );
+
+  const preOpBackdropNodes = useMemo(() => {
+    if (!preOpRawText) return null;
+    return tokenizeAlphaChart(preOpRawText).map((run, idx) => {
+      const slice = preOpRawText.slice(run.start, run.end);
+      return run.kind === 'plain' ? (
+        <React.Fragment key={idx}>{slice}</React.Fragment>
+      ) : (
+        <span key={idx} className={`alpha-syn-${run.kind}`}>
+          {slice}
+        </span>
+      );
+    });
+  }, [preOpRawText]);
+
+  const handlePreOpTextChange = useCallback(
+    (nextRaw: string) => {
+      const singleLine = nextRaw.replace(/[\r\n]+/g, '');
+      if (argConfig.preOpMode === 'stream_start') {
+        onArgChange({ preOpStartText: singleLine });
+      } else {
+        onArgChange({ preOpBeforeText: singleLine });
+      }
+    },
+    [argConfig.preOpMode, onArgChange]
+  );
+
+  const preOpAssist = useAlphaTextareaAssist({
+    enabled: argConfig.preOpEnabled,
+    value: preOpRawText,
+    onChange: handlePreOpTextChange,
+  });
+
+  const syncPreOpScroll = useCallback(() => {
+    if (!preOpTaRef.current || !preOpBackdropRef.current) return;
+    preOpBackdropRef.current.scrollLeft = preOpTaRef.current.scrollLeft;
+    preOpBackdropRef.current.scrollTop = preOpTaRef.current.scrollTop;
+  }, []);
 
   const sourceMeta = useMemo(
     () => analyzeArgSourceMeta(argConfig.sourceChart),
@@ -505,114 +565,215 @@ export const ArgConfigSection: React.FC<ArgConfigSectionProps> = ({
         </div>
       </div>
 
-      {/* Approach Mode: Unified Pack Decompression (default) vs Independent Staggered */}
+      {/* Pre-Advance Pre-Op ("预行进前操作") */}
       <div className="field-group">
         <div className="field-label-row">
-          <span className="field-label">行进模式</span>
-          <div className="mini-segment" role="tablist" aria-label="arg 变速行进模式">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={argConfig.approachMode !== 'independent'}
-              className={`mini-seg-btn seg-cyan ${
-                argConfig.approachMode !== 'independent' ? 'active' : ''
-              }`}
-              title="所有音符进入变速段前保持指定间距同步推进，进入变速段后依次解压展开"
-              onClick={() => {
-                if (argConfig.approachMode === 'independent') {
-                  playTap();
-                  onArgChange({ approachMode: 'unified_pack' });
-                }
+          <label
+            className="preserve-check"
+            title="开启后在每条拆分出的音符流（非主音符流）进入预行进之前插入效果指令或前置谱面段落"
+          >
+            <input
+              type="checkbox"
+              checked={argConfig.preOpEnabled}
+              onChange={(e) => {
+                const next = e.target.checked;
+                playToggle(next);
+                onArgChange({ preOpEnabled: next });
               }}
-            >
-              整体解压
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={argConfig.approachMode === 'independent'}
-              className={`mini-seg-btn seg-cyan ${
-                argConfig.approachMode === 'independent' ? 'active' : ''
-              }`}
-              title="各组音符在进入变速段前按原谱拍距分开独立行进"
-              onClick={() => {
-                if (argConfig.approachMode !== 'independent') {
-                  playTap();
-                  onActiveCurveTargetChange('main');
-                  onArgChange({ approachMode: 'independent' });
-                }
-              }}
-            >
-              独立推进
-            </button>
-          </div>
+            />
+            <span className="preserve-check-box" aria-hidden="true">
+              {argConfig.preOpEnabled && <Check size={11} strokeWidth={3} />}
+            </span>
+            <span className="preserve-check-label">预行进前操作</span>
+          </label>
+
+          {argConfig.preOpEnabled && (
+            <div className="mini-segment" role="tablist" aria-label="预行进前操作位置">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={argConfig.preOpMode === 'stream_start'}
+                className={`mini-seg-btn seg-cyan ${
+                  argConfig.preOpMode === 'stream_start' ? 'active' : ''
+                }`}
+                title="在每条非主音符流的 @{分音} 之后追加效果指令（不允许包含槽位或音符）"
+                onClick={() => {
+                  if (argConfig.preOpMode !== 'stream_start') {
+                    playTap();
+                    onArgChange({ preOpMode: 'stream_start' });
+                  }
+                }}
+              >
+                音符流开头
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={argConfig.preOpMode === 'before_stream'}
+                className={`mini-seg-btn seg-cyan ${
+                  argConfig.preOpMode === 'before_stream' ? 'active' : ''
+                }`}
+                title="在每条非主音符流的 @ 之后直接前置一段不带换行的谱面段落"
+                onClick={() => {
+                  if (argConfig.preOpMode !== 'before_stream') {
+                    playTap();
+                    onArgChange({ preOpMode: 'before_stream' });
+                  }
+                }}
+              >
+                音符流之前
+              </button>
+            </div>
+          )}
         </div>
+
+        {argConfig.preOpEnabled && (
+          <>
+            <div className="aq-source-editor-wrap arg-preop-editor-wrap">
+              <div
+                ref={preOpBackdropRef}
+                className="aq-source-textarea aq-source-backdrop arg-preop-input"
+                aria-hidden="true"
+              >
+                {preOpBackdropNodes}
+              </div>
+              <textarea
+                ref={preOpTaRef}
+                id="input-arg-preop"
+                rows={1}
+                className={`dark-input aq-source-textarea arg-preop-input has-highlight-backdrop ${
+                  !preOpValidation.ok ? 'input-error' : ''
+                }`}
+                value={preOpRawText}
+                placeholder={
+                  argConfig.preOpMode === 'stream_start'
+                    ? '例如：<ALPHA*0><ALPHAV*1>'
+                    : '例如：{1}<SV*9999>,'
+                }
+                spellCheck={false}
+                onChange={preOpAssist.handleChange}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey) {
+                    e.preventDefault();
+                    return;
+                  }
+                  preOpAssist.handleKeyDown(e);
+                }}
+                onFocus={preOpAssist.handleFocus}
+                onBlur={preOpAssist.handleBlur}
+                onClick={(e) => preOpAssist.refreshAssist(e.currentTarget)}
+                onKeyUp={(e) => preOpAssist.refreshAssist(e.currentTarget)}
+                onScroll={() => {
+                  syncPreOpScroll();
+                  preOpAssist.refreshAssist(preOpTaRef.current);
+                }}
+              />
+            </div>
+            {!preOpValidation.ok && preOpValidation.error ? (
+              <ExpandableDiagPill
+                variant="err"
+                icon={<AlertCircle size={12} />}
+                text={preOpValidation.error}
+              />
+            ) : preOpRawText.trim() ? (
+              <ExpandableDiagPill
+                variant="ok"
+                icon={<CheckCircle2 size={12} />}
+                text={
+                  argConfig.preOpMode === 'stream_start'
+                    ? '音符流开头效果指令通过'
+                    : '音符流前置段落语法通过'
+                }
+              />
+            ) : null}
+          </>
+        )}
       </div>
 
-      {argConfig.approachMode !== 'independent' && (
-        <>
-          {/* Pre-Advance ("预行进") Duration */}
-          <div className="field-group">
-            <div className="field-label-row">
-              <label className="field-label" htmlFor="input-arg-pre-dur">
-                预行进时长
-              </label>
-              <span className="meta-muted">全体音符流同时应用预行进变速</span>
-            </div>
-            <div className="divisions-row">
-              <input
-                id="input-arg-pre-dur"
-                type="text"
-                className={`dark-input ${!preDurRes.ok ? 'input-error' : ''}`}
-                value={pre.durationExpr}
-                placeholder="1:1、2:1 或秒数"
-                spellCheck={false}
-                autoComplete="off"
-                onChange={(e) => onArgPreChange({ durationExpr: e.target.value })}
-              />
-              <div className="preset-group" role="group">
-                {PRE_DURATION_PRESETS.map((preset) => {
-                  const isAct = pre.durationExpr.trim().replace(/：/g, ':') === preset;
-                  return (
-                    <button
-                      key={preset}
-                      type="button"
-                      className={`preset-btn preset-btn-sm ${isAct ? 'active' : ''}`}
-                      onClick={() => {
-                        playTap();
-                        onArgPreChange({ durationExpr: preset });
-                      }}
-                    >
-                      {preset}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-            {preDurRes.ok ? (
-              <div
-                className={
-                  !isPreDirectNativeEasing && preDurRes.inexact
-                    ? 'quick-duration-warn'
-                    : 'quick-duration-ok'
-                }
-              >
-                {!isPreDirectNativeEasing && preDurRes.inexact && <AlertTriangle size={12} />}
-                <span>
-                  {isPreDirectNativeEasing
-                    ? `预行进 ${pre.durationExpr.trim().replace(/：/g, ':')}（约 ${preDurRes.targetDurationSec.toFixed(2)}s · 结束 SV=${Number(argPreEndSv.toFixed(argConfig.precision))}）`
-                    : preUseSvFunc
-                    ? `预行进拟合 ${preDurRes.actualBeatLabel}（${preDurRes.actualDurationSec.toFixed(2)}s · 结束 SV=${Number(argPreEndSv.toFixed(argConfig.precision))}）`
-                    : `预行进采样 ${preDurRes.actualBeatLabel}（${preDurRes.actualDurationSec.toFixed(2)}s · ${preDurRes.svSlotCount} 槽）`}
-                </span>
-              </div>
-            ) : (
-              <div className="error-hint">{preDurRes.error}</div>
-            )}
+      {/* Pre-Advance ("预行进") Duration — 0 means pure independent staggered approach */}
+      <div className="field-group">
+        <div className="field-label-row">
+          <label className="field-label" htmlFor="input-arg-pre-dur">
+            预行进时长
+          </label>
+          <span className="meta-muted">填 0 即为各组独立推进</span>
+        </div>
+        <div className="divisions-row">
+          <input
+            id="input-arg-pre-dur"
+            type="text"
+            className={`dark-input ${hasPreAdvance && !preDurRes.ok ? 'input-error' : ''}`}
+            value={pre.durationExpr}
+            placeholder="0、4:1、2:1 或秒数"
+            spellCheck={false}
+            autoComplete="off"
+            onChange={(e) => {
+              const nextVal = e.target.value;
+              if (isZeroDurationExpr(nextVal) && activeCurveTarget === 'pre') {
+                onActiveCurveTargetChange('main');
+              }
+              onArgPreChange({ durationExpr: nextVal });
+            }}
+          />
+          <div className="preset-group" role="group">
+            {PRE_DURATION_PRESETS.map((preset) => {
+              const isAct =
+                preset === '0'
+                  ? !hasPreAdvance
+                  : pre.durationExpr.trim().replace(/：/g, ':') === preset;
+              return (
+                <button
+                  key={preset}
+                  type="button"
+                  className={`preset-btn preset-btn-sm ${isAct ? 'active' : ''}`}
+                  onClick={() => {
+                    playTap();
+                    if (preset === '0' && activeCurveTarget === 'pre') {
+                      onActiveCurveTargetChange('main');
+                    }
+                    onArgPreChange({ durationExpr: preset });
+                  }}
+                >
+                  {preset}
+                </button>
+              );
+            })}
           </div>
+        </div>
+        {!hasPreAdvance ? (
+          <div className="quick-duration-ok">
+            <span>预行进时长为 0 · 各组音符直接进入各自变速段（独立推进）</span>
+          </div>
+        ) : preDurRes.ok ? (
+          <div
+            className={
+              !isPreDirectNativeEasing && preDurRes.inexact
+                ? 'quick-duration-warn'
+                : 'quick-duration-ok'
+            }
+          >
+            {!isPreDirectNativeEasing && preDurRes.inexact && <AlertTriangle size={12} />}
+            <span>
+              {isPreDirectNativeEasing
+                ? `预行进 ${pre.durationExpr.trim().replace(/：/g, ':')}（约 ${preDurRes.targetDurationSec.toFixed(2)}s · 结束 SV=${Number(argPreEndSv.toFixed(argConfig.precision))}）`
+                : preUseSvFunc
+                ? `预行进拟合 ${preDurRes.actualBeatLabel}（${preDurRes.actualDurationSec.toFixed(2)}s · 结束 SV=${Number(argPreEndSv.toFixed(argConfig.precision))}）`
+                : `预行进采样 ${preDurRes.actualBeatLabel}（${preDurRes.actualDurationSec.toFixed(2)}s · ${preDurRes.svSlotCount} 槽）`}
+            </span>
+          </div>
+        ) : (
+          <div className="error-hint">{preDurRes.error}</div>
+        )}
+      </div>
 
+      {hasPreAdvance && (
+        <>
           {/* Collapsible Independent Pre-Advance SV Curve Editor */}
-          <div className="aq-more-settings">
+          <div
+            className={`aq-more-settings ${
+              activeCurveTarget === 'pre' ? 'arg-curve-active' : ''
+            }`}
+          >
             <button
               type="button"
               className={`aq-more-toggle ${preEditorOpen ? 'open' : ''}`}
@@ -1044,11 +1205,11 @@ export const ArgConfigSection: React.FC<ArgConfigSectionProps> = ({
             )}
           </div>
 
-          {/* Post-Pre Uniform Constant SV ("预行进段统一应用定值SV") */}
+          {/* Post-Pre Constant SV ("预行进结束后应用SV") */}
           <div className="field-group">
             <div className="field-label-row">
               <label className="field-label" htmlFor="input-arg-post-pre-sv">
-                预行进段统一应用定值SV
+                预行进结束后应用SV
               </label>
             </div>
             <div className="divisions-row">
@@ -1119,11 +1280,11 @@ export const ArgConfigSection: React.FC<ArgConfigSectionProps> = ({
         </>
       )}
 
-      {/* Lead-in Duration & Group Slot Count */}
+      {/* Main Arg Duration & Group Slot Count */}
       <div className="field-group">
         <div className="field-label-row">
           <label className="field-label" htmlFor="input-arg-lead">
-            提前变速时长
+            变速时长
           </label>
         </div>
         <div className="divisions-row">
@@ -1161,10 +1322,10 @@ export const ArgConfigSection: React.FC<ArgConfigSectionProps> = ({
             {!isDirectNativeEasing && leadDurRes.inexact && <AlertTriangle size={12} />}
             <span>
               {isDirectNativeEasing
-                ? `原生 SV 函数直出 · 提前 ${argConfig.leadDurationExpr.trim().replace(/：/g, ':')}（约 ${leadDurRes.targetDurationSec.toFixed(2)}s）`
+                ? `原生 SV 函数直出 · 时长 ${argConfig.leadDurationExpr.trim().replace(/：/g, ':')}（约 ${leadDurRes.targetDurationSec.toFixed(2)}s）`
                 : useSvFunc
-                ? `SV 函数拟合 · 提前 ${leadDurRes.actualBeatLabel}（${leadDurRes.actualDurationSec.toFixed(2)}s · 最高分音 ≤{${argConfig.maxFuncDiv}}）`
-                : `离散采样 · 提前 ${leadDurRes.actualBeatLabel}（${leadDurRes.actualDurationSec.toFixed(2)}s · ${leadDurRes.svSlotCount} 槽）`}
+                ? `SV 函数拟合 · 时长 ${leadDurRes.actualBeatLabel}（${leadDurRes.actualDurationSec.toFixed(2)}s · 最高分音 ≤{${argConfig.maxFuncDiv}}）`
+                : `离散采样 · 时长 ${leadDurRes.actualBeatLabel}（${leadDurRes.actualDurationSec.toFixed(2)}s · ${leadDurRes.svSlotCount} 槽）`}
             </span>
           </div>
         ) : (
@@ -1244,7 +1405,9 @@ export const ArgConfigSection: React.FC<ArgConfigSectionProps> = ({
 
       {/* SV Control Mode & Synthesis Mode — keep all 3 mode toggles pinned at the top */}
       <div
-        className="curve-config-section"
+        className={`curve-config-section ${
+          activeCurveTarget === 'main' ? 'arg-curve-active' : ''
+        }`}
         onMouseDown={() => {
           if (activeCurveTarget !== 'main') onActiveCurveTargetChange('main');
         }}

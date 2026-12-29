@@ -3460,8 +3460,19 @@ export function computeAlphaCharColors(text: string): AlphaSyntaxColorKind[] {
       let ls = i - 1;
       while (ls >= 0 && (text[ls] === ' ' || text[ls] === '\t')) ls--;
       if (ls < 0 || text[ls] === '\n' || text[ls] === '\r') {
-        markerSpans.push([i, i + 1]);
-        i += 1;
+        let markerEnd = i + 1;
+        // Match MajdataAlpha Edit: single-line `@` followed immediately by `{div}` colors both `@` and `{div}` as marker
+        let k = markerEnd;
+        while (k < len && (text[k] === ' ' || text[k] === '\t')) k++;
+        if (k < len && text[k] === '{') {
+          const closeBrace = text.indexOf('}', k + 1);
+          const nlIdx = text.indexOf('\n', k + 1);
+          if (closeBrace !== -1 && (nlIdx === -1 || closeBrace < nlIdx)) {
+            markerEnd = closeBrace + 1;
+          }
+        }
+        markerSpans.push([i, markerEnd]);
+        i = markerEnd;
         continue;
       }
     }

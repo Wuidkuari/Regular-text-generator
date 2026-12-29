@@ -67,6 +67,8 @@ export const APP_THEMES: ReadonlyArray<AppThemeMeta> = [
 ];
 
 const THEME_STORAGE_KEY = 'rtg:app-theme';
+const DEV_MODE_STORAGE_KEY = 'rtg:dev-mode-unlocked';
+const DEV_UI_SELECT_STORAGE_KEY = 'rtg:dev-ui-text-select';
 
 export function isValidAppThemeId(v: unknown): v is AppThemeId {
   return v === 'neon-dark' || v === 'neon-light' || v === 'alpha-dark' || v === 'alpha-light';
@@ -92,6 +94,47 @@ export function applyAppTheme(themeId: AppThemeId): void {
   root.style.colorScheme = isLight ? 'light' : 'dark';
   try {
     window.localStorage.setItem(THEME_STORAGE_KEY, themeId);
+  } catch {
+    // Ignore storage unavailability
+  }
+}
+
+export function loadSavedDevModeUnlocked(): boolean {
+  try {
+    return window.localStorage.getItem(DEV_MODE_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function saveDevModeUnlocked(unlocked: boolean): void {
+  try {
+    if (unlocked) window.localStorage.setItem(DEV_MODE_STORAGE_KEY, '1');
+    else window.localStorage.removeItem(DEV_MODE_STORAGE_KEY);
+  } catch {
+    // Ignore storage unavailability
+  }
+}
+
+export function loadSavedDevUiTextSelect(): boolean {
+  try {
+    return window.localStorage.getItem(DEV_UI_SELECT_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function applyDevUiTextSelect(enabled: boolean): void {
+  if (typeof document !== 'undefined') {
+    if (enabled) {
+      document.documentElement.setAttribute('data-dev-select', 'true');
+    } else {
+      document.documentElement.removeAttribute('data-dev-select');
+    }
+  }
+  try {
+    if (enabled) window.localStorage.setItem(DEV_UI_SELECT_STORAGE_KEY, '1');
+    else window.localStorage.removeItem(DEV_UI_SELECT_STORAGE_KEY);
   } catch {
     // Ignore storage unavailability
   }

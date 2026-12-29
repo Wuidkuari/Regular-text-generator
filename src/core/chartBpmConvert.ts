@@ -118,9 +118,43 @@ function parseSimpleDurSec(raw: string, bpm: number): number | null {
   return Number.isFinite(n) && n >= 0 ? n : null;
 }
 
+/** Strip balanced `~[...]` inheritance spans (including nested brackets like `~[5d-1d[2:1]]`) for token classification. */
+function stripBalancedInheritanceForBpm(tok: string): string {
+  let out = '';
+  let i = 0;
+  const len = tok.length;
+  while (i < len) {
+    if (tok[i] === '~' && tok[i + 1] === '[') {
+      let depth = 0;
+      let close = -1;
+      for (let k = i + 1; k < len; k++) {
+        if (tok[k] === '[') depth++;
+        else if (tok[k] === ']') {
+          depth--;
+          if (depth === 0) {
+            close = k;
+            break;
+          }
+        }
+      }
+      if (close !== -1) {
+        i = close + 1;
+        continue;
+      }
+    }
+    out += tok[i++];
+  }
+  return out;
+}
+
 /**
  * Rewrite Hold / TouchHold / NoiseZone / Slide `[...]` brackets inside a single note token
- * when BPM changes from `oldBpm` to `newBpm`.
+ * when BPM changes from `oldBpm` to `newBpm`, including all `#` and `##` forms:
+ * - `[den:num]`
+ * - `[#durSec]`
+ * - `[customBpm#den:num]` / `[customBpm#durSec]`
+ * - `[wait##dur]` where `wait` can be seconds, `#sec`, `den:num`, or `bpm#den:num`,
+ *   and `dur` can be `den:num`, seconds, `#sec`, `bpm#den:num`, or `bpm#sec`.
  */
 function rewriteNoteTokenForBpm(
   tok: string,
@@ -135,7 +169,7 @@ function rewriteNoteTokenForBpm(
   if ((!adjustDuration && !adjustSlideWait) || Math.abs(newBpm - oldBpm) < 1e-6) {
     return tok;
   }
-  const cleanCheck = tok.replace(/~\[[^\]]*\]/g, '');
+  const cleanCheck = stripBalancedInheritanceForBpm(tok);
   if (!cleanCheck || !cleanCheck.includes('[')) return tok;
 
   // 1. NoiseZone XA1[dur] or TouchHold A1h[dur]/C1h[dur]
@@ -149,17 +183,44 @@ function rewriteNoteTokenForBpm(
     ringM && ((ringM[2] ?? '') + (ringM[4] ?? '')).includes('h') && !hasSlidePath
   );
 
-  // Helper to replace non-`~[...]` brackets in `tok`
-  const mapDurationBrackets = (fn: (inner: string, bracketIndex: number) => string): string => {
+  // Helper to replace non-`~[...]` duration brackets in `tok` while skipping balanced `~[...]`
+  const mapDurationBrackets = (
+    fn: (inner: string, bracketIndex: number, startsNewBranch: boolean) => string
+  ): string => {
     let out = '';
     let i = 0;
     let bIdx = 0;
+    let sawStarSinceLastBracket = false;
     while (i < tok.length) {
-      if (tok[i] === '[' && tok[i - 1] !== '~') {
+      if (tok[i] === '~' && tok[i + 1] === '[') {
+        let depth = 0;
+        let close = -1;
+        for (let k = i + 1; k < tok.length; k++) {
+          if (tok[k] === '[') depth++;
+          else if (tok[k] === ']') {
+            depth--;
+            if (depth === 0) {
+              close = k;
+              break;
+            }
+          }
+        }
+        if (close !== -1) {
+          out += tok.slice(i, close + 1);
+          i = close + 1;
+          continue;
+        }
+      }
+      if (tok[i] === '*') {
+        sawStarSinceLastBracket = true;
+      }
+      if (tok[i] === '[') {
         const close = tok.indexOf(']', i + 1);
         if (close !== -1) {
           const inner = tok.slice(i + 1, close);
-          out += `[${fn(inner, bIdx++)}]`;
+          const isNewBranch = bIdx === 0 || sawStarSinceLastBracket;
+          out += `[${fn(inner, bIdx++, isNewBranch)}]`;
+          sawStarSinceLastBracket = false;
           i = close + 1;
           continue;
         }
@@ -173,8 +234,6 @@ function rewriteNoteTokenForBpm(
     if (!adjustDuration) return tok;
     return mapDurationBrackets((inner) => {
       const s = inner.trim();
-      // Already absolute seconds `#sec` or explicit custom `bpm#div:cnt` -> BPM-independent!
-      if (s.startsWith('#') || /^\d+(?:\.\d+)?#/.test(s)) return inner;
       const oldDurSec = parseSimpleDurSec(s, oldBpm);
       if (oldDurSec === null || oldDurSec <= 0) return inner;
       const newWhole = oldDurSec * (newBpm / 240);
@@ -186,78 +245,110 @@ function rewriteNoteTokenForBpm(
   }
 
   if (hasSlidePath) {
-    return mapDurationBrackets((inner, bIdx) => {
+    return mapDurationBrackets((inner, _bIdx, startsNewBranch) => {
       const s = inner.trim();
       if (!s) return inner;
 
-      // Split optional `wait##dur`
-      const dblIdx = s.indexOf('##');
-      const hasExplicitWait = dblIdx >= 0;
-      const waitPart = hasExplicitWait ? s.slice(0, dblIdx).trim() : '';
-      const durPart = hasExplicitWait ? s.slice(dblIdx + 2).trim() : s;
-
-      // Already custom-BPM `bpm#div:cnt` -> both wait and duration are pinned to that custom BPM!
-      const singleHashIdx = !hasExplicitWait ? s.indexOf('#') : -1;
-      if (singleHashIdx > 0) {
-        // Already explicit `customBpm#...`, unaffected by chart BPM change
-        return inner;
-      }
-
       const defaultOldWait = 60 / oldBpm;
       const defaultNewWait = 60 / newBpm;
-      const oldWaitSec = hasExplicitWait
-        ? Number(waitPart)
-        : defaultOldWait;
-      const oldDurSec = parseSimpleDurSec(durPart, oldBpm);
+
+      // Parse wait (in seconds) & travel duration (in seconds) across ALL Simai `#` and `##` syntaxes
+      const dblIdx = s.indexOf('##');
+      const hasDoubleHash = dblIdx >= 0;
+      const singleHashIdx = !hasDoubleHash ? s.indexOf('#') : -1;
+      const hasCustomBpmHash = !hasDoubleHash && singleHashIdx > 0;
+      const hasLeadingSecHash = !hasDoubleHash && singleHashIdx === 0;
+
+      let oldWaitSec: number;
+      let oldDurSec: number | null;
+      let rawDurRatioExpr: string | null = null;
+      let explicitWaitSecExpr: string | null = null;
+
+      if (hasDoubleHash) {
+        const waitPart = s.slice(0, dblIdx).trim();
+        const durPart = s.slice(dblIdx + 2).trim();
+        const parsedWait = parseSimpleDurSec(waitPart, oldBpm);
+        if (parsedWait === null || parsedWait < 0) return inner;
+        oldWaitSec = parsedWait;
+        explicitWaitSecExpr = /^\d+(?:\.\d+)?$/.test(waitPart)
+          ? waitPart
+          : formatNumClean(parsedWait, 4);
+        oldDurSec = parseSimpleDurSec(durPart, oldBpm);
+        if (/^\d+(?:\.\d+)?\s*:\s*\d+(?:\.\d+)?$/.test(durPart)) {
+          rawDurRatioExpr = durPart.replace(/\s+/g, '');
+        }
+      } else if (hasCustomBpmHash) {
+        const customBpm = Number(s.slice(0, singleHashIdx).trim());
+        const durPart = s.slice(singleHashIdx + 1).trim();
+        if (!Number.isFinite(customBpm) || customBpm <= 0) return inner;
+        oldWaitSec = 60 / customBpm;
+        oldDurSec = parseSimpleDurSec(durPart, customBpm);
+        if (/^\d+(?:\.\d+)?\s*:\s*\d+(?:\.\d+)?$/.test(durPart)) {
+          rawDurRatioExpr = durPart.replace(/\s+/g, '');
+        }
+      } else if (hasLeadingSecHash) {
+        oldWaitSec = defaultOldWait;
+        oldDurSec = parseSimpleDurSec(s, oldBpm);
+      } else {
+        oldWaitSec = defaultOldWait;
+        oldDurSec = parseSimpleDurSec(s, oldBpm);
+        if (/^\d+(?:\.\d+)?\s*:\s*\d+(?:\.\d+)?$/.test(s)) {
+          rawDurRatioExpr = s.replace(/\s+/g, '');
+        }
+      }
+
       if (oldDurSec === null || oldDurSec <= 0 || !Number.isFinite(oldWaitSec)) {
         return inner;
       }
 
-      const isChainFirst = bIdx === 0;
-      const wantWaitAdjust = adjustSlideWait && isChainFirst;
+      const wantWaitAdjust = adjustSlideWait && startsNewBranch;
       const wantDurAdjust = adjustDuration;
-
       if (!wantWaitAdjust && !wantDurAdjust) return inner;
+
+      const waitMatchesNewBeat = Math.abs(oldWaitSec - defaultNewWait) <= 0.0005;
+      const newWhole = oldDurSec * (newBpm / 240);
+      const ratio = findCleanWholeRatio(newWhole, newBpm, maxDiv, 0.08);
 
       // Case A: Both wait AND duration adjusted (default)
       if (wantWaitAdjust && wantDurAdjust) {
-        // If already `waitSec##durSec` (plain numeric seconds), completely BPM-independent!
-        if (hasExplicitWait && /^\d+(?:\.\d+)?$/.test(durPart)) {
-          return inner;
-        }
         counters.durCount++;
         counters.waitCount++;
-        const newWhole = oldDurSec * (newBpm / 240);
-        const ratio = findCleanWholeRatio(newWhole, newBpm, maxDiv, 0.08);
-        // For BPM x2 / /2: prefer clean `waitSec##den:num` (NO `bpm#ratio`) whenever duration converts cleanly within maxDiv!
-        if ((mode === 'double' || mode === 'half') && ratio) {
-          const waitStr = hasExplicitWait ? waitPart : formatNumClean(oldWaitSec, 4);
+        // If original wait now matches exactly 1 beat of newBpm, drop `wait##` completely!
+        if (waitMatchesNewBeat) {
+          if (ratio) return `${ratio.den}:${ratio.num}`;
+          return `#${formatNumClean(oldDurSec, 4)}`;
+        }
+        // Wait differs from 1 beat of newBpm
+        const waitStr = explicitWaitSecExpr ?? formatNumClean(oldWaitSec, 4);
+        if (ratio && (mode === 'double' || mode === 'half' || hasDoubleHash || hasCustomBpmHash || hasLeadingSecHash)) {
           return `${waitStr}##${ratio.den}:${ratio.num}`;
         }
-        // Fallback (`custom` arbitrary BPM or ratio exceeding maxDiv): use `oldBpm#ratio` or `waitSec##durSec`
-        if (!hasExplicitWait && /^\d+(?:\.\d+)?\s*:\s*\d+(?:\.\d+)?$/.test(durPart)) {
-          return `${formatNumClean(oldBpm, 3)}#${durPart.replace(/\s+/g, '')}`;
+        if (!hasDoubleHash && !hasCustomBpmHash && !hasLeadingSecHash && rawDurRatioExpr) {
+          return `${formatNumClean(oldBpm, 3)}#${rawDurRatioExpr}`;
         }
-        return `${formatNumClean(oldWaitSec, 4)}##${formatNumClean(oldDurSec, 4)}`;
+        return `${waitStr}##${formatNumClean(oldDurSec, 4)}`;
       }
 
       // Case B: Adjust ONLY Slide start wait (keep duration ratio evaluated at newBpm)
       if (wantWaitAdjust && !wantDurAdjust) {
-        if (hasExplicitWait) return inner; // wait is already explicit seconds
         counters.waitCount++;
-        return `${formatNumClean(oldWaitSec, 4)}##${durPart.replace(/\s+/g, '')}`;
+        const durKeep = rawDurRatioExpr ?? formatNumClean(oldDurSec, 4);
+        if (waitMatchesNewBeat) {
+          return rawDurRatioExpr ? rawDurRatioExpr : `#${formatNumClean(oldDurSec, 4)}`;
+        }
+        const waitStr = explicitWaitSecExpr ?? formatNumClean(oldWaitSec, 4);
+        return `${waitStr}##${durKeep}`;
       }
 
-      // Case C: Adjust ONLY Slide duration (keep newBpm default wait)
+      // Case C: Adjust ONLY Slide duration (keep newBpm default wait or existing explicit wait)
       counters.durCount++;
-      const newWhole = oldDurSec * (newBpm / 240);
-      const ratio = findCleanWholeRatio(newWhole, newBpm, maxDiv, 0.08);
-      if (hasExplicitWait) {
-        if (ratio) return `${waitPart}##${ratio.den}:${ratio.num}`;
-        return `${waitPart}##${formatNumClean(oldDurSec, 4)}`;
+      if (hasDoubleHash) {
+        const waitStr = explicitWaitSecExpr ?? formatNumClean(oldWaitSec, 4);
+        if (ratio) return `${waitStr}##${ratio.den}:${ratio.num}`;
+        return `${waitStr}##${formatNumClean(oldDurSec, 4)}`;
       }
       if (ratio) return `${ratio.den}:${ratio.num}`;
-      return `${formatNumClean(defaultNewWait, 4)}##${formatNumClean(oldDurSec, 4)}`;
+      return `#${formatNumClean(oldDurSec, 4)}`;
     });
   }
 

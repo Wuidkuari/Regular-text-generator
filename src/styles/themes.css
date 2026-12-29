@@ -8,10 +8,13 @@
    ========================================================================= */
 
 .app-top-corner-bar {
-  display: flex;
+  position: fixed;
+  top: 12px;
+  left: 12px;
+  z-index: 9000;
+  display: inline-flex;
   align-items: center;
-  justify-content: flex-start;
-  margin-bottom: 10px;
+  margin: 0;
 }
 
 .app-settings-trigger {
@@ -27,7 +30,23 @@
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.24);
   transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease, transform 0.14s ease;
+}
+
+@media (max-width: 1580px) {
+  .app-top-corner-bar {
+    top: 10px;
+    left: 10px;
+  }
+  .app-settings-trigger {
+    width: 30px;
+    padding: 0;
+    justify-content: center;
+  }
+  .app-settings-label {
+    display: none;
+  }
 }
 
 .app-settings-trigger:hover,
@@ -188,6 +207,90 @@
   margin-top: 2px;
   padding-top: 8px;
   border-top: 1px solid var(--border-card);
+}
+
+/* Active curve highlight border for Arg Pre-Advance vs Main SV editor */
+.aq-more-settings.arg-curve-active,
+.curve-config-section.arg-curve-active {
+  border-color: var(--cyan-border) !important;
+  box-shadow: 0 0 0 1px var(--cyan-border), 0 0 14px var(--cyan-soft);
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+:root[data-theme='alpha-dark'] .aq-more-settings.arg-curve-active,
+:root[data-theme='alpha-dark'] .curve-config-section.arg-curve-active,
+:root[data-theme='alpha-light'] .aq-more-settings.arg-curve-active,
+:root[data-theme='alpha-light'] .curve-config-section.arg-curve-active {
+  border-color: var(--border-focus) !important;
+  box-shadow: 0 0 0 1px var(--border-focus);
+}
+
+.curve-title-context {
+  font-size: 0.84em;
+  font-weight: 600;
+  color: var(--cyan);
+}
+
+/* Single-line Alpha-highlighted Pre-Op editor in Arg mode */
+.arg-preop-editor-wrap {
+  height: 36px;
+  min-height: 36px;
+  overflow: hidden;
+}
+
+.arg-preop-input {
+  min-height: 34px !important;
+  height: 34px !important;
+  padding: 7px 10px !important;
+  line-height: 1.35 !important;
+  white-space: pre !important;
+  overflow-x: auto !important;
+  overflow-y: hidden !important;
+  resize: none !important;
+}
+
+/* Hidden Developer Options section inside Settings popover */
+.settings-dev-section {
+  padding-top: 10px;
+  border-top: 1px dashed var(--border-input);
+}
+
+.settings-dev-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.settings-dev-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--cyan);
+}
+
+.settings-dev-hide-btn {
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--border-input);
+  background: var(--bg-well);
+  color: var(--text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.settings-dev-hide-btn:hover {
+  background: var(--bg-well-hover);
+  border-color: var(--cyan-border);
+  color: var(--text-primary);
+}
+
+/* Developer Option: Unlock selectable UI text across the entire page */
+:root[data-dev-select='true'],
+:root[data-dev-select='true'] * {
+  user-select: text !important;
+  -webkit-user-select: text !important;
 }
 
 /* =========================================================================

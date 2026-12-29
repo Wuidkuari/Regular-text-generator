@@ -173,6 +173,8 @@ interface CompactOrganizeDelta {
   ra?: string[];
   md?: 0;
   stc?: 1;
+  ci?: 1;
+  cit?: string[];
   ad?: number;
   bm?: 'double' | 'half' | 'custom';
   bt?: number;
@@ -270,6 +272,10 @@ interface CompactArgDelta {
   pa?: CompactArgPreDelta;
   sy?: 0;
   pp?: number;
+  poe?: 1;
+  pom?: 1;
+  pos?: string;
+  pob?: string;
   cm?: 1;
   sm?: 1;
   sd?: number;
@@ -730,6 +736,8 @@ function encodeOrganizeDelta(org: ChartOrganizeConfig): CompactOrganizeDelta | u
   if (org.removeNoteAttrs.length > 0) d.ra = [...org.removeNoteAttrs];
   if (!org.moveDivToLineStart) d.md = 0;
   if (org.stripComments) d.stc = 1;
+  if (org.clearInheritance) d.ci = 1;
+  if (org.clearInheritanceTypes.length > 0) d.cit = [...org.clearInheritanceTypes];
   if (org.maxApproxDiv > 0) d.ad = Math.round(org.maxApproxDiv);
   if (org.bpmTransformMode !== 'none') d.bm = org.bpmTransformMode;
   if (org.bpmTransformMode === 'custom' && Math.abs(org.bpmTargetValue - def.bpmTargetValue) > 1e-6) {
@@ -774,6 +782,10 @@ function decodeOrganizeDelta(raw: unknown): ChartOrganizeConfig {
       : [],
     moveDivToLineStart: d.md !== 0,
     stripComments: d.stc === 1,
+    clearInheritance: d.ci === 1,
+    clearInheritanceTypes: Array.isArray(d.cit)
+      ? (d.cit.filter((x): x is string => typeof x === 'string') as ChartOrganizeConfig['clearInheritanceTypes'])
+      : [],
     maxApproxDiv:
       typeof d.ad === 'number' && Number.isFinite(d.ad) ? Math.max(0, Math.round(d.ad)) : 0,
     bpmTransformMode:
@@ -1064,7 +1076,6 @@ function encodeArgDelta(arg?: ArgConvertConfig): CompactArgDelta | undefined {
   }
   const tgMask = encodeArgTargetsMask(arg.targets);
   if (tgMask !== 0) d.tg = tgMask;
-  if (arg.approachMode === 'independent') d.am = 1;
   const pa = arg.preAdvance;
   const defPa = def.preAdvance;
   const paDelta: CompactArgPreDelta = {};
@@ -1085,6 +1096,10 @@ function encodeArgDelta(arg?: ArgConvertConfig): CompactArgDelta | undefined {
   if (Object.keys(paDelta).length > 0) d.pa = paDelta;
   if (!arg.syncPostPreSvWithPreEnd) d.sy = 0;
   if (Math.abs(arg.postPreSvValue - def.postPreSvValue) > 1e-6) d.pp = round4(arg.postPreSvValue);
+  if (arg.preOpEnabled) d.poe = 1;
+  if (arg.preOpMode === 'before_stream') d.pom = 1;
+  if (arg.preOpStartText !== def.preOpStartText) d.pos = arg.preOpStartText;
+  if (arg.preOpBeforeText !== def.preOpBeforeText) d.pob = arg.preOpBeforeText;
   if (arg.controlMode === 'note_position') d.cm = 1;
   if (arg.svSynthesisMode === 'sampled') d.sm = 1;
   if (Math.round(arg.sampleDiv) !== def.sampleDiv) d.sd = Math.round(arg.sampleDiv);
@@ -1127,12 +1142,13 @@ function decodeArgDelta(raw: unknown): ArgConvertConfig {
         ? Math.max(1, Math.min(256, Math.round(d.gs)))
         : base.groupSlotCount,
     targets: typeof d.tg === 'number' ? decodeArgTargetsMask(d.tg) : base.targets,
-    approachMode: d.am === 1 ? 'independent' : 'unified_pack',
     preAdvance: d.pa
       ? {
           durationExpr:
-            typeof d.pa.du === 'string' && d.pa.du.trim()
+            typeof d.pa.du === 'string'
               ? d.pa.du
+              : d.am === 1
+              ? '0'
               : base.preAdvance.durationExpr,
           controlMode: d.pa.cm === 1 ? 'note_position' : 'sv_direct',
           svSynthesisMode: d.pa.sm === 1 ? 'sampled' : 'sv_func',
@@ -1158,10 +1174,16 @@ function decodeArgDelta(raw: unknown): ArgConvertConfig {
           formula: typeof d.pa.f === 'string' ? d.pa.f : base.preAdvance.formula,
           alignFormulaEndToDestroy: d.pa.ae !== 0,
         }
+      : d.am === 1
+      ? { ...base.preAdvance, durationExpr: '0' }
       : base.preAdvance,
     syncPostPreSvWithPreEnd: d.sy !== 0,
     postPreSvValue:
       typeof d.pp === 'number' && Number.isFinite(d.pp) ? d.pp : base.postPreSvValue,
+    preOpEnabled: d.poe === 1,
+    preOpMode: d.pom === 1 ? 'before_stream' : 'stream_start',
+    preOpStartText: typeof d.pos === 'string' ? d.pos : base.preOpStartText,
+    preOpBeforeText: typeof d.pob === 'string' ? d.pob : base.preOpBeforeText,
     controlMode: d.cm === 1 ? 'note_position' : 'sv_direct',
     svSynthesisMode: d.sm === 1 ? 'sampled' : 'sv_func',
     sampleDiv:

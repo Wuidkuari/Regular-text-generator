@@ -55,7 +55,7 @@ export const ARG_PRE_VAR_ID = 'arg_pre_val';
 
 export type ArgControlMode = 'sv_direct' | 'note_position';
 export type ArgSvSynthesisMode = 'sv_func' | 'sampled';
-export type ArgApproachMode = 'unified_pack' | 'independent';
+export type ArgPreOpMode = 'stream_start' | 'before_stream';
 export type ArgNoteTarget =
   | 'tap'
   | 'hold'
@@ -101,10 +101,74 @@ export interface ArgPreAdvanceConfig {
   alignFormulaEndToDestroy: boolean;
 }
 
+export function isZeroDurationExpr(expr: string): boolean {
+  const s = expr.trim().replace(/：/g, ':');
+  if (!s) return true;
+  if (/^0+(?:\.0+)?$/.test(s)) return true;
+  const beatM = s.match(/^([0-9]*\.?[0-9]+)\s*:\s*([0-9]*\.?[0-9]+)$/);
+  if (beatM) {
+    return Number(beatM[2]) === 0;
+  }
+  return false;
+}
+
+export interface ArgPreOpValidation {
+  ok: boolean;
+  error?: string;
+}
+
+/** Validate the "预行进前操作" input according to its selected mode. */
+export function validateArgPreOpText(
+  mode: ArgPreOpMode,
+  rawText: string
+): ArgPreOpValidation {
+  const text = rawText.trim();
+  if (!text) return { ok: true };
+  if (/[\r\n]/.test(rawText)) {
+    return { ok: false, error: '不支持换行符，请保持单行输入' };
+  }
+  if (mode === 'stream_start') {
+    // Strictly allow ONLY valid `<CMD*...>` Alpha effect tags + whitespace (no commas, {div}, (bpm), notes)
+    let i = 0;
+    const len = text.length;
+    while (i < len) {
+      if (/\s/.test(text[i])) {
+        i++;
+        continue;
+      }
+      if (text[i] === '<') {
+        const close = findKnownAlphaTagEnd(text, i);
+        if (close !== -1) {
+          i = close + 1;
+          continue;
+        }
+      }
+      return {
+        ok: false,
+        error: '“音符流开头”仅允许填写效果指令（如 <ALPHA*0><ALPHAV*1>），不允许包含槽位或音符',
+      };
+    }
+    const rep = analyzeAlphaOutput(`${text},`);
+    const firstErr = rep.issues.find((x) => x.severity === 'error');
+    if (firstErr) {
+      return { ok: false, error: `效果指令语法错误：${firstErr.message}` };
+    }
+    return { ok: true };
+  }
+
+  // `before_stream`: arbitrary single-line Simai/Alpha chart segment (no newlines)
+  const rep = analyzeAlphaOutput(text);
+  const firstErr = rep.issues.find((x) => x.severity === 'error');
+  if (firstErr) {
+    return { ok: false, error: `谱面段落语法错误：${firstErr.message}` };
+  }
+  return { ok: true };
+}
+
 export function createDefaultArgPreAdvanceConfig(): ArgPreAdvanceConfig {
-  const linear = EASING_MAP['linear'] ?? EASINGS[0];
+  const expoOut = EASING_MAP['expoOut'] ?? EASINGS[0];
   return {
-    durationExpr: '1:1',
+    durationExpr: '4:1',
     controlMode: 'sv_direct',
     svSynthesisMode: 'sv_func',
     sampleDiv: 64,
@@ -114,14 +178,14 @@ export function createDefaultArgPreAdvanceConfig(): ArgPreAdvanceConfig {
     invertYAxis: false,
     mode: 'curve',
     channel: {
-      easingId: linear.id,
+      easingId: expoOut.id,
       power: 2,
-      leftValue: 1,
-      rightValue: 1,
+      leftValue: 5,
+      rightValue: 0.05,
       useBezierEdit: false,
-      bezierAnchors: createAnchorsFromEasing(linear, 2),
+      bezierAnchors: createAnchorsFromEasing(expoOut, 2),
     },
-    formula: '1',
+    formula: '0.05',
     alignFormulaEndToDestroy: true,
   };
 }
@@ -179,14 +243,20 @@ export interface ArgConvertConfig {
   groupSlotCount: number;
   /** Empty = all notes; non-empty = migrate only matching note types (others remain in main) */
   targets: ArgNoteTarget[];
-  /** 'unified_pack' = all streams share a pre-advance SV then wait at uniform SV before their own Arg SV; 'independent' = staggered */
-  approachMode: ArgApproachMode;
-  /** Independent Pre-Advance ("预行进") duration & SV curve settings for `unified_pack` mode */
+  /** Independent Pre-Advance ("预行进") duration & SV curve settings (duration 0 = independent staggered approach) */
   preAdvance: ArgPreAdvanceConfig;
-  /** When true, post-pre constant SV automatically tracks the real-time ending SV of `preAdvance` */
+  /** When true, no extra constant SV tag is emitted after pre-advance (holds pre-advance's ending SV automatically) */
   syncPostPreSvWithPreEnd: boolean;
-  /** Uniform constant SV applied at the end of pre-advance while waiting for each stream's own Arg SV */
+  /** Constant SV applied at the end of pre-advance while waiting for each stream's own Arg SV (only when syncPostPreSvWithPreEnd is false) */
   postPreSvValue: number;
+  /** Optional operation before pre-advance on every split note stream */
+  preOpEnabled: boolean;
+  /** 'stream_start' = inject effect tags after @{div}; 'before_stream' = prepend single-line chart segment after @ */
+  preOpMode: ArgPreOpMode;
+  /** Effect tags injected at stream start when preOpMode === 'stream_start' */
+  preOpStartText: string;
+  /** Single-line chart segment prepended before stream when preOpMode === 'before_stream' */
+  preOpBeforeText: string;
   /** 'sv_direct' = directly author SV curve/formula; 'note_position' = author radial position r(t) */
   controlMode: ArgControlMode;
   /** 'sv_func' = native MajdataAlpha <SV*(...)> functions; 'sampled' = discrete {sampleDiv} slots */
@@ -220,13 +290,16 @@ export function createDefaultArgConvertConfig(): ArgConvertConfig {
     sourceChart: DEFAULT_ARGHENA_CHART,
     fallbackBpm: 185,
     fallbackDiv: 16,
-    leadDurationExpr: '1:1',
+    leadDurationExpr: '4:1',
     groupSlotCount: 1,
     targets: [],
-    approachMode: 'unified_pack',
     preAdvance: createDefaultArgPreAdvanceConfig(),
     syncPostPreSvWithPreEnd: true,
-    postPreSvValue: 1,
+    postPreSvValue: 0.05,
+    preOpEnabled: false,
+    preOpMode: 'stream_start',
+    preOpStartText: '<ALPHA*0><ALPHAV*1>',
+    preOpBeforeText: '{1}<SV*9999>,',
     controlMode: 'sv_direct',
     svSynthesisMode: 'sv_func',
     sampleDiv: 64,
@@ -238,8 +311,8 @@ export function createDefaultArgConvertConfig(): ArgConvertConfig {
     channel: {
       easingId: expoIn.id,
       power: 2,
-      leftValue: 0,
-      rightValue: 1,
+      leftValue: 0.05,
+      rightValue: 4,
       useBezierEdit: false,
       bezierAnchors: createAnchorsFromEasing(expoIn, 2),
     },
@@ -280,9 +353,12 @@ export function areArgConvertConfigsEqualIgnoringSeed(
     a.fallbackDiv !== b.fallbackDiv ||
     a.leadDurationExpr !== b.leadDurationExpr ||
     a.groupSlotCount !== b.groupSlotCount ||
-    a.approachMode !== b.approachMode ||
     a.syncPostPreSvWithPreEnd !== b.syncPostPreSvWithPreEnd ||
     Math.abs(a.postPreSvValue - b.postPreSvValue) > 1e-6 ||
+    a.preOpEnabled !== b.preOpEnabled ||
+    a.preOpMode !== b.preOpMode ||
+    a.preOpStartText !== b.preOpStartText ||
+    a.preOpBeforeText !== b.preOpBeforeText ||
     a.controlMode !== b.controlMode ||
     a.svSynthesisMode !== b.svSynthesisMode ||
     a.sampleDiv !== b.sampleDiv ||
@@ -1882,6 +1958,63 @@ function synthesizeArgSvStage(params: {
   };
 }
 
+/** Parse exact rational whole-note duration and trailing `{div}` of a single-line chart prefix (for `before_stream`). */
+function parseBeforeStreamPrefix(
+  rawText: string,
+  bpm: number,
+  fallbackDiv: number
+): { durRat: Rat; endDiv: number | null; endsWithComma: boolean; text: string } {
+  const text = rawText.trim();
+  if (!text) return { durRat: rat(0, 1), endDiv: null, endsWithComma: true, text: '' };
+  let curDiv = Math.max(1, Math.round(fallbackDiv) || 16);
+  let lastExplicitDiv: number | null = null;
+  let fixedSec: number | null = null;
+  let totalDur = rat(0, 1);
+  let lastCommaIdx = -1;
+
+  let i = 0;
+  const len = text.length;
+  while (i < len) {
+    const ch = text[i];
+    if (ch === '<') {
+      const close = findKnownAlphaTagEnd(text, i);
+      if (close !== -1) {
+        i = close + 1;
+        continue;
+      }
+    }
+    if (ch === '{') {
+      const close = text.indexOf('}', i + 1);
+      if (close !== -1) {
+        const inner = text.slice(i + 1, close).trim();
+        if (inner.startsWith('#')) {
+          const sec = Number(inner.slice(1).trim());
+          if (Number.isFinite(sec) && sec > 0) fixedSec = sec;
+        } else {
+          const v = Number(inner);
+          if (Number.isFinite(v) && v > 0) {
+            curDiv = Math.max(1, Math.round(v));
+            lastExplicitDiv = curDiv;
+            fixedSec = null;
+          }
+        }
+        i = close + 1;
+        continue;
+      }
+    }
+    if (ch === ',') {
+      lastCommaIdx = i;
+      const step =
+        fixedSec !== null ? decimalToRat((fixedSec * bpm) / 240, 4096) : rat(1, curDiv);
+      totalDur = ratAdd(totalDur, step);
+    }
+    i++;
+  }
+
+  const endsWithComma = lastCommaIdx === len - 1;
+  return { durRat: totalDur, endDiv: lastExplicitDiv, endsWithComma, text };
+}
+
 export function generateArgConvertResult(
   cfg: ArgConvertConfig,
   baseRingSpeed = 7.5
@@ -1924,7 +2057,32 @@ export function generateArgConvertResult(
   const bpm = Math.max(1, parsed.initialBpm);
   const groupSlotCount = Math.max(1, Math.round(Number(cfg.groupSlotCount) || 1));
   const isPosMode = cfg.controlMode === 'note_position';
-  const isUnifiedPack = cfg.approachMode !== 'independent';
+  const hasPreAdvance = !isZeroDurationExpr(cfg.preAdvance.durationExpr);
+
+  // 0. Validate optional Pre-Op ("预行进前操作")
+  let preOpStartTags = '';
+  let preOpBeforePrefix: { durRat: Rat; endDiv: number | null; endsWithComma: boolean; text: string } = {
+    durRat: rat(0, 1),
+    endDiv: null,
+    endsWithComma: true,
+    text: '',
+  };
+  if (cfg.preOpEnabled) {
+    const rawPreOp = cfg.preOpMode === 'stream_start' ? cfg.preOpStartText : cfg.preOpBeforeText;
+    const preOpCheck = validateArgPreOpText(cfg.preOpMode, rawPreOp);
+    if (!preOpCheck.ok) {
+      return makeError(`预行进前操作错误：${preOpCheck.error}`);
+    }
+    if (cfg.preOpMode === 'stream_start') {
+      preOpStartTags = rawPreOp.trim().replace(/\s+/g, '');
+    } else {
+      preOpBeforePrefix = parseBeforeStreamPrefix(
+        rawPreOp,
+        bpm,
+        parsed.slots[0]?.div ?? cfg.fallbackDiv
+      );
+    }
+  }
 
   // 1. Synthesize Main Arg SV stage
   const mainStage = synthesizeArgSvStage({
@@ -1946,16 +2104,16 @@ export function generateArgConvertResult(
     precision,
     randomSeed: cfg.randomSeed,
     varId: ARG_VAR_ID,
-    stageLabel: '提前变速',
+    stageLabel: '变速',
   });
   if (!mainStage.ok) {
     if (mainStage.formulaError) formulaErrors[ARG_VAR_ID] = mainStage.formulaError;
     return makeError(mainStage.error);
   }
 
-  // 2. Synthesize Pre-Advance ("预行进") SV stage when in `unified_pack` mode
+  // 2. Synthesize Pre-Advance ("预行进") SV stage when duration > 0
   let preStage: SynthesizedArgSvStage | null = null;
-  if (isUnifiedPack) {
+  if (hasPreAdvance) {
     const res = synthesizeArgSvStage({
       stage: cfg.preAdvance,
       bpm,
@@ -1974,7 +2132,11 @@ export function generateArgConvertResult(
 
   const leadRat = mainStage.durRat;
   const preRat = preStage ? preStage.durRat : rat(0, 1);
-  const totalShiftRat = ratAdd(preRat, leadRat);
+  const preOpRat = preOpBeforePrefix.durRat;
+  // Relative shift INSIDE the post-preOp body is `preRat + leadRat`;
+  // Absolute output shift (for separator & live `*V` sync) is `preOpRat + preRat + leadRat`.
+  const bodyShiftRat = ratAdd(preRat, leadRat);
+  const totalShiftRat = ratAdd(preOpRat, bodyShiftRat);
   const effectivePostPreSv = preStage
     ? cfg.syncPostPreSvWithPreEnd
       ? preStage.endSvValue
@@ -1992,12 +2154,12 @@ export function generateArgConvertResult(
   const totalUnmigratedNotes = slotPartitions.reduce((acc, p) => acc + p.remaining.length, 0);
 
   // 4. Separate STATIC note-category effects (bound at note creation) from LIVE `*V` note-category
-  //    effects (`ALPHAV`, `COLORV`, `SIZEV`, `ANGLEV`), which fire at the EXACT same absolute
-  //    output timestamp `T_ev = P + L + p_ev` across every stream whose note is alive at `T_ev`!
+  //    effects (`ALPHAV`, `COLORV`, `SIZEV`, `ANGLEV`), which fire at the EXACT same relative
+  //    post-preOp timestamp `bodyShiftRat + sl.pos` (which equals absolute `totalShiftRat + sl.pos`).
   const inheritedStaticBeforeSlot: Array<Map<string, string>> = [];
   const runningStaticFx = new Map<string, string>();
   interface LiveNoteFxEvent {
-    absPos: Rat; // exact output timeline timestamp `P + L + sl.pos`
+    bodyPos: Rat; // timestamp relative to end of `preOpBeforePrefix`: `preRat + leadRat + sl.pos`
     raw: string;
     key: string;
     transDur: Rat | null;
@@ -2011,7 +2173,7 @@ export function generateArgConvertResult(
       if (!tg.isNoteCategory || tg.cmdName === 'SV') continue;
       if (LIVE_V_NOTE_CMDS.has(tg.cmdName)) {
         allLiveEvents.push({
-          absPos: ratAdd(totalShiftRat, sl.pos),
+          bodyPos: ratAdd(bodyShiftRat, sl.pos),
           raw: tg.raw,
           key: extractTagKeyForState(tg.raw),
           transDur: extractLiveTransitionDurRat(tg.raw, sl.bpm),
@@ -2054,7 +2216,7 @@ export function generateArgConvertResult(
         if (part.hasSlideMigrated) groupHasSlide = true;
         if (part.hasNonSlideMigrated) groupHasNonSlide = true;
         const sl = parsed.slots[s];
-        const baseNotePos = ratAdd(totalShiftRat, sl.pos);
+        const baseNotePos = ratAdd(bodyShiftRat, sl.pos);
         for (const tok of part.migrated) {
           const endP = ratAdd(baseNotePos, estimateNoteEndOffsetRat(tok, sl.bpm));
           if (ratCmp(endP, streamEndPos) > 0) streamEndPos = endP;
@@ -2065,13 +2227,10 @@ export function generateArgConvertResult(
     activeGroupCount++;
 
     const groupStartPos = parsed.slots[startIdx].pos;
-    // Where this group's own Arg SV begins on the output timeline:
-    // - `unified_pack`: `P + groupStartPos` (after shared pre-advance `[0, P)` + wait `[P, P + groupStartPos)`)
-    // - `independent`: `groupStartPos`
+    // Where this group's own Arg SV begins (relative to end of `preOpBeforePrefix`):
+    // - When pre-advance > 0: `P + groupStartPos`
+    // - When pre-advance == 0: `groupStartPos` (classic independent staggered mode!)
     const argSvStartPos = ratAdd(preRat, groupStartPos);
-    // Where the stream itself starts receiving initial static effects:
-    // - `unified_pack`: `0` (all streams start pre-advance simultaneously!)
-    // - `independent`: `groupStartPos`
     const streamOriginPos = preStage ? rat(0, 1) : groupStartPos;
 
     const emitSvTagForGroup = (valExpr: string): string => {
@@ -2107,35 +2266,31 @@ export function generateArgConvertResult(
       originBucket.tags.push(staticTag);
     }
 
-    // 5b. Pre-Advance ("预行进") SV across `[0, P)` + Post-Pre Uniform Constant SV across `[P, P + groupStartPos)`
+    // 5b. Pre-Advance ("预行进") SV across `[0, P)` + Post-Pre SV at `T = P`
     if (preStage) {
       for (const preEv of preStage.events) {
         getBucket(preEv.offset).tags.push(emitSvTagForGroup(preEv.svExpr));
       }
-      // If this stream waits before its own Arg SV begins (`groupStartPos > 0`), apply `postPreSv` at `T = P`
-      // (skip emitting only if pre-advance was already a single constant matching `postPreSvStr`)
-      if (groupStartPos.n > 0) {
-        const alreadySameConst =
-          preStage.isSingleConstSv && preStage.singleConstSvStr === postPreSvStr;
-        if (!alreadySameConst) {
-          getBucket(preRat).tags.push(emitSvTagForGroup(postPreSvStr));
-        }
+      // When "与预行进SV调控的结束值一致" is checked, DO NOT emit any extra constant SV tag at `T = P`!
+      // Only emit custom constant `<SV*postPreSv>` when user explicitly unchecked sync AND stream waits (`groupStartPos > 0`).
+      if (!cfg.syncPostPreSvWithPreEnd && groupStartPos.n > 0) {
+        getBucket(preRat).tags.push(emitSvTagForGroup(postPreSvStr));
       }
     }
 
-    // 5c. Group's own Arg lead-in SV events across `[argSvStartPos, argSvStartPos + L)`
+    // 5c. Group's own Arg SV events across `[argSvStartPos, argSvStartPos + L)`
     for (const svEv of mainStage.events) {
       getBucket(ratAdd(argSvStartPos, svEv.offset)).tags.push(emitSvTagForGroup(svEv.svExpr));
     }
 
-    // 5d. Synchronize ALL live `*V` events (`ALPHAV`, `COLORV`, `SIZEV`, `ANGLEV`) at exact `T_ev = P + L + p_ev`
+    // 5d. Synchronize ALL live `*V` events (`ALPHAV`, `COLORV`, `SIZEV`, `ANGLEV`) at exact `bodyPos`
     const preLeadLiveScalar = new Map<string, string>();
     const preLeadLiveTransitionKeys = new Set<string>();
     for (const lv of allLiveEvents) {
-      if (ratCmp(lv.absPos, streamEndPos) > 0) continue;
-      if (ratCmp(lv.absPos, streamOriginPos) <= 0) {
-        if (lv.transDur && ratCmp(ratAdd(lv.absPos, lv.transDur), streamOriginPos) > 0) {
-          getBucket(lv.absPos).tags.push(lv.raw);
+      if (ratCmp(lv.bodyPos, streamEndPos) > 0) continue;
+      if (ratCmp(lv.bodyPos, streamOriginPos) <= 0) {
+        if (lv.transDur && ratCmp(ratAdd(lv.bodyPos, lv.transDur), streamOriginPos) > 0) {
+          getBucket(lv.bodyPos).tags.push(lv.raw);
           preLeadLiveTransitionKeys.add(lv.key);
           preLeadLiveScalar.delete(lv.key);
         } else {
@@ -2143,7 +2298,7 @@ export function generateArgConvertResult(
           preLeadLiveTransitionKeys.delete(lv.key);
         }
       } else {
-        getBucket(lv.absPos).tags.push(lv.raw);
+        getBucket(lv.bodyPos).tags.push(lv.raw);
       }
     }
     for (const [k, rawTag] of preLeadLiveScalar.entries()) {
@@ -2152,7 +2307,7 @@ export function generateArgConvertResult(
       }
     }
 
-    // 5e. Group's own slots (static non-SV effects + migrated notes) at exact `T = P + L + sl.pos`
+    // 5e. Group's own slots (static non-SV effects + migrated notes) at exact `bodyShiftRat + sl.pos`
     const hasMultipleSlotsInGroup = lastMigratedIdx > startIdx;
     const needPosPostRestore =
       isPosMode &&
@@ -2169,7 +2324,7 @@ export function generateArgConvertResult(
       if (part.migrated.length === 0 && staticTagsHere.length === 0 && !restoreTag) {
         continue;
       }
-      const b = getBucket(ratAdd(totalShiftRat, sl.pos));
+      const b = getBucket(ratAdd(bodyShiftRat, sl.pos));
       if (restoreTag) b.tags.push(restoreTag);
       for (const st of staticTagsHere) b.tags.push(st);
       for (const nt of part.migrated) b.notes.push(nt);
@@ -2177,11 +2332,11 @@ export function generateArgConvertResult(
 
     // 5f. Serialize sorted timeline buckets using shortest exact rest encoding between events
     const sortedBuckets = Array.from(buckets.values()).sort((a, b) => ratCmp(a.pos, b.pos));
-    const streamItems: string[] = [];
-    let curDiv: number | null = null;
+    let streamItems: string[] = [];
+    let curDiv: number | null = preOpBeforePrefix.text ? preOpBeforePrefix.endDiv : null;
 
     if (sortedBuckets.length > 0 && sortedBuckets[0].pos.n > 0) {
-      const initRest = encodeShortestRest(sortedBuckets[0].pos, null);
+      const initRest = encodeShortestRest(sortedBuckets[0].pos, curDiv);
       streamItems.push(...initRest.items);
       curDiv = initRest.endDiv;
     }
@@ -2199,6 +2354,19 @@ export function generateArgConvertResult(
       }
     }
 
+    // Apply "预行进前操作" onto non-main split stream:
+    // - `stream_start`: inject effect tags right after leading `@{div}` (first item's `{div}`)
+    // - `before_stream`: prepend user's single-line chart segment right after `@`
+    if (preOpStartTags && streamItems.length > 0) {
+      streamItems = insertTagIntoFirstSlotOfRest(streamItems, preOpStartTags);
+    } else if (preOpBeforePrefix.text) {
+      if (preOpBeforePrefix.endsWithComma || streamItems.length === 0) {
+        streamItems = [preOpBeforePrefix.text, ...streamItems];
+      } else {
+        streamItems = [`${preOpBeforePrefix.text}${streamItems[0]}`, ...streamItems.slice(1)];
+      }
+    }
+
     const wrappedBody = wrapStreamItems(
       streamItems,
       cfg.wrapMode,
@@ -2209,7 +2377,7 @@ export function generateArgConvertResult(
     generatedStreams.push(formatNoteStreamBlock(wrappedBody, streamMaxChars));
   }
 
-  // 6. Build separator line (exact total lead duration `P + L` + unbroken inline comment)
+  // 6. Build separator line (exact total lead duration `preOpRat + P + L` + unbroken inline comment)
   const sepRest = encodeShortestRest(totalShiftRat, null);
   const separatorLine = `${sepRest.text} || 请将上方音符流提前放置至原谱对应位置，下方为处理后的原主音符流（已迁移符合条件的音符）`;
 
@@ -2305,22 +2473,24 @@ export function generateArgConvertResult(
     alphaOutputReport.issues.unshift({
       severity: 'warning',
       code: 'syntax',
-      message: `提前时长 ${cfg.leadDurationExpr.trim()} 无法被 {${mainStage.gridDiv}} 整除，已近似为 ${mainStage.beatLabel}（${mainStage.durSec.toFixed(3)}s）`,
+      message: `变速时长 ${cfg.leadDurationExpr.trim()} 无法被 {${mainStage.gridDiv}} 整除，已近似为 ${mainStage.beatLabel}（${mainStage.durSec.toFixed(3)}s）`,
     });
     alphaOutputReport.hasWarnings = true;
   }
 
   const targetSummary = cfg.targets.length === 0 ? '全部音符' : cfg.targets.join('+');
-  const approachSummary = preStage
-    ? `整体解压 · 预行进 ${preStage.beatLabel} · 衔接SV=${postPreSvStr}`
-    : '独立推进';
+  const preSummary = preStage
+    ? cfg.syncPostPreSvWithPreEnd
+      ? `预行进 ${preStage.beatLabel}`
+      : `预行进 ${preStage.beatLabel} · 结束SV=${postPreSvStr}`
+    : '无预行进';
   const validations: Array<{ label: string; passed: boolean }> = [
     {
       label: `拆分 ${activeGroupCount} 条音符流 · 迁移 ${totalMigratedNotes} 音符`,
       passed: activeGroupCount > 0,
     },
     {
-      label: `${approachSummary} · 提前 ${mainStage.beatLabel} · 每 ${groupSlotCount} 槽`,
+      label: `${preSummary} · 变速 ${mainStage.beatLabel} · 每 ${groupSlotCount} 槽`,
       passed: !mainStage.inexact && (!preStage || !preStage.inexact),
     },
     { label: `${mainStage.summary} · ${targetSummary}`, passed: true },

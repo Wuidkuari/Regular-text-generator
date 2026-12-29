@@ -78,6 +78,7 @@ import {
   cloneArgConvertConfig,
   createDefaultArgConvertConfig,
   generateArgConvertResult,
+  isZeroDurationExpr,
 } from './core/argConverter';
 import {
   BEAT_SWAP_SV_PRESETS,
@@ -2094,7 +2095,9 @@ export const App: React.FC = () => {
   }, [handleExplicitGenerate]);
 
   const isArgPreCurveActive =
-    isArgActive && argConfig.approachMode !== 'independent' && argCurveTarget === 'pre';
+    isArgActive &&
+    !isZeroDurationExpr(argConfig.preAdvance.durationExpr) &&
+    argCurveTarget === 'pre';
 
   const argDurRes = useMemo(() => {
     const effBpm = argResult.hoistedBpm ?? argConfig.fallbackBpm;
@@ -2250,8 +2253,9 @@ export const App: React.FC = () => {
     (isOrganizeActive && organizePreviewMode === 'all_lanes');
 
   return (
+    <>
+    <SettingsMenu theme={appTheme} onThemeChange={handleThemeChange} />
     <main className={activeAlphaUi ? 'app-shell has-monitor' : 'app-shell'}>
-      <SettingsMenu theme={appTheme} onThemeChange={handleThemeChange} />
       <div
         className={
           activeAlphaUi
@@ -2446,6 +2450,17 @@ export const App: React.FC = () => {
                 ? quickDurRes.actualDurationSec
                 : 0
             }
+            curveTitleSuffix={
+              isArgActive
+                ? isArgPreCurveActive
+                  ? argConfig.preAdvance.controlMode === 'note_position'
+                    ? '预行进位置曲线'
+                    : '预行进 SV 曲线'
+                  : argConfig.controlMode === 'note_position'
+                  ? '变速位置曲线'
+                  : '变速 SV 曲线'
+                : undefined
+            }
             onPlaybackBpmChange={setPlaybackBpm}
             onPlaybackDivChange={setPlaybackDiv}
             onAnchorsChange={handleAnchorsChange}
@@ -2596,6 +2611,7 @@ export const App: React.FC = () => {
         </div>
       )}
     </main>
+    </>
   );
 };
 

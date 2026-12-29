@@ -85,6 +85,8 @@ interface CurveCardProps {
   notePositionBpm?: number;
   /** Realized duration (seconds) used by fullscreen beat-division X grid in Note Position mode */
   notePositionDurationSec?: number;
+  /** Optional context label appended to the CurveCard header title (e.g., "预行进曲线" / "变速曲线") */
+  curveTitleSuffix?: string;
   onPlaybackBpmChange: (next: number) => void;
   onPlaybackDivChange: (next: number) => void;
   onAnchorsChange: (
@@ -372,6 +374,7 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
   isNotePositionMode = false,
   notePositionBpm = 120,
   notePositionDurationSec = 0,
+  curveTitleSuffix,
   onPlaybackBpmChange,
   onPlaybackDivChange,
   onAnchorsChange,
@@ -1941,7 +1944,12 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
       <div className="panel-header">
         <div>
           <div className="panel-eyebrow">{UI_TEXT.curve.eyebrow}</div>
-          <h2 className="panel-title">{UI_TEXT.curve.title}</h2>
+          <h2 className="panel-title">
+            {UI_TEXT.curve.title}
+            {curveTitleSuffix ? (
+              <span className="curve-title-context"> · {curveTitleSuffix}</span>
+            ) : null}
+          </h2>
         </div>
         <div className="curve-badges">
           <span
@@ -3415,7 +3423,9 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
               <div className="fullscreen-header">
                 <div className="fullscreen-title-group">
                   <h2 className="panel-title">
-                    {UI_TEXT.curve.title} · {activeRgbAxis ? `${activeMeta.name}.${activeRgbAxis}` : activeMeta.name}
+                    {UI_TEXT.curve.title}
+                    {curveTitleSuffix ? ` · ${curveTitleSuffix}` : ''} ·{' '}
+                    {activeRgbAxis ? `${activeMeta.name}.${activeRgbAxis}` : activeMeta.name}
                   </h2>
                   <span className="pill pill-neutral">
                     {useBezierEdit ? `自由贝塞尔 · ${bezierAnchors.length} 节点` : easing.name}
