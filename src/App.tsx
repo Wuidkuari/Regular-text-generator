@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, X } from 'lucide-react';
+import { createPortal } from 'react-dom';
+import { AlertTriangle, CheckCircle2, Sparkles, X } from 'lucide-react';
 import {
   BezierAnchor,
   EASING_MAP,
@@ -81,6 +82,20 @@ import {
   isZeroDurationExpr,
 } from './core/argConverter';
 import {
+  SPACING_S1_OVERALL_VAR_ID,
+  SPACING_S1_RATIO_VAR_ID,
+  SPACING_S2_OVERALL_VAR_ID,
+  SPACING_S2_RATIO_VAR_ID,
+  SpacingConvertConfig,
+  SpacingCurveTarget,
+  SpacingStageConfig,
+  areSpacingConvertConfigsEqualIgnoringSeed,
+  cloneSpacingConvertConfig,
+  createDefaultSpacingConvertConfig,
+  generateSpacingConvertResult,
+} from './core/spacingConverter';
+import { compileMathExpression } from './core/mathExpr';
+import {
   BEAT_SWAP_SV_PRESETS,
   BeatSwapConfig,
   areBeatSwapConfigsEqual,
@@ -114,10 +129,42 @@ import {
 import {
   AppExportState,
   exportAppStateCode,
+  importAppStateCode,
 } from './core/configCodec';
 import { SettingsMenu } from './components/SettingsMenu';
+import { PresetLibraryModal } from './components/PresetLibraryModal';
 import { AppThemeId, applyAppTheme, loadSavedTheme } from './utils/theme';
-import { playGenerate, playRestore, playSoftDelete, playTap } from './utils/sound';
+import {
+  playGenerate,
+  playRestore,
+  playSoftDelete,
+  playSuccess,
+  playTap,
+  setSoundEnabled,
+  setSoundVolume,
+} from './utils/sound';
+import {
+  AutoSaveConfig,
+  StateRetentionMode,
+  UserPreset,
+  clearAllAppStorage,
+  generateUniquePresetName,
+  getDefaultPresetModuleName,
+  loadAutoSaveConfig,
+  loadPersistedHistory,
+  loadRetentionMode,
+  loadUserHabits,
+  loadUserPresets,
+  loadUsername,
+  loadWorkspaceSnapshot,
+  patchUserHabits,
+  saveAutoSaveConfig,
+  savePersistedHistory,
+  saveRetentionMode,
+  saveSessionSnapshotSync,
+  saveUserPresets,
+  saveWorkspaceSnapshot,
+} from './utils/storageEngine';
 
 function formatNowTime(): string {
   const d = new Date();
@@ -298,6 +345,11 @@ export const App: React.FC = () => {
   );
   const argConfigRef = useRef<ArgConvertConfig>(argConfig);
   argConfigRef.current = argConfig;
+  const [spacingConfig, setSpacingConfig] = useState<SpacingConvertConfig>(() =>
+    createDefaultSpacingConvertConfig()
+  );
+  const spacingConfigRef = useRef<SpacingConvertConfig>(spacingConfig);
+  spacingConfigRef.current = spacingConfig;
   const [spectrumConfig, setSpectrumConfig] = useState<HoldSpectrumConfig>(() =>
     createDefaultHoldSpectrumConfig()
   );
@@ -321,18 +373,62 @@ export const App: React.FC = () => {
   );
   const fakeFixConfigRef = useRef<FakeFixConfig>(fakeFixConfig);
   fakeFixConfigRef.current = fakeFixConfig;
-  const [baseRingSpeed, setBaseRingSpeed] = useState<number>(7.5);
-  const baseRingSpeedRef = useRef<number>(7.5);
+  const initialHabits = useMemo(() => loadUserHabits(), []);
+  const [baseRingSpeed, setBaseRingSpeed] = useState<number>(() =>
+    typeof initialHabits.baseRingSpeed === 'number' && Number.isFinite(initialHabits.baseRingSpeed)
+      ? Math.max(0.5, Math.min(20, initialHabits.baseRingSpeed))
+      : 7.5
+  );
+  const baseRingSpeedRef = useRef<number>(baseRingSpeed);
   baseRingSpeedRef.current = baseRingSpeed;
-  const [trackPlaybackRate, setTrackPlaybackRate] = useState<number>(1);
-  const trackPlaybackRateRef = useRef<number>(1);
+  const [trackPlaybackRate, setTrackPlaybackRate] = useState<number>(() =>
+    typeof initialHabits.trackPlaybackRate === 'number' &&
+    Number.isFinite(initialHabits.trackPlaybackRate)
+      ? Math.max(0.1, Math.min(4, initialHabits.trackPlaybackRate))
+      : 1
+  );
+  const trackPlaybackRateRef = useRef<number>(trackPlaybackRate);
   trackPlaybackRateRef.current = trackPlaybackRate;
-  const [trackLoop, setTrackLoop] = useState<boolean>(true);
-  const trackLoopRef = useRef<boolean>(true);
+  const [trackLoop, setTrackLoop] = useState<boolean>(() =>
+    typeof initialHabits.trackLoop === 'boolean' ? initialHabits.trackLoop : true
+  );
+  const trackLoopRef = useRef<boolean>(trackLoop);
   trackLoopRef.current = trackLoop;
+
+  // Local storage: retention mode, timed auto-save, presets, top toast banners & dirty tracking
+  const [retentionMode, setRetentionMode] = useState<StateRetentionMode>(() => loadRetentionMode());
+  const retentionModeRef = useRef<StateRetentionMode>(retentionMode);
+  retentionModeRef.current = retentionMode;
+  const [autoSaveConfig, setAutoSaveConfig] = useState<AutoSaveConfig>(() => loadAutoSaveConfig());
+  const [presets, setPresets] = useState<UserPreset[]>([]);
+  const [presetsOpen, setPresetsOpen] = useState<boolean>(false);
+  const [topToast, setTopToast] = useState<{
+    id: number;
+    text: string;
+    tone: 'ok' | 'info' | 'warn';
+  } | null>(null);
+  const topToastTimerRef = useRef<number | null>(null);
+  const hydratedRef = useRef<boolean>(false);
+  const isDirtyRef = useRef<boolean>(false);
+  const lastSavedCodeRef = useRef<string>('');
+
+  const showTopToast = useCallback(
+    (text: string, tone: 'ok' | 'info' | 'warn' = 'ok', durationMs = 2600) => {
+      if (topToastTimerRef.current) {
+        window.clearTimeout(topToastTimerRef.current);
+      }
+      setTopToast({ id: Date.now() + Math.random(), text, tone });
+      topToastTimerRef.current = window.setTimeout(() => {
+        setTopToast(null);
+        topToastTimerRef.current = null;
+      }, durationMs);
+    },
+    []
+  );
   const [organizePreviewMode, setOrganizePreviewMode] = useState<'single' | 'all_lanes'>('single');
-  const [argPreviewMode, setArgPreviewMode] = useState<'single' | 'all_lanes'>('all_lanes');
   const [argCurveTarget, setArgCurveTarget] = useState<'main' | 'pre'>('main');
+  const [spacingCurveTarget, setSpacingCurveTarget] =
+    useState<SpacingCurveTarget>('s1_overall');
 
   // Audio playback <-> 8-lane preview sync (locks rate to 1x while playing, restores previous rate on stop)
   const [externalTrackSync, setExternalTrackSync] = useState<ExternalTrackSyncSignal | null>(null);
@@ -362,34 +458,95 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  const isQuickActive = workspaceMode === 'quick' && config.alphaMode;
+  const isQuickPosActive = isQuickActive && quickSubFeature === 'note_position';
+  const isAqActive = isQuickActive && quickSubFeature === 'aq_sv';
+  const isArgActive = isQuickActive && quickSubFeature === 'arg_sv';
+  const isSpacingActive = isQuickActive && quickSubFeature === 'spacing_sv';
+  const isSpectrumActive = isQuickActive && quickSubFeature === 'hold_spectrum';
+  const isOrganizeActive = isQuickActive && quickSubFeature === 'chart_organize';
+  const isBeatSwapActive = isQuickActive && quickSubFeature === 'beat_swap';
+  const isFakeFixActive = isQuickActive && quickSubFeature === 'fake_fix';
+
+  // Debounce heavy live AQ recomputation so slider drags, rapid checkbox toggles & chart typing
+  // stay responsive at 60 FPS even on long charts; manual Generate / Ctrl+Enter flushes immediately.
+  const [debouncedAqConfig, setDebouncedAqConfig] = useState<AqConvertConfig>(aqConfig);
+  const aqDebounceTimerRef = useRef<number>(0);
+  useEffect(() => {
+    if (!isAqActive) return;
+    if (debouncedAqConfig === aqConfig) return;
+    if (aqDebounceTimerRef.current) {
+      window.clearTimeout(aqDebounceTimerRef.current);
+      aqDebounceTimerRef.current = 0;
+    }
+    const delayMs =
+      aqConfig.sourceChart.length > 600
+        ? 140
+        : aqConfig.sourceChart.length > 200
+        ? 85
+        : 35;
+    aqDebounceTimerRef.current = window.setTimeout(() => {
+      aqDebounceTimerRef.current = 0;
+      setDebouncedAqConfig(aqConfig);
+    }, delayMs);
+    return () => {
+      if (aqDebounceTimerRef.current) {
+        window.clearTimeout(aqDebounceTimerRef.current);
+        aqDebounceTimerRef.current = 0;
+      }
+    };
+  }, [isAqActive, aqConfig, debouncedAqConfig]);
+
   const templateResult = useMemo(() => generateText(config), [config]);
   const quickResult = useMemo(
-    () => generateQuickPositionResult(quickConfig, baseRingSpeed),
-    [quickConfig, baseRingSpeed]
+    () =>
+      isQuickPosActive
+        ? generateQuickPositionResult(quickConfig, baseRingSpeed)
+        : templateResult,
+    [isQuickPosActive, quickConfig, baseRingSpeed, templateResult]
   );
   const aqResult = useMemo(
-    () => convertChartToAqSv(aqConfig, baseRingSpeed),
-    [aqConfig, baseRingSpeed]
+    () =>
+      isAqActive
+        ? convertChartToAqSv(debouncedAqConfig, baseRingSpeed)
+        : templateResult,
+    [isAqActive, debouncedAqConfig, baseRingSpeed, templateResult]
   );
   const argResult = useMemo(
-    () => generateArgConvertResult(argConfig, baseRingSpeed),
-    [argConfig, baseRingSpeed]
+    () =>
+      isArgActive
+        ? generateArgConvertResult(argConfig, baseRingSpeed)
+        : templateResult,
+    [isArgActive, argConfig, baseRingSpeed, templateResult]
+  );
+  const spacingResult = useMemo(
+    () =>
+      isSpacingActive
+        ? generateSpacingConvertResult(spacingConfig, baseRingSpeed)
+        : templateResult,
+    [isSpacingActive, spacingConfig, baseRingSpeed, templateResult]
   );
   const spectrumResult = useMemo(
-    () => generateHoldSpectrumChart(spectrumConfig, audioData, baseRingSpeed),
-    [spectrumConfig, audioData, baseRingSpeed]
+    () =>
+      isSpectrumActive
+        ? generateHoldSpectrumChart(spectrumConfig, audioData, baseRingSpeed)
+        : templateResult,
+    [isSpectrumActive, spectrumConfig, audioData, baseRingSpeed, templateResult]
   );
   const organizeResult = useMemo(
-    () => runChartOrganize(organizeConfig),
-    [organizeConfig]
+    () =>
+      isOrganizeActive
+        ? runChartOrganize(organizeConfig, baseRingSpeed)
+        : templateResult,
+    [isOrganizeActive, organizeConfig, baseRingSpeed, templateResult]
   );
   const beatSwapResult = useMemo(
-    () => generateBeatSwapResult(beatSwapConfig),
-    [beatSwapConfig]
+    () => (isBeatSwapActive ? generateBeatSwapResult(beatSwapConfig) : templateResult),
+    [isBeatSwapActive, beatSwapConfig, templateResult]
   );
   const fakeFixResult = useMemo(
-    () => runFakeOverflowFix(fakeFixConfig),
-    [fakeFixConfig]
+    () => (isFakeFixActive ? runFakeOverflowFix(fakeFixConfig) : templateResult),
+    [isFakeFixActive, fakeFixConfig, templateResult]
   );
   const quickDurRes = useMemo(
     () =>
@@ -407,18 +564,12 @@ export const App: React.FC = () => {
       quickConfig.maxFuncDiv,
     ]
   );
-  const isQuickActive = workspaceMode === 'quick' && config.alphaMode;
-  const isQuickPosActive = isQuickActive && quickSubFeature === 'note_position';
-  const isAqActive = isQuickActive && quickSubFeature === 'aq_sv';
-  const isArgActive = isQuickActive && quickSubFeature === 'arg_sv';
-  const isSpectrumActive = isQuickActive && quickSubFeature === 'hold_spectrum';
-  const isOrganizeActive = isQuickActive && quickSubFeature === 'chart_organize';
-  const isBeatSwapActive = isQuickActive && quickSubFeature === 'beat_swap';
-  const isFakeFixActive = isQuickActive && quickSubFeature === 'fake_fix';
   const result = isAqActive
     ? aqResult
     : isArgActive
     ? argResult
+    : isSpacingActive
+    ? spacingResult
     : isSpectrumActive
     ? spectrumResult
     : isOrganizeActive
@@ -436,6 +587,9 @@ export const App: React.FC = () => {
   const [autoRefreshOutput, setAutoRefreshOutput] = useState<boolean>(true);
   const autoRefreshOutputRef = useRef<boolean>(true);
   autoRefreshOutputRef.current = autoRefreshOutput;
+  // Derive live output synchronously when autoRefreshOutput is ON so parameter changes never
+  // cause a stale-frame double-render or duplicate analyzeAlphaOutput scans.
+  const displayedOutput = autoRefreshOutput ? result.outputText : editableOutput;
   const [playbackBpm, setPlaybackBpm] = useState<number>(120);
   const playbackBpmRef = useRef<number>(120);
   playbackBpmRef.current = playbackBpm;
@@ -486,12 +640,6 @@ export const App: React.FC = () => {
     prevHoistedDivRef.current = templateResult.hoistedDiv;
   }, [workspaceMode, templateResult.hoistedDiv]);
 
-  useEffect(() => {
-    if (autoRefreshOutputRef.current) {
-      setEditableOutput(result.outputText);
-    }
-  }, [result.outputText]);
-
   const handleManualOutputChange = useCallback((next: string) => {
     autoRefreshOutputRef.current = false;
     setAutoRefreshOutput(false);
@@ -513,6 +661,8 @@ export const App: React.FC = () => {
     ? aqConfig.fallbackBpm
     : isArgActive
     ? argResult.hoistedBpm ?? argConfig.fallbackBpm
+    : isSpacingActive
+    ? spacingResult.hoistedBpm ?? spacingConfig.fallbackBpm
     : isBeatSwapActive
     ? beatSwapResult.hoistedBpm ?? beatSwapConfig.fallbackBpm
     : isFakeFixActive
@@ -526,6 +676,8 @@ export const App: React.FC = () => {
     ? aqConfig.fallbackDiv
     : isArgActive
     ? argResult.hoistedDiv ?? argConfig.fallbackDiv
+    : isSpacingActive
+    ? spacingResult.hoistedDiv ?? spacingConfig.fallbackDiv
     : isBeatSwapActive
     ? beatSwapResult.hoistedDiv ?? beatSwapConfig.fallbackDiv
     : isFakeFixActive
@@ -537,18 +689,22 @@ export const App: React.FC = () => {
     : playbackDiv;
 
   const liveOutputReport = useMemo(() => {
-    if (!activeAlphaUi || !editableOutput.trim()) return null;
-    if (autoRefreshOutput && result.alphaOutputReport && editableOutput === result.outputText) {
+    if (!activeAlphaUi || !displayedOutput.trim()) return null;
+    if (autoRefreshOutput && result.alphaOutputReport && displayedOutput === result.outputText) {
       return result.alphaOutputReport;
     }
-    return analyzeAlphaOutput(editableOutput);
-  }, [activeAlphaUi, autoRefreshOutput, editableOutput, result.outputText, result.alphaOutputReport]);
+    return analyzeAlphaOutput(displayedOutput);
+  }, [activeAlphaUi, autoRefreshOutput, displayedOutput, result.outputText, result.alphaOutputReport]);
 
   // Live validation checks applied even when the user manually edits the output text
   const liveOutputResult = useMemo(() => {
-    if (!activeAlphaUi || !editableOutput.trim()) return result;
-    const edited = editableOutput !== result.outputText;
-    const maxFoundDiv = scanMaxSubdivisionInChart(editableOutput);
+    if (!activeAlphaUi || !displayedOutput.trim()) return result;
+    const edited = displayedOutput !== result.outputText;
+    const needMaxDivScan =
+      (isOrganizeActive && organizeConfig.action === 'format_chart' && organizeConfig.maxApproxDiv > 0) ||
+      (isAqActive && edited) ||
+      (isQuickPosActive && quickConfig.useSvFunction && edited);
+    const maxFoundDiv = needMaxDivScan ? scanMaxSubdivisionInChart(displayedOutput) : 0;
     let nextVals = [...result.validations];
     let changed = false;
 
@@ -580,11 +736,11 @@ export const App: React.FC = () => {
           changed = true;
         }
       }
-      if (edited && organizeConfig.moveDivToLineStart && hasMidLineSubdivisionInChart(editableOutput)) {
+      if (edited && organizeConfig.moveDivToLineStart && hasMidLineSubdivisionInChart(displayedOutput)) {
         nextVals.push({ label: '存在段中分音符号', passed: false });
         changed = true;
       }
-    } else if (isAqActive && maxFoundDiv > aqConfig.maxDiv + 1e-6) {
+    } else if (isAqActive && edited && maxFoundDiv > aqConfig.maxDiv + 1e-6) {
       nextVals.push({
         label: `存在超限分音 {${maxFoundDiv}} > {${aqConfig.maxDiv}}`,
         passed: false,
@@ -592,6 +748,7 @@ export const App: React.FC = () => {
       changed = true;
     } else if (
       isQuickPosActive &&
+      edited &&
       quickConfig.useSvFunction &&
       maxFoundDiv > quickConfig.maxFuncDiv + 1e-6
     ) {
@@ -612,7 +769,7 @@ export const App: React.FC = () => {
     };
   }, [
     activeAlphaUi,
-    editableOutput,
+    displayedOutput,
     result,
     liveOutputReport,
     isOrganizeActive,
@@ -634,8 +791,8 @@ export const App: React.FC = () => {
     if (!activeAlphaUi || hasOutputSyntaxError) {
       return { notes: [], slots: [], events: [], totalDuration: 0 };
     }
-    return parseChartForMonitor(editableOutput, effectiveBpm, effectiveDiv);
-  }, [activeAlphaUi, hasOutputSyntaxError, editableOutput, effectiveBpm, effectiveDiv]);
+    return parseChartForMonitor(displayedOutput, effectiveBpm, effectiveDiv);
+  }, [activeAlphaUi, hasOutputSyntaxError, displayedOutput, effectiveBpm, effectiveDiv]);
 
   const selectedSlotNotes = useMemo(() => {
     if (!activeAlphaUi || selectedSlotIndex === null) return [];
@@ -1005,6 +1162,42 @@ export const App: React.FC = () => {
     }));
   }, []);
 
+  const handleSpacingChange = useCallback((patch: Partial<SpacingConvertConfig>) => {
+    setSpacingConfig((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const handleSpacingStageChange = useCallback(
+    (stage: 'stage1' | 'stage2', patch: Partial<SpacingStageConfig>) => {
+      setSpacingConfig((prev) => ({
+        ...prev,
+        ...(stage === 'stage2' ? { stage2UserEdited: true } : {}),
+        [stage]: { ...prev[stage], ...patch },
+      }));
+    },
+    []
+  );
+
+  const handleSpacingStageChannelChange = useCallback(
+    (
+      stage: 'stage1' | 'stage2',
+      which: 'spacingChannel' | 'overallChannel',
+      patch: Partial<CurveChannelConfig>
+    ) => {
+      setSpacingConfig((prev) => ({
+        ...prev,
+        ...(stage === 'stage2' ? { stage2UserEdited: true } : {}),
+        [stage]: {
+          ...prev[stage],
+          [which]:
+            patch.bezierAnchors !== undefined
+              ? { ...prev[stage][which], ...patch }
+              : patchChannelWithReset(prev[stage][which], patch),
+        },
+      }));
+    },
+    []
+  );
+
   const handleSpectrumChange = useCallback((patch: Partial<HoldSpectrumConfig>) => {
     setSpectrumConfig((prev) => ({ ...prev, ...patch }));
   }, []);
@@ -1064,6 +1257,48 @@ export const App: React.FC = () => {
           preAdvance: {
             ...prev.preAdvance,
             channel: { ...prev.preAdvance.channel, bezierAnchors: nextAnchors },
+          },
+        }));
+        return;
+      }
+      if (varId === SPACING_S1_RATIO_VAR_ID) {
+        setSpacingConfig((prev) => ({
+          ...prev,
+          stage1: {
+            ...prev.stage1,
+            spacingChannel: { ...prev.stage1.spacingChannel, bezierAnchors: nextAnchors },
+          },
+        }));
+        return;
+      }
+      if (varId === SPACING_S1_OVERALL_VAR_ID) {
+        setSpacingConfig((prev) => ({
+          ...prev,
+          stage1: {
+            ...prev.stage1,
+            overallChannel: { ...prev.stage1.overallChannel, bezierAnchors: nextAnchors },
+          },
+        }));
+        return;
+      }
+      if (varId === SPACING_S2_RATIO_VAR_ID) {
+        setSpacingConfig((prev) => ({
+          ...prev,
+          stage2UserEdited: true,
+          stage2: {
+            ...prev.stage2,
+            spacingChannel: { ...prev.stage2.spacingChannel, bezierAnchors: nextAnchors },
+          },
+        }));
+        return;
+      }
+      if (varId === SPACING_S2_OVERALL_VAR_ID) {
+        setSpacingConfig((prev) => ({
+          ...prev,
+          stage2UserEdited: true,
+          stage2: {
+            ...prev.stage2,
+            overallChannel: { ...prev.stage2.overallChannel, bezierAnchors: nextAnchors },
           },
         }));
         return;
@@ -1158,6 +1393,37 @@ export const App: React.FC = () => {
       });
       return;
     }
+    if (
+      varId === SPACING_S1_RATIO_VAR_ID ||
+      varId === SPACING_S1_OVERALL_VAR_ID ||
+      varId === SPACING_S2_RATIO_VAR_ID ||
+      varId === SPACING_S2_OVERALL_VAR_ID
+    ) {
+      const stageKey =
+        varId === SPACING_S1_RATIO_VAR_ID || varId === SPACING_S1_OVERALL_VAR_ID
+          ? 'stage1'
+          : 'stage2';
+      const chKey =
+        varId === SPACING_S1_RATIO_VAR_ID || varId === SPACING_S2_RATIO_VAR_ID
+          ? 'spacingChannel'
+          : 'overallChannel';
+      setSpacingConfig((prev) => {
+        const curCh = prev[stageKey][chKey];
+        const easing = EASING_MAP[curCh.easingId] ?? EASINGS[0];
+        return {
+          ...prev,
+          ...(stageKey === 'stage2' ? { stage2UserEdited: true } : {}),
+          [stageKey]: {
+            ...prev[stageKey],
+            [chKey]: {
+              ...curCh,
+              bezierAnchors: createAnchorsFromEasing(easing, curCh.power),
+            },
+          },
+        };
+      });
+      return;
+    }
     setActiveHistoryId(null);
     setConfig((prev) => {
       const resetCh = (ch: CurveChannelConfig): CurveChannelConfig => {
@@ -1210,6 +1476,7 @@ export const App: React.FC = () => {
       quickConfig: quickConfigRef.current,
       aqConfig: aqConfigRef.current,
       argConfig: argConfigRef.current,
+      spacingConfig: spacingConfigRef.current,
       spectrumConfig: spectrumConfigRef.current,
       organizeConfig: organizeConfigRef.current,
       beatSwapConfig: beatSwapConfigRef.current,
@@ -1222,53 +1489,356 @@ export const App: React.FC = () => {
     });
   }, []);
 
-  const handleImportAppState = useCallback((next: AppExportState) => {
-    setActiveHistoryId(null);
-    skipNextHoistBpmRef.current = true;
-    skipNextHoistDivRef.current = true;
-    workspaceModeRef.current = next.workspaceMode;
-    quickSubFeatureRef.current = next.quickSubFeature;
-    setWorkspaceMode(next.workspaceMode);
-    setQuickSubFeature(next.quickSubFeature);
-    setConfig(next.config);
-    setQuickConfig(next.quickConfig);
-    setAqConfig(next.aqConfig);
-    if (next.argConfig) setArgConfig(next.argConfig);
-    setSpectrumConfig(next.spectrumConfig);
-    setOrganizeConfig(next.organizeConfig);
-    if (next.beatSwapConfig) setBeatSwapConfig(next.beatSwapConfig);
-    if (next.fakeFixConfig) setFakeFixConfig(next.fakeFixConfig);
-    setPlaybackBpm(next.playbackBpm);
-    setPlaybackDiv(next.playbackDiv);
-    setBaseRingSpeed(next.baseRingSpeed);
-    setTrackPlaybackRate(next.trackPlaybackRate);
-    setTrackLoop(next.trackLoop);
-    autoRefreshOutputRef.current = true;
-    setAutoRefreshOutput(true);
-    const importedOutput =
-      next.workspaceMode === 'quick' && next.config.alphaMode
-        ? next.quickSubFeature === 'aq_sv'
-          ? convertChartToAqSv(next.aqConfig, next.baseRingSpeed).outputText
-          : next.quickSubFeature === 'arg_sv'
-          ? generateArgConvertResult(next.argConfig ?? createDefaultArgConvertConfig(), next.baseRingSpeed).outputText
-          : next.quickSubFeature === 'hold_spectrum'
-          ? generateHoldSpectrumChart(next.spectrumConfig, audioDataRef.current, next.baseRingSpeed).outputText
-          : next.quickSubFeature === 'chart_organize'
-          ? runChartOrganize(next.organizeConfig).outputText
-          : next.quickSubFeature === 'beat_swap'
-          ? generateBeatSwapResult(next.beatSwapConfig ?? createDefaultBeatSwapConfig()).outputText
-          : next.quickSubFeature === 'fake_fix'
-          ? runFakeOverflowFix(next.fakeFixConfig ?? createDefaultFakeFixConfig()).outputText
-          : generateQuickPositionResult(next.quickConfig, next.baseRingSpeed).outputText
-        : generateText(next.config).outputText;
-    setEditableOutput(importedOutput);
-    setSelectedSlotIndex(null);
-    setActiveSlotNoteIndex(0);
-    setActivePlaybackSlotRange(null);
-    setOutputFlash((n) => n + 1);
-    setPulseGenerate(true);
-    setTimeout(() => setPulseGenerate(false), 260);
+  const handleImportAppState = useCallback(
+    (next: AppExportState, opts?: { silent?: boolean }) => {
+      const silent = Boolean(opts?.silent);
+      setActiveHistoryId(null);
+      skipNextHoistBpmRef.current = true;
+      skipNextHoistDivRef.current = true;
+      workspaceModeRef.current = next.workspaceMode;
+      quickSubFeatureRef.current = next.quickSubFeature;
+      setWorkspaceMode(next.workspaceMode);
+      setQuickSubFeature(next.quickSubFeature);
+      setConfig(next.config);
+      setQuickConfig(next.quickConfig);
+      setAqConfig(next.aqConfig);
+      if (next.argConfig) setArgConfig(next.argConfig);
+      if (next.spacingConfig) setSpacingConfig(next.spacingConfig);
+      setSpectrumConfig(next.spectrumConfig);
+      setOrganizeConfig(next.organizeConfig);
+      if (next.beatSwapConfig) setBeatSwapConfig(next.beatSwapConfig);
+      if (next.fakeFixConfig) setFakeFixConfig(next.fakeFixConfig);
+      setPlaybackBpm(next.playbackBpm);
+      setPlaybackDiv(next.playbackDiv);
+      setBaseRingSpeed(next.baseRingSpeed);
+      setTrackPlaybackRate(next.trackPlaybackRate);
+      setTrackLoop(next.trackLoop);
+      autoRefreshOutputRef.current = true;
+      setAutoRefreshOutput(true);
+      const importedOutput =
+        next.workspaceMode === 'quick' && next.config.alphaMode
+          ? next.quickSubFeature === 'aq_sv'
+            ? convertChartToAqSv(next.aqConfig, next.baseRingSpeed).outputText
+            : next.quickSubFeature === 'arg_sv'
+            ? generateArgConvertResult(next.argConfig ?? createDefaultArgConvertConfig(), next.baseRingSpeed).outputText
+            : next.quickSubFeature === 'spacing_sv'
+            ? generateSpacingConvertResult(next.spacingConfig ?? createDefaultSpacingConvertConfig(next.baseRingSpeed), next.baseRingSpeed).outputText
+            : next.quickSubFeature === 'hold_spectrum'
+            ? generateHoldSpectrumChart(next.spectrumConfig, audioDataRef.current, next.baseRingSpeed).outputText
+            : next.quickSubFeature === 'chart_organize'
+            ? runChartOrganize(next.organizeConfig, next.baseRingSpeed).outputText
+            : next.quickSubFeature === 'beat_swap'
+            ? generateBeatSwapResult(next.beatSwapConfig ?? createDefaultBeatSwapConfig()).outputText
+            : next.quickSubFeature === 'fake_fix'
+            ? runFakeOverflowFix(next.fakeFixConfig ?? createDefaultFakeFixConfig()).outputText
+            : generateQuickPositionResult(next.quickConfig, next.baseRingSpeed).outputText
+          : generateText(next.config).outputText;
+      setEditableOutput(importedOutput);
+      setSelectedSlotIndex(null);
+      setActiveSlotNoteIndex(0);
+      setActivePlaybackSlotRange(null);
+      if (!silent) {
+        setOutputFlash((n) => n + 1);
+        setPulseGenerate(true);
+        setTimeout(() => setPulseGenerate(false), 260);
+      }
+    },
+    []
+  );
+
+  const handleRetentionModeChange = useCallback((next: StateRetentionMode) => {
+    setRetentionMode(next);
+    retentionModeRef.current = next;
+    saveRetentionMode(next);
   }, []);
+
+  const handleAutoSaveConfigChange = useCallback((next: AutoSaveConfig) => {
+    setAutoSaveConfig(next);
+    saveAutoSaveConfig(next);
+  }, []);
+
+  const handleManualSaveState = useCallback(async () => {
+    const mode = retentionModeRef.current;
+    if (mode === 'off') {
+      showTopToast('当前状态保留已关闭（可在左上角设置中开启）', 'warn', 2600);
+      return;
+    }
+    const code = handleExportAppStateCode();
+    const res = await saveWorkspaceSnapshot(mode, code);
+    if (res.ok) {
+      lastSavedCodeRef.current = code;
+      isDirtyRef.current = false;
+      playSuccess();
+      showTopToast('保存成功！', 'ok', 2200);
+    } else {
+      showTopToast(res.error ?? '保存失败', 'warn', 3200);
+    }
+  }, [handleExportAppStateCode, showTopToast]);
+
+  const handleSaveNewPreset = useCallback(
+    async (rawName: string) => {
+      const moduleLabel = getDefaultPresetModuleName(
+        workspaceModeRef.current,
+        configRef.current.alphaMode,
+        quickSubFeatureRef.current
+      );
+      const uniqueName = generateUniquePresetName(rawName || moduleLabel, presets);
+      const now = Date.now();
+      const entry: UserPreset = {
+        id: `preset_${now}_${Math.random().toString(36).slice(2, 6)}`,
+        name: uniqueName,
+        moduleLabel,
+        code: handleExportAppStateCode(),
+        createdAt: now,
+        updatedAt: now,
+      };
+      const next = [entry, ...presets];
+      setPresets(next);
+      const res = await saveUserPresets(next);
+      if (res.ok) {
+        showTopToast(`已收藏预设：${uniqueName}`, 'ok', 2200);
+      } else {
+        showTopToast(res.error ?? '预设保存失败', 'warn', 3200);
+      }
+    },
+    [presets, handleExportAppStateCode, showTopToast]
+  );
+
+  const handleLoadPreset = useCallback(
+    (preset: UserPreset) => {
+      const decoded = importAppStateCode(preset.code);
+      if (!decoded.ok) {
+        showTopToast(`预设解析失败：${decoded.error}`, 'warn', 3000);
+        return;
+      }
+      handleImportAppState(decoded.state);
+      showTopToast(`已加载预设：${preset.name}`, 'ok', 2200);
+    },
+    [handleImportAppState, showTopToast]
+  );
+
+  const handleOverwritePreset = useCallback(
+    async (preset: UserPreset) => {
+      const moduleLabel = getDefaultPresetModuleName(
+        workspaceModeRef.current,
+        configRef.current.alphaMode,
+        quickSubFeatureRef.current
+      );
+      const code = handleExportAppStateCode();
+      const next = presets.map((p) =>
+        p.id === preset.id ? { ...p, code, moduleLabel, updatedAt: Date.now() } : p
+      );
+      setPresets(next);
+      const res = await saveUserPresets(next);
+      if (res.ok) {
+        showTopToast(`已更新预设：${preset.name}`, 'ok', 2200);
+      } else {
+        showTopToast(res.error ?? '预设更新失败', 'warn', 3200);
+      }
+    },
+    [presets, handleExportAppStateCode, showTopToast]
+  );
+
+  const handleRenamePreset = useCallback(
+    async (presetId: string, nextName: string) => {
+      const clean = nextName.trim();
+      if (!clean) return;
+      const next = presets.map((p) =>
+        p.id === presetId ? { ...p, name: clean, updatedAt: Date.now() } : p
+      );
+      setPresets(next);
+      await saveUserPresets(next);
+    },
+    [presets]
+  );
+
+  const handleDeletePreset = useCallback(
+    async (presetId: string) => {
+      const next = presets.filter((p) => p.id !== presetId);
+      setPresets(next);
+      await saveUserPresets(next);
+    },
+    [presets]
+  );
+
+  const handleClearAllCache = useCallback(async () => {
+    await clearAllAppStorage();
+    setPresets([]);
+    setHistory([]);
+    setActiveHistoryId(null);
+    setRetentionMode('off');
+    retentionModeRef.current = 'off';
+    setAutoSaveConfig({ enabled: false, intervalSec: 60 });
+    setAppTheme('neon-dark');
+    applyAppTheme('neon-dark');
+    setSoundEnabled(true);
+    setSoundVolume(1);
+    handleImportAppState(
+      {
+        config: createDefaultConfig(),
+        workspaceMode: 'template',
+        quickSubFeature: 'note_position',
+        quickConfig: createDefaultQuickPositionConfig(),
+        aqConfig: createDefaultAqConvertConfig(),
+        argConfig: createDefaultArgConvertConfig(),
+        spacingConfig: createDefaultSpacingConvertConfig(7.5),
+        spectrumConfig: createDefaultHoldSpectrumConfig(),
+        organizeConfig: createDefaultChartOrganizeConfig(),
+        beatSwapConfig: createDefaultBeatSwapConfig(),
+        fakeFixConfig: createDefaultFakeFixConfig(),
+        playbackBpm: 120,
+        playbackDiv: 16,
+        baseRingSpeed: 7.5,
+        trackPlaybackRate: 1,
+        trackLoop: true,
+      },
+      { silent: true }
+    );
+    lastSavedCodeRef.current = '';
+    isDirtyRef.current = false;
+    showTopToast('已清空本地缓存并恢复默认设置', 'info', 2600);
+  }, [handleImportAppState, showTopToast]);
+
+  // Startup hydration: welcome toast, presets, persisted history, and retained workspace state
+  useEffect(() => {
+    let cancelled = false;
+    const savedName = loadUsername();
+    if (savedName) {
+      showTopToast(`欢迎回来！${savedName}`, 'info', 3000);
+    }
+
+    (async () => {
+      const [loadedPresets, loadedHistory] = await Promise.all([
+        loadUserPresets(),
+        loadPersistedHistory(),
+      ]);
+      if (cancelled) return;
+      if (loadedPresets.length > 0) setPresets(loadedPresets);
+      if (loadedHistory.length > 0) setHistory(loadedHistory);
+
+      const mode = retentionModeRef.current;
+      if (mode === 'session' || mode === 'persistent') {
+        const snap = await loadWorkspaceSnapshot(mode);
+        if (!cancelled && snap) {
+          const decoded = importAppStateCode(snap);
+          if (decoded.ok) {
+            handleImportAppState(decoded.state, { silent: true });
+            lastSavedCodeRef.current = snap;
+          }
+        }
+      }
+      if (!cancelled) {
+        requestAnimationFrame(() => {
+          if (!lastSavedCodeRef.current) {
+            lastSavedCodeRef.current = handleExportAppStateCode();
+          }
+          isDirtyRef.current = false;
+          hydratedRef.current = true;
+        });
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Mark workspace dirty after initial hydration whenever any core workspace setting changes
+  useEffect(() => {
+    if (!hydratedRef.current) return;
+    isDirtyRef.current = true;
+  }, [
+    config,
+    workspaceMode,
+    quickSubFeature,
+    quickConfig,
+    aqConfig,
+    argConfig,
+    spacingConfig,
+    spectrumConfig,
+    organizeConfig,
+    beatSwapConfig,
+    fakeFixConfig,
+    playbackBpm,
+    playbackDiv,
+    baseRingSpeed,
+    trackPlaybackRate,
+    trackLoop,
+  ]);
+
+  // Persist user playback habits cleanly (skip transient audio-locked playbackRate)
+  useEffect(() => {
+    if (!hydratedRef.current) return;
+    patchUserHabits({ baseRingSpeed, trackLoop });
+  }, [baseRingSpeed, trackLoop]);
+
+  useEffect(() => {
+    if (!hydratedRef.current || audioRateLocked) return;
+    patchUserHabits({ trackPlaybackRate });
+  }, [trackPlaybackRate, audioRateLocked]);
+
+  // Persist generation history to IndexedDB + gzip (debounced 400ms)
+  useEffect(() => {
+    if (!hydratedRef.current) return;
+    const t = window.setTimeout(() => {
+      void savePersistedHistory(history);
+    }, 400);
+    return () => window.clearTimeout(t);
+  }, [history]);
+
+  // Timed auto-save (optional, default OFF)
+  useEffect(() => {
+    if (!autoSaveConfig.enabled || retentionMode === 'off') return;
+    const ms = Math.max(10_000, autoSaveConfig.intervalSec * 1000);
+    const id = window.setInterval(async () => {
+      if (!isDirtyRef.current) return;
+      const code = handleExportAppStateCode();
+      if (code === lastSavedCodeRef.current) {
+        isDirtyRef.current = false;
+        return;
+      }
+      const res = await saveWorkspaceSnapshot(retentionMode, code);
+      if (res.ok) {
+        lastSavedCodeRef.current = code;
+        isDirtyRef.current = false;
+        showTopToast('已自动保存', 'ok', 1800);
+      }
+    }, ms);
+    return () => window.clearInterval(id);
+  }, [autoSaveConfig, retentionMode, handleExportAppStateCode, showTopToast]);
+
+  // Unload behavior:
+  // - 'session': save once synchronously to sessionStorage on pagehide so F5 refresh preserves state
+  // - 'persistent': prompt user if there are unsaved modifications
+  useEffect(() => {
+    const onPageHide = () => {
+      if (retentionModeRef.current === 'session') {
+        saveSessionSnapshotSync(handleExportAppStateCode());
+      }
+    };
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (retentionModeRef.current === 'session') {
+        saveSessionSnapshotSync(handleExportAppStateCode());
+        return;
+      }
+      if (retentionModeRef.current === 'persistent' && isDirtyRef.current) {
+        const curCode = handleExportAppStateCode();
+        if (curCode !== lastSavedCodeRef.current) {
+          e.preventDefault();
+          e.returnValue = '';
+        } else {
+          isDirtyRef.current = false;
+        }
+      }
+    };
+    window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => {
+      window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('beforeunload', onBeforeUnload);
+    };
+  }, [handleExportAppStateCode]);
 
   const handleExplicitGenerate = useCallback(() => {
     playGenerate();
@@ -1416,7 +1986,7 @@ export const App: React.FC = () => {
 
       if (quickSubFeatureRef.current === 'chart_organize') {
         const curOrg = organizeConfigRef.current;
-        const nextRes = runChartOrganize(curOrg);
+        const nextRes = runChartOrganize(curOrg, baseRingSpeedRef.current);
         autoRefreshOutputRef.current = true;
         setAutoRefreshOutput(true);
         setEditableOutput(nextRes.outputText);
@@ -1556,6 +2126,83 @@ export const App: React.FC = () => {
         return;
       }
 
+      if (quickSubFeatureRef.current === 'spacing_sv') {
+        const curSpc = spacingConfigRef.current;
+        const curHs = baseRingSpeedRef.current;
+        const nextSeed = generateRandomSeed(curSpc.randomSeed);
+        const nextSpc: SpacingConvertConfig = { ...curSpc, randomSeed: nextSeed };
+        const nextRes = generateSpacingConvertResult(nextSpc, curHs);
+        setSpacingConfig(nextSpc);
+        autoRefreshOutputRef.current = true;
+        setAutoRefreshOutput(true);
+        setEditableOutput(nextRes.outputText);
+        setSelectedSlotIndex(null);
+        setOutputFlash((n) => n + 1);
+        setPulseGenerate(true);
+        setTimeout(() => setPulseGenerate(false), 260);
+
+        const hasError = !nextRes.ok || !nextRes.allValid || Boolean(nextRes.alphaOutputReport?.hasErrors);
+        const hasWarn = Boolean(nextRes.alphaOutputReport?.hasWarnings);
+        const status: HistoryEntryStatus = hasError ? 'error' : hasWarn ? 'warn' : 'ok';
+        const firstWarn = nextRes.alphaOutputReport?.issues.find((i) => i.severity === 'warning')?.message;
+        const statusTitle = hasError
+          ? nextRes.errorMessage ?? '生成失败'
+          : hasWarn
+          ? firstWarn ?? '存在警告'
+          : '生成完成';
+        const charCount = nextRes.outputText.length;
+        const modeTag = nextSpc.syncAfterFirstHit ? '同步结束SV' : '两段独立';
+        const summary = `音符间距变速(${modeTag}) · 变速${nextSpc.leadDurationExpr} · ${nextSpc.groupSlotCount}槽/组 · ${charCount}字`;
+
+        const latest = historyRef.current[0];
+        if (
+          latest &&
+          latest.workspaceMode === 'quick' &&
+          latest.quickSubFeature === 'spacing_sv' &&
+          latest.spacingConfig &&
+          areSpacingConvertConfigsEqualIgnoringSeed(nextSpc, latest.spacingConfig) &&
+          Math.abs(curHs - (latest.baseRingSpeed ?? 7.5)) < 1e-4
+        ) {
+          const updatedEntry: HistoryEntry = {
+            ...latest,
+            timestamp: formatNowTime(),
+            summary,
+            charCount,
+            status,
+            statusTitle,
+            outputText: nextRes.outputText || nextRes.errorMessage || '生成失败',
+            spacingConfig: cloneSpacingConvertConfig(nextSpc),
+            baseRingSpeed: curHs,
+            seedRefreshCount: (latest.seedRefreshCount ?? 0) + 1,
+          };
+          setHistory((prev) =>
+            prev.length > 0 ? [updatedEntry, ...prev.slice(1)] : [updatedEntry]
+          );
+          setActiveHistoryId(latest.id);
+          setHistoryRefreshSignal({ id: latest.id, tick: Date.now() });
+          return;
+        }
+
+        const id = `hist_${Date.now()}_${historySeq++}`;
+        const entry: HistoryEntry = {
+          id,
+          timestamp: formatNowTime(),
+          summary,
+          charCount,
+          status,
+          statusTitle,
+          outputText: nextRes.outputText || nextRes.errorMessage || '生成失败',
+          config: cloneConfig(configRef.current),
+          workspaceMode: 'quick',
+          quickSubFeature: 'spacing_sv',
+          spacingConfig: cloneSpacingConvertConfig(nextSpc),
+          baseRingSpeed: curHs,
+        };
+        setHistory((prev) => [entry, ...prev].slice(0, 50));
+        setActiveHistoryId(id);
+        return;
+      }
+
       if (quickSubFeatureRef.current === 'arg_sv') {
         const curArg = argConfigRef.current;
         const curHs = baseRingSpeedRef.current;
@@ -1636,6 +2283,11 @@ export const App: React.FC = () => {
       if (quickSubFeatureRef.current === 'aq_sv') {
         const curAq = aqConfigRef.current;
         const curHs = baseRingSpeedRef.current;
+        if (aqDebounceTimerRef.current) {
+          window.clearTimeout(aqDebounceTimerRef.current);
+          aqDebounceTimerRef.current = 0;
+        }
+        setDebouncedAqConfig(curAq);
         const nextRes = convertChartToAqSv(curAq, curHs);
         autoRefreshOutputRef.current = true;
         setAutoRefreshOutput(true);
@@ -1946,6 +2598,17 @@ export const App: React.FC = () => {
         setBaseRingSpeed(entry.baseRingSpeed);
       }
       setSelectedSlotIndex(null);
+    } else if (entry.workspaceMode === 'quick' && entry.quickSubFeature === 'spacing_sv' && entry.spacingConfig) {
+      workspaceModeRef.current = 'quick';
+      quickSubFeatureRef.current = 'spacing_sv';
+      setWorkspaceMode('quick');
+      setQuickSubFeature('spacing_sv');
+      setConfig((prev) => ({ ...prev, alphaMode: true }));
+      setSpacingConfig(cloneSpacingConvertConfig(entry.spacingConfig));
+      if (entry.baseRingSpeed !== undefined) {
+        setBaseRingSpeed(entry.baseRingSpeed);
+      }
+      setSelectedSlotIndex(null);
     } else if (entry.workspaceMode === 'quick' && entry.quickSubFeature === 'arg_sv' && entry.argConfig) {
       workspaceModeRef.current = 'quick';
       quickSubFeatureRef.current = 'arg_sv';
@@ -2029,6 +2692,12 @@ export const App: React.FC = () => {
       !e.altKey;
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        e.stopPropagation();
+        void handleManualSaveState();
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault();
         handleExplicitGenerate();
@@ -2092,7 +2761,7 @@ export const App: React.FC = () => {
       window.removeEventListener('contextmenu', onContextMenu);
       window.removeEventListener('wheel', onGlobalWheel);
     };
-  }, [handleExplicitGenerate]);
+  }, [handleExplicitGenerate, handleManualSaveState]);
 
   const isArgPreCurveActive =
     isArgActive &&
@@ -2115,17 +2784,122 @@ export const App: React.FC = () => {
 
   const effectiveCurveConfig: GeneratorConfig = useMemo(() => {
     if (!isQuickActive) return config;
+    if (isSpacingActive) {
+      const effTarget: SpacingCurveTarget =
+        spacingConfig.syncAfterFirstHit &&
+        (spacingCurveTarget === 's2_spacing' || spacingCurveTarget === 's2_overall')
+          ? 's1_overall'
+          : spacingCurveTarget;
+      const isS1 = effTarget === 's1_spacing' || effTarget === 's1_overall';
+      const isOv = effTarget === 's1_overall' || effTarget === 's2_overall';
+      const st = isS1 ? spacingConfig.stage1 : spacingConfig.stage2;
+
+      if (isOv) {
+        const varId = isS1 ? SPACING_S1_OVERALL_VAR_ID : SPACING_S2_OVERALL_VAR_ID;
+        const isOvPos = st.overallControlMode === 'note_position';
+        const endTargetR = isS1
+          ? spacingResult.spacingStage1TargetEndR !== undefined &&
+            Number.isFinite(spacingResult.spacingStage1TargetEndR)
+            ? spacingResult.spacingStage1TargetEndR
+            : st.destroyRadius
+          : st.destroyRadius;
+        const ovSamples = isS1
+          ? spacingResult.spacingOverallSamples
+          : spacingResult.spacingStage2OverallSamples;
+        const derivedSamples = Math.max(17, Math.min(ovSamples?.length ?? 81, 129));
+        let effectiveFormula = st.overallFormula;
+        if (isOvPos && st.overallMode === 'formula' && st.alignOverallFormulaToDestroy) {
+          if (isS1) {
+            const alignOffset = computeQuickFormulaAlignOffset(
+              st.overallFormula,
+              endTargetR,
+              spacingConfig.randomSeed
+            );
+            if (alignOffset !== null && Math.abs(alignOffset) >= 1e-6) {
+              const cleanAbs = Number(Math.abs(alignOffset).toFixed(6));
+              const signOp = alignOffset >= 0 ? '+' : '-';
+              effectiveFormula = `(${st.overallFormula}) ${signOp} ${cleanAbs}`;
+            }
+          } else {
+            const compiled = compileMathExpression(st.overallFormula, { allowedVars: ['t'] });
+            if (compiled.ok) {
+              try {
+                const fRef = compiled.evaluate(
+                  { t: spacingResult.spacingRefHitT ?? 0.5 },
+                  spacingConfig.randomSeed
+                );
+                const alignOffset = Number.isFinite(fRef) ? st.destroyRadius - fRef : null;
+                if (alignOffset !== null && Math.abs(alignOffset) >= 1e-6) {
+                  const cleanAbs = Number(Math.abs(alignOffset).toFixed(6));
+                  const signOp = alignOffset >= 0 ? '+' : '-';
+                  effectiveFormula = `(${st.overallFormula}) ${signOp} ${cleanAbs}`;
+                }
+              } catch {
+                // ignore
+              }
+            }
+          }
+        }
+        return {
+          ...config,
+          alphaMode: false,
+          xVars: [
+            {
+              id: varId,
+              name: isOvPos ? 'r' : 'sv',
+              userNamed: true,
+              mode: st.overallMode,
+              channel:
+                isS1 && isOvPos
+                  ? { ...st.overallChannel, rightValue: endTargetR }
+                  : st.overallChannel,
+              formula: effectiveFormula,
+            },
+          ],
+          activeVarId: varId,
+          sampleCount: derivedSamples,
+          precision: spacingConfig.precision,
+          randomSeed: spacingConfig.randomSeed,
+        };
+      }
+
+      const varId = isS1 ? SPACING_S1_RATIO_VAR_ID : SPACING_S2_RATIO_VAR_ID;
+      const spSamples = isS1 ? spacingResult.samples : spacingResult.spacingStage2RatioSamples;
+      const derivedSamples = Math.max(17, Math.min(spSamples?.length ?? 81, 129));
+      return {
+        ...config,
+        alphaMode: false,
+        xVars: [
+          {
+            id: varId,
+            name: 's',
+            userNamed: true,
+            mode: st.spacingMode,
+            channel: st.spacingChannel,
+            formula: st.spacingFormula,
+          },
+        ],
+        activeVarId: varId,
+        sampleCount: derivedSamples,
+        precision: spacingConfig.precision,
+        randomSeed: spacingConfig.randomSeed,
+      };
+    }
     if (isArgActive) {
       if (isArgPreCurveActive) {
         const pre = argConfig.preAdvance;
         const isPrePos = pre.controlMode === 'note_position';
+        const effectivePreEndR =
+          argResult.argPreTargetEndR !== undefined && Number.isFinite(argResult.argPreTargetEndR)
+            ? argResult.argPreTargetEndR
+            : pre.destroyRadius;
         const preSamplesLen = argResult.argPreSamples?.length ?? 65;
         const derivedSamples = Math.max(17, Math.min(preSamplesLen, 129));
         let effectiveFormula = pre.formula;
         if (isPrePos && pre.mode === 'formula' && pre.alignFormulaEndToDestroy) {
           const alignOffset = computeQuickFormulaAlignOffset(
             pre.formula,
-            pre.destroyRadius,
+            effectivePreEndR,
             argConfig.randomSeed
           );
           if (alignOffset !== null && Math.abs(alignOffset) >= 1e-6) {
@@ -2144,7 +2918,7 @@ export const App: React.FC = () => {
               userNamed: true,
               mode: pre.mode,
               channel: isPrePos
-                ? { ...pre.channel, rightValue: pre.destroyRadius }
+                ? { ...pre.channel, rightValue: effectivePreEndR }
                 : pre.channel,
               formula: effectiveFormula,
             },
@@ -2236,25 +3010,100 @@ export const App: React.FC = () => {
     isQuickActive,
     isArgActive,
     isArgPreCurveActive,
+    isSpacingActive,
+    spacingCurveTarget,
     config,
     quickConfig,
     quickDurRes,
     argConfig,
     argResult.samples.length,
     argResult.argPreSamples?.length,
+    argResult.argPreTargetEndR,
+    spacingConfig,
+    spacingResult.samples.length,
+    spacingResult.spacingOverallSamples?.length,
+    spacingResult.spacingStage2RatioSamples?.length,
+    spacingResult.spacingStage2OverallSamples?.length,
+    spacingResult.spacingStage1TargetEndR,
+    spacingResult.spacingRefHitT,
   ]);
+
+  const effectiveSpacingTarget: SpacingCurveTarget =
+    spacingConfig.syncAfterFirstHit &&
+    (spacingCurveTarget === 's2_spacing' || spacingCurveTarget === 's2_overall')
+      ? 's1_overall'
+      : spacingCurveTarget;
+  const isSpacingS1OverallPos =
+    isSpacingActive &&
+    effectiveSpacingTarget === 's1_overall' &&
+    spacingConfig.stage1.overallControlMode === 'note_position';
+  const isSpacingS2OverallPos =
+    isSpacingActive &&
+    effectiveSpacingTarget === 's2_overall' &&
+    spacingConfig.stage2.overallControlMode === 'note_position';
+  const isSpacingOverallPosActive = isSpacingS1OverallPos || isSpacingS2OverallPos;
 
   const isAllLanesMonitor =
     isAqActive ||
     isSpectrumActive ||
     isBeatSwapActive ||
     isFakeFixActive ||
-    (isArgActive && argPreviewMode === 'all_lanes') ||
+    isArgActive ||
+    isSpacingActive ||
     (isOrganizeActive && organizePreviewMode === 'all_lanes');
+
+  const currentPresetModuleLabel = useMemo(
+    () => getDefaultPresetModuleName(workspaceMode, config.alphaMode, quickSubFeature),
+    [workspaceMode, config.alphaMode, quickSubFeature]
+  );
+  const defaultPresetName = useMemo(
+    () => generateUniquePresetName(currentPresetModuleLabel, presets),
+    [currentPresetModuleLabel, presets]
+  );
 
   return (
     <>
-    <SettingsMenu theme={appTheme} onThemeChange={handleThemeChange} />
+    {topToast &&
+      typeof document !== 'undefined' &&
+      createPortal(
+        <div
+          key={topToast.id}
+          className={`app-top-toast tone-${topToast.tone}`}
+          role="status"
+          aria-live="polite"
+        >
+          {topToast.tone === 'ok' ? (
+            <CheckCircle2 size={14} />
+          ) : topToast.tone === 'warn' ? (
+            <AlertTriangle size={14} />
+          ) : (
+            <Sparkles size={14} />
+          )}
+          <span>{topToast.text}</span>
+        </div>,
+        document.body
+      )}
+    <SettingsMenu
+      theme={appTheme}
+      onThemeChange={handleThemeChange}
+      retentionMode={retentionMode}
+      onRetentionModeChange={handleRetentionModeChange}
+      autoSaveConfig={autoSaveConfig}
+      onAutoSaveConfigChange={handleAutoSaveConfigChange}
+      onClearAllCache={handleClearAllCache}
+    />
+    <PresetLibraryModal
+      open={presetsOpen}
+      presets={presets}
+      defaultPresetName={defaultPresetName}
+      currentModuleLabel={currentPresetModuleLabel}
+      onClose={() => setPresetsOpen(false)}
+      onSaveNewPreset={handleSaveNewPreset}
+      onLoadPreset={handleLoadPreset}
+      onOverwritePreset={handleOverwritePreset}
+      onRenamePreset={handleRenamePreset}
+      onDeletePreset={handleDeletePreset}
+    />
     <main className={activeAlphaUi ? 'app-shell has-monitor' : 'app-shell'}>
       <div
         className={
@@ -2274,7 +3123,21 @@ export const App: React.FC = () => {
             aqConfig={aqConfig}
             argConfig={argConfig}
             argPreEndSv={argResult.argPreEndSv ?? 1}
+            argActiveNoteCount={argResult.argActiveNoteCount ?? 0}
+            argPreTargetEndR={argResult.argPreTargetEndR}
             argCurveTarget={argCurveTarget}
+            spacingConfig={spacingConfig}
+            spacingCurveTarget={effectiveSpacingTarget}
+            spacingActiveNoteCount={spacingResult.spacingActiveNoteCount ?? 0}
+            spacingStage1DurSec={spacingResult.spacingStage1DurSec ?? 1.6}
+            spacingStage2DurSec={spacingResult.spacingStage2DurSec ?? 1.6}
+            spacingStage1EndSv={spacingResult.spacingStage1EndSv ?? 1}
+            spacingStage1SpacingEnd={
+              spacingResult.spacingStage1SpacingEnd ?? spacingConfig.stage1.spacingChannel.rightValue
+            }
+            spacingSyncedPostSv={spacingResult.spacingSyncedPostSv ?? 1}
+            spacingStage1TargetEndR={spacingResult.spacingStage1TargetEndR}
+            spacingStage2RefHitT={spacingResult.spacingRefHitT ?? 0.5}
             spectrumConfig={spectrumConfig}
             audioData={audioData}
             organizeConfig={organizeConfig}
@@ -2296,6 +3159,10 @@ export const App: React.FC = () => {
             onArgPreChange={handleArgPreChange}
             onArgPreChannelChange={handleArgPreChannelChange}
             onArgCurveTargetChange={setArgCurveTarget}
+            onSpacingChange={handleSpacingChange}
+            onSpacingStageChange={handleSpacingStageChange}
+            onSpacingStageChannelChange={handleSpacingStageChannelChange}
+            onSpacingCurveTargetChange={setSpacingCurveTarget}
             onSpectrumChange={handleSpectrumChange}
             onAudioDataChange={setAudioData}
             onSpectrumAudioSync={handleSpectrumAudioSync}
@@ -2318,6 +3185,8 @@ export const App: React.FC = () => {
             onRgbAxisChannelChange={handleRgbAxisChannelChange}
             onExportAppStateCode={handleExportAppStateCode}
             onImportAppState={handleImportAppState}
+            presetCount={presets.length}
+            onOpenPresets={() => setPresetsOpen(true)}
             onGenerate={handleExplicitGenerate}
           />
 
@@ -2336,7 +3205,17 @@ export const App: React.FC = () => {
           <CurveCard
             config={effectiveCurveConfig}
             samples={
-              isArgPreCurveActive && argResult.argPreSamples
+              isSpacingActive
+                ? effectiveSpacingTarget === 's1_overall' && spacingResult.spacingOverallSamples
+                  ? spacingResult.spacingOverallSamples
+                  : effectiveSpacingTarget === 's2_spacing' &&
+                    spacingResult.spacingStage2RatioSamples
+                  ? spacingResult.spacingStage2RatioSamples
+                  : effectiveSpacingTarget === 's2_overall' &&
+                    spacingResult.spacingStage2OverallSamples
+                  ? spacingResult.spacingStage2OverallSamples
+                  : spacingResult.samples
+                : isArgPreCurveActive && argResult.argPreSamples
                 ? argResult.argPreSamples
                 : result.samples
             }
@@ -2345,6 +3224,8 @@ export const App: React.FC = () => {
             showPlaybackBpmDiv={!isQuickActive && config.alphaMode}
             invertYAxis={
               (isQuickPosActive && quickConfig.invertYAxis) ||
+              (isSpacingS1OverallPos && spacingConfig.stage1.invertYAxis) ||
+              (isSpacingS2OverallPos && spacingConfig.stage2.invertYAxis) ||
               (isArgPreCurveActive &&
                 argConfig.preAdvance.controlMode === 'note_position' &&
                 argConfig.preAdvance.invertYAxis) ||
@@ -2355,16 +3236,20 @@ export const App: React.FC = () => {
             }
             showInvertYAxisToggle={
               isQuickPosActive ||
+              isSpacingOverallPosActive ||
               (isArgPreCurveActive && argConfig.preAdvance.controlMode === 'note_position') ||
               (isArgActive && !isArgPreCurveActive && argConfig.controlMode === 'note_position')
             }
             onInvertYAxisChange={(invertYAxis) => {
-              if (isArgPreCurveActive) handleArgPreChange({ invertYAxis });
+              if (isSpacingS1OverallPos) handleSpacingStageChange('stage1', { invertYAxis });
+              else if (isSpacingS2OverallPos) handleSpacingStageChange('stage2', { invertYAxis });
+              else if (isArgPreCurveActive) handleArgPreChange({ invertYAxis });
               else if (isArgActive) handleArgChange({ invertYAxis });
               else handleQuickChange({ invertYAxis });
             }}
             lockEndAnchor={
               (isQuickPosActive && quickConfig.positionMode !== 'slide') ||
+              isSpacingS1OverallPos ||
               (isArgPreCurveActive && argConfig.preAdvance.controlMode === 'note_position') ||
               (isArgActive && !isArgPreCurveActive && argConfig.controlMode === 'note_position')
             }
@@ -2390,6 +3275,24 @@ export const App: React.FC = () => {
                       jlineNeg: -4.8,
                       jlinePos: 4.8,
                     }
+                : isSpacingOverallPosActive
+                ? (() => {
+                    const st = isSpacingS1OverallPos
+                      ? spacingConfig.stage1
+                      : spacingConfig.stage2;
+                    return {
+                      spawnVal: st.spawnRadius,
+                      destroyVal: st.destroyRadius,
+                      appearVal:
+                        st.spawnRadius -
+                        (Math.abs(st.destroyRadius - st.spawnRadius) <= 1e-6
+                          ? 1
+                          : Math.sign(st.destroyRadius - st.spawnRadius)) *
+                          2.5,
+                      jlineNeg: -4.8,
+                      jlinePos: 4.8,
+                    };
+                  })()
                 : isArgPreCurveActive && argConfig.preAdvance.controlMode === 'note_position'
                 ? {
                     spawnVal: argConfig.preAdvance.spawnRadius,
@@ -2422,9 +3325,45 @@ export const App: React.FC = () => {
                   }
                 : null
             }
+            refHitMarker={
+              isSpacingActive &&
+              (effectiveSpacingTarget === 's2_spacing' ||
+                effectiveSpacingTarget === 's2_overall')
+                ? (() => {
+                    const maxN = spacingResult.spacingActiveNoteCount ?? 0;
+                    const refIdx =
+                      maxN <= 0
+                        ? 0
+                        : Math.max(
+                            0,
+                            Math.min(maxN, Math.round(spacingConfig.stage2.refNoteIndex ?? 2))
+                          );
+                    const tHit = spacingResult.spacingRefHitT ?? 0.5;
+                    if (isSpacingS2OverallPos) {
+                      return {
+                        t: tHit,
+                        value: spacingConfig.stage2.destroyRadius,
+                        label:
+                          refIdx === 0
+                            ? `段末 (${spacingConfig.stage2.destroyRadius})`
+                            : `参照#${refIdx} 判定 (${spacingConfig.stage2.destroyRadius})`,
+                      };
+                    }
+                    return {
+                      t: tHit,
+                      label: refIdx === 0 ? '段末' : `参照#${refIdx} 判定`,
+                    };
+                  })()
+                : null
+            }
             playbackDurationOverrideSec={
               isQuickPosActive && quickDurRes.ok
                 ? quickDurRes.actualDurationSec
+                : isSpacingActive
+                ? effectiveSpacingTarget === 's1_spacing' ||
+                  effectiveSpacingTarget === 's1_overall'
+                  ? spacingResult.spacingStage1DurSec ?? null
+                  : spacingResult.spacingStage2DurSec ?? null
                 : isArgPreCurveActive && argResult.argPreDurSec
                 ? argResult.argPreDurSec
                 : isArgActive && argDurRes.ok
@@ -2433,14 +3372,24 @@ export const App: React.FC = () => {
             }
             isNotePositionMode={
               isQuickPosActive ||
+              isSpacingActive ||
               (isArgPreCurveActive && argConfig.preAdvance.controlMode === 'note_position') ||
               (isArgActive && !isArgPreCurveActive && argConfig.controlMode === 'note_position')
             }
             notePositionBpm={
-              isArgActive ? argResult.hoistedBpm ?? argConfig.fallbackBpm : quickConfig.bpm
+              isSpacingActive
+                ? spacingResult.hoistedBpm ?? spacingConfig.fallbackBpm
+                : isArgActive
+                ? argResult.hoistedBpm ?? argConfig.fallbackBpm
+                : quickConfig.bpm
             }
             notePositionDurationSec={
-              isArgPreCurveActive
+              isSpacingActive
+                ? effectiveSpacingTarget === 's1_spacing' ||
+                  effectiveSpacingTarget === 's1_overall'
+                  ? spacingResult.spacingStage1DurSec ?? 0
+                  : spacingResult.spacingStage2DurSec ?? 0
+                : isArgPreCurveActive
                 ? argResult.argPreDurSec ?? 0
                 : isArgActive
                 ? argDurRes.ok
@@ -2451,7 +3400,19 @@ export const App: React.FC = () => {
                 : 0
             }
             curveTitleSuffix={
-              isArgActive
+              isSpacingActive
+                ? effectiveSpacingTarget === 's1_spacing'
+                  ? '击打前间距曲线'
+                  : effectiveSpacingTarget === 's1_overall'
+                  ? isSpacingS1OverallPos
+                    ? '击打前整体位置曲线'
+                    : '击打前整体 SV 曲线'
+                  : effectiveSpacingTarget === 's2_spacing'
+                  ? '击打后间距曲线'
+                  : isSpacingS2OverallPos
+                  ? '击打后整体位置曲线'
+                  : '击打后整体 SV 曲线'
+                : isArgActive
                 ? isArgPreCurveActive
                   ? argConfig.preAdvance.controlMode === 'note_position'
                     ? '预行进位置曲线'
@@ -2469,7 +3430,7 @@ export const App: React.FC = () => {
           )}
           <OutputCard
             result={liveOutputResult}
-            outputText={editableOutput}
+            outputText={displayedOutput}
             alphaMode={activeAlphaUi}
             alphaClampBounds={config.alphaClampBounds}
             flashTrigger={outputFlash}
@@ -2498,8 +3459,6 @@ export const App: React.FC = () => {
               previewModeToggle={
                 isOrganizeActive
                   ? { mode: organizePreviewMode, onChange: setOrganizePreviewMode }
-                  : isArgActive
-                  ? { mode: argPreviewMode, onChange: setArgPreviewMode }
                   : undefined
               }
               emptySubtitle={
@@ -2509,7 +3468,7 @@ export const App: React.FC = () => {
                   ? '请在左侧输入谱面段落并生成拍位互换/特效预览'
                   : isFakeFixActive
                   ? '请在左侧输入包含 FAKE 音符的谱面段落'
-                  : isArgActive
+                  : isArgActive || isSpacingActive
                   ? '请在左侧输入待转换的谱面段落'
                   : isOrganizeActive
                   ? '请在左侧输入待整理的谱面段落'
@@ -2537,8 +3496,6 @@ export const App: React.FC = () => {
               previewModeToggle={
                 isOrganizeActive
                   ? { mode: organizePreviewMode, onChange: setOrganizePreviewMode }
-                  : isArgActive
-                  ? { mode: argPreviewMode, onChange: setArgPreviewMode }
                   : undefined
               }
               onBaseRingSpeedChange={setBaseRingSpeed}

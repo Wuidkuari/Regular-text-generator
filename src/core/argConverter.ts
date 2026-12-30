@@ -49,6 +49,12 @@ import {
   SvFuncSegment,
   fitCurveToAlphaSvFunctions,
 } from './quickSvFuncFitter';
+import {
+  SourceSvCombineMode,
+  SourceSvTimeline,
+  emitComposedStreamSvTags,
+  extractSourceSvTimelineFromMainSlots,
+} from './svSuperposition';
 
 export const ARG_VAR_ID = 'arg_val';
 export const ARG_PRE_VAR_ID = 'arg_pre_val';
@@ -92,6 +98,8 @@ export interface ArgPreAdvanceConfig {
   svSynthesisMode: ArgSvSynthesisMode;
   sampleDiv: number;
   maxFuncDiv: number;
+  /** Reference note index in `note_position` mode: 0 = virtual note at end of pre-advance; 1..N = N-th migrated note group (default 1) */
+  refNoteIndex: number;
   spawnRadius: number;
   destroyRadius: number;
   invertYAxis: boolean;
@@ -173,6 +181,7 @@ export function createDefaultArgPreAdvanceConfig(): ArgPreAdvanceConfig {
     svSynthesisMode: 'sv_func',
     sampleDiv: 64,
     maxFuncDiv: 64,
+    refNoteIndex: 1,
     spawnRadius: DEFAULT_SPAWN_RADIUS,
     destroyRadius: DEFAULT_DESTROY_RADIUS,
     invertYAxis: false,
@@ -204,7 +213,7 @@ export function cloneArgPreAdvanceConfig(pre: ArgPreAdvanceConfig): ArgPreAdvanc
   };
 }
 
-function areChannelsEqual(ca: CurveChannelConfig, cb: CurveChannelConfig): boolean {
+export function areChannelsEqual(ca: CurveChannelConfig, cb: CurveChannelConfig): boolean {
   if (
     ca.easingId !== cb.easingId ||
     ca.power !== cb.power ||
@@ -243,6 +252,8 @@ export interface ArgConvertConfig {
   groupSlotCount: number;
   /** Empty = all notes; non-empty = migrate only matching note types (others remain in main) */
   targets: ArgNoteTarget[];
+  /** How to combine source chart `<SV*...>` tags when present: 'multiply' (default) | 'add' */
+  sourceSvCombineMode: SourceSvCombineMode;
   /** Independent Pre-Advance ("预行进") duration & SV curve settings (duration 0 = independent staggered approach) */
   preAdvance: ArgPreAdvanceConfig;
   /** When true, no extra constant SV tag is emitted after pre-advance (holds pre-advance's ending SV automatically) */
@@ -293,6 +304,7 @@ export function createDefaultArgConvertConfig(): ArgConvertConfig {
     leadDurationExpr: '4:1',
     groupSlotCount: 1,
     targets: [],
+    sourceSvCombineMode: 'multiply',
     preAdvance: createDefaultArgPreAdvanceConfig(),
     syncPostPreSvWithPreEnd: true,
     postPreSvValue: 0.05,
@@ -330,6 +342,7 @@ export function createDefaultArgConvertConfig(): ArgConvertConfig {
 export function cloneArgConvertConfig(cfg: ArgConvertConfig): ArgConvertConfig {
   return {
     ...cfg,
+    sourceSvCombineMode: cfg.sourceSvCombineMode === 'add' ? 'add' : 'multiply',
     targets: [...cfg.targets],
     preAdvance: cloneArgPreAdvanceConfig(cfg.preAdvance),
     channel: {
@@ -353,6 +366,7 @@ export function areArgConvertConfigsEqualIgnoringSeed(
     a.fallbackDiv !== b.fallbackDiv ||
     a.leadDurationExpr !== b.leadDurationExpr ||
     a.groupSlotCount !== b.groupSlotCount ||
+    (a.sourceSvCombineMode ?? 'multiply') !== (b.sourceSvCombineMode ?? 'multiply') ||
     a.syncPostPreSvWithPreEnd !== b.syncPostPreSvWithPreEnd ||
     Math.abs(a.postPreSvValue - b.postPreSvValue) > 1e-6 ||
     a.preOpEnabled !== b.preOpEnabled ||
@@ -389,6 +403,7 @@ export function areArgConvertConfigsEqualIgnoringSeed(
     pa.svSynthesisMode !== pb.svSynthesisMode ||
     pa.sampleDiv !== pb.sampleDiv ||
     pa.maxFuncDiv !== pb.maxFuncDiv ||
+    pa.refNoteIndex !== pb.refNoteIndex ||
     pa.spawnRadius !== pb.spawnRadius ||
     pa.destroyRadius !== pb.destroyRadius ||
     pa.invertYAxis !== pb.invertYAxis ||
@@ -410,12 +425,12 @@ export function analyzeArgSourceMeta(sourceChart: string): AqSourceMeta {
 // Exact Rational Whole-Note Arithmetic & Shortest Rest Decomposition
 // =========================================================================
 
-interface Rat {
+export interface Rat {
   n: number;
   d: number;
 }
 
-function gcdInt(a: number, b: number): number {
+export function gcdInt(a: number, b: number): number {
   let x = Math.abs(Math.round(a));
   let y = Math.abs(Math.round(b));
   while (y !== 0) {
@@ -426,7 +441,7 @@ function gcdInt(a: number, b: number): number {
   return x || 1;
 }
 
-function rat(n: number, d: number): Rat {
+export function rat(n: number, d: number): Rat {
   if (d === 0) return { n: 0, d: 1 };
   if (n === 0) return { n: 0, d: 1 };
   const sign = (n < 0 ? -1 : 1) * (d < 0 ? -1 : 1);
@@ -436,31 +451,31 @@ function rat(n: number, d: number): Rat {
   return { n: (sign * an) / g, d: ad / g };
 }
 
-function ratAdd(a: Rat, b: Rat): Rat {
+export function ratAdd(a: Rat, b: Rat): Rat {
   const g = gcdInt(a.d, b.d);
   const num = a.n * (b.d / g) + b.n * (a.d / g);
   const den = (a.d / g) * b.d;
   return rat(num, den);
 }
 
-function ratSub(a: Rat, b: Rat): Rat {
+export function ratSub(a: Rat, b: Rat): Rat {
   return ratAdd(a, { n: -b.n, d: b.d });
 }
 
-function ratCmp(a: Rat, b: Rat): number {
+export function ratCmp(a: Rat, b: Rat): number {
   const diff = a.n * b.d - b.n * a.d;
   return diff < 0 ? -1 : diff > 0 ? 1 : 0;
 }
 
-function ratKey(a: Rat): string {
+export function ratKey(a: Rat): string {
   return `${a.n}/${a.d}`;
 }
 
-function ratToNum(a: Rat): number {
+export function ratToNum(a: Rat): number {
   return a.d === 0 ? 0 : a.n / a.d;
 }
 
-function decimalToRat(val: number, maxDen = 10000): Rat {
+export function decimalToRat(val: number, maxDen = 10000): Rat {
   if (!Number.isFinite(val) || val <= 0) return rat(0, 1);
   // Check exact short decimal representation first (e.g. 1.5 -> 3/2, 0.25 -> 1/4)
   const s = val.toFixed(6).replace(/0+$/, '').replace(/\.$/, '');
@@ -497,7 +512,7 @@ function decimalToRat(val: number, maxDen = 10000): Rat {
   return rat(h1, Math.max(1, k1));
 }
 
-function formatCleanNum(v: number, decimals = 4): string {
+export function formatCleanNum(v: number, decimals = 4): string {
   if (!Number.isFinite(v)) return '0';
   const rounded = Number(v.toFixed(decimals));
   return String(Object.is(rounded, -0) || Math.abs(rounded) < 1e-9 ? 0 : rounded);
@@ -658,7 +673,7 @@ interface NativeEasingMapping {
   power?: number;
 }
 
-function mapEasingToAlphaTransition(
+export function mapEasingToAlphaTransition(
   easingId: string,
   channelPower: number
 ): NativeEasingMapping | null {
@@ -760,7 +775,7 @@ const DIRECT_SV_FIT_BASES: ReadonlyArray<{
  * Adaptive piecewise fitter for an arbitrary direct SV curve `evalSv(t)` over `[0, 1]`
  * into minimal MajdataAlpha `<SV*(v0,v1,dur,fn)>` segments within `maxFuncDiv`.
  */
-function fitDirectSvToAlphaFunctions(params: {
+export function fitDirectSvToAlphaFunctions(params: {
   evalSv: (t: number) => number;
   totalTicks: number;
   maxFuncDiv: number;
@@ -964,7 +979,7 @@ interface ParsedNoteClassification {
   headlessSlideToken: string;
 }
 
-function classifySingleNoteToken(rawTok: string): ParsedNoteClassification {
+export function classifySingleNoteToken(rawTok: string): ParsedNoteClassification {
   const tok = rawTok.trim();
   const bare = stripSquareBrackets(tok);
   const isTouchZone = /^[ABCDE]/i.test(bare);
@@ -1024,14 +1039,14 @@ function classifySingleNoteToken(rawTok: string): ParsedNoteClassification {
   };
 }
 
-interface NotePartitionResult {
+export interface NotePartitionResult {
   migrated: string[];
   remaining: string[];
   hasSlideMigrated: boolean;
   hasNonSlideMigrated: boolean;
 }
 
-function partitionSlotNotesByTargets(
+export function partitionSlotNotesByTargets(
   noteParts: string[],
   targets: ArgNoteTarget[]
 ): NotePartitionResult {
@@ -1123,7 +1138,7 @@ interface SpanRange {
   text: string;
 }
 
-interface ParsedMainSlot {
+export interface ParsedMainSlot {
   index: number;
   pos: Rat;
   dur: Rat;
@@ -1142,7 +1157,7 @@ interface ExtractedChartRegions {
   mainText: string;
 }
 
-function splitPreExistingOverlays(source: string): ExtractedChartRegions {
+export function splitPreExistingOverlays(source: string): ExtractedChartRegions {
   const lines = source.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
   const overlays: string[] = [];
   const mainLines: string[] = [];
@@ -1192,7 +1207,7 @@ function splitPreExistingOverlays(source: string): ExtractedChartRegions {
   return { preExistingOverlays: overlays, mainText: mainLines.join('\n') };
 }
 
-interface MainStreamParseResult {
+export interface MainStreamParseResult {
   slots: ParsedMainSlot[];
   trailingText: string;
   initialBpm: number;
@@ -1201,7 +1216,7 @@ interface MainStreamParseResult {
   mainStartsWithDiv: boolean;
 }
 
-function parseMainStreamWithSpans(
+export function parseMainStreamWithSpans(
   mainText: string,
   fallbackBpm: number,
   fallbackDiv: number
@@ -1440,7 +1455,7 @@ function parseMainStreamWithSpans(
 // Slot Wrapping Helper (for Split Note Streams)
 // =========================================================================
 
-function wrapStreamItems(
+export function wrapStreamItems(
   items: string[],
   wrapMode: WrapMode,
   wrapItemsPerLine: number,
@@ -1485,7 +1500,7 @@ function wrapStreamItems(
 // Main Generator Entry
 // =========================================================================
 
-const LIVE_V_NOTE_CMDS = new Set(['ALPHAV', 'COLORV', 'SIZEV', 'ANGLEV']);
+export const LIVE_V_NOTE_CMDS = new Set(['ALPHAV', 'COLORV', 'SIZEV', 'ANGLEV']);
 
 function parseSimaiBracketDurationRat(rawExpr: string, bpm: number): Rat {
   const s = rawExpr.trim();
@@ -1544,7 +1559,7 @@ function parseSingleSimaiDurPart(part: string, bpm: number, isWaitSecIfBare: boo
 }
 
 /** Estimate total active duration (in whole notes) of a migrated note token so live `*V` effects during Holds/Slides are included. */
-function estimateNoteEndOffsetRat(tok: string, bpm: number): Rat {
+export function estimateNoteEndOffsetRat(tok: string, bpm: number): Rat {
   const info = classifySingleNoteToken(tok);
   const brackets = Array.from(tok.matchAll(/\[([^\]]+)\]/g)).map((m) => m[1]);
   if (brackets.length === 0) return rat(0, 1);
@@ -1567,7 +1582,7 @@ function estimateNoteEndOffsetRat(tok: string, bpm: number): Rat {
 }
 
 /** Extract transition duration (in whole notes) if a live `*V` tag contains a `(v0,v1,dur,fn)` tuple. */
-function extractLiveTransitionDurRat(rawTag: string, bpm: number): Rat | null {
+export function extractLiveTransitionDurRat(rawTag: string, bpm: number): Rat | null {
   const star = rawTag.indexOf('*');
   if (star <= 1) return null;
   const body = rawTag.slice(star + 1, -1).trim();
@@ -1582,7 +1597,7 @@ function extractLiveTransitionDurRat(rawTag: string, bpm: number): Rat | null {
   return r.n > 0 ? r : null;
 }
 
-function extractTagKeyForState(rawTag: string): string {
+export function extractTagKeyForState(rawTag: string): string {
   const star = rawTag.indexOf('*');
   if (star <= 1) return rawTag;
   const cmd = rawTag.slice(1, star).trim();
@@ -1596,7 +1611,7 @@ function extractTagKeyForState(rawTag: string): string {
   return `${cmd}::*`;
 }
 
-function insertTagIntoFirstSlotOfRest(restItems: string[], prefixTags: string): string[] {
+export function insertTagIntoFirstSlotOfRest(restItems: string[], prefixTags: string): string[] {
   if (!prefixTags || restItems.length === 0) return restItems;
   const first = restItems[0];
   const m = first.match(/^(\{[^}]+\})([\s\S]*)$/);
@@ -1618,7 +1633,7 @@ interface ArgSvStageInput {
   alignFormulaEndToDestroy: boolean;
 }
 
-interface SynthesizedSvEventSpec {
+export interface SynthesizedSvEventSpec {
   offset: Rat;
   svExpr: string;
 }
@@ -1645,6 +1660,109 @@ interface SynthesizedArgSvError {
   formulaError?: string;
 }
 
+function evalAlphaEasingName(fnName: string, uRaw: number, power = 2): number {
+  const u = Math.max(0, Math.min(1, uRaw));
+  const p = Math.max(0.1, Math.min(100, power || 2));
+  const key = fnName.trim().toLowerCase();
+  if (key === 'easein') return Math.pow(u, p);
+  if (key === 'easeout') return 1 - Math.pow(1 - u, p);
+  if (key === 'easeinout') {
+    return u < 0.5 ? Math.pow(2 * u, p) * 0.5 : 1 - Math.pow(2 * (1 - u), p) * 0.5;
+  }
+  const map: Record<string, string> = {
+    linear: 'linear',
+    smoothstep: 'smoothStep',
+    smootherstep: 'smootherStep',
+    sinein: 'sineIn',
+    sineout: 'sineOut',
+    sineinout: 'sineInOut',
+    expoin: 'expoIn',
+    expoout: 'expoOut',
+    expoinout: 'expoInOut',
+    circin: 'circIn',
+    circout: 'circOut',
+    circinout: 'circInOut',
+    backin: 'backIn',
+    backout: 'backOut',
+    backinout: 'backInOut',
+    elasticin: 'elasticIn',
+    elasticout: 'elasticOut',
+    elasticinout: 'elasticInOut',
+    bouncein: 'bounceIn',
+    bounceout: 'bounceOut',
+    bounceinout: 'bounceInOut',
+  };
+  const def = EASING_MAP[map[key] ?? 'linear'] ?? EASINGS[0];
+  return def.fn(u, p);
+}
+
+function meanAlphaEasing(fnName: string, power = 2): number {
+  // Composite Simpson's rule (64 subintervals) for high-accuracy SV integral
+  const N = 64;
+  let sum = evalAlphaEasingName(fnName, 0, power) + evalAlphaEasingName(fnName, 1, power);
+  for (let i = 1; i < N; i++) {
+    const w = i % 2 === 0 ? 2 : 4;
+    sum += w * evalAlphaEasingName(fnName, i / N, power);
+  }
+  return sum / (3 * N);
+}
+
+/** Exact integral `∫_0^dur SV(u) du` (in seconds) of a synthesized SV stage's emitted events. */
+export function computeSvStageIntegralSec(
+  events: SynthesizedSvEventSpec[],
+  durRat: Rat,
+  bpm: number
+): number {
+  const wholeSec = 240 / Math.max(1, bpm);
+  const totalSec = wholeSec * ratToNum(durRat);
+  if (events.length === 0) return totalSec;
+
+  let integral = 0;
+  for (let i = 0; i < events.length; i++) {
+    const t0 = wholeSec * ratToNum(events[i].offset);
+    const t1 = i + 1 < events.length ? wholeSec * ratToNum(events[i + 1].offset) : totalSec;
+    const span = Math.max(0, t1 - t0);
+    if (span <= 1e-12) continue;
+
+    const expr = events[i].svExpr.trim();
+    if (!expr.startsWith('(')) {
+      const v = Number(expr);
+      integral += (Number.isFinite(v) ? v : 1) * span;
+      continue;
+    }
+    const inner = expr.slice(1, expr.endsWith(')') ? -1 : undefined);
+    const parts = inner.split(',').map((s) => s.trim());
+    const v0 = Number(parts[0]);
+    const v1 = Number(parts[1]);
+    const durR = parseSimaiBracketDurationRat(parts[2] ?? '', bpm);
+    const transSec = wholeSec * ratToNum(durR);
+    const fnName = parts[3] ?? 'linear';
+    const power = parts[4] !== undefined ? Number(parts[4]) : 2;
+    if (!Number.isFinite(v0) || !Number.isFinite(v1)) {
+      integral += span;
+      continue;
+    }
+    if (transSec <= 1e-12) {
+      integral += v1 * span;
+    } else if (span >= transSec - 1e-9) {
+      const mean = meanAlphaEasing(fnName, Number.isFinite(power) ? power : 2);
+      integral += transSec * (v0 + (v1 - v0) * mean) + Math.max(0, span - transSec) * v1;
+    } else {
+      // Truncated transition: integrate over [0, span / transSec] via Simpson's rule
+      const frac = span / transSec;
+      const N = 32;
+      const evalSvAt = (u: number) =>
+        v0 + (v1 - v0) * evalAlphaEasingName(fnName, u, Number.isFinite(power) ? power : 2);
+      let s = evalSvAt(0) + evalSvAt(frac);
+      for (let k = 1; k < N; k++) {
+        s += (k % 2 === 0 ? 2 : 4) * evalSvAt((frac * k) / N);
+      }
+      integral += (span / (3 * N)) * s;
+    }
+  }
+  return integral;
+}
+
 function synthesizeArgSvStage(params: {
   stage: ArgSvStageInput;
   bpm: number;
@@ -1653,8 +1771,10 @@ function synthesizeArgSvStage(params: {
   randomSeed: number;
   varId: string;
   stageLabel: string;
+  /** Optional target radius at t=1 in `note_position` mode (overrides destroyRadius when referencing a downstream real note) */
+  overrideEndR?: number;
 }): SynthesizedArgSvStage | SynthesizedArgSvError {
-  const { stage, bpm, baseRingSpeed, precision, randomSeed, varId, stageLabel } = params;
+  const { stage, bpm, baseRingSpeed, precision, randomSeed, varId, stageLabel, overrideEndR } = params;
   const isPosMode = stage.controlMode === 'note_position';
   const useSvFunc = stage.svSynthesisMode === 'sv_func';
   const sampleDiv = Math.max(1, Math.min(4096, Math.round(Number(stage.sampleDiv) || 64)));
@@ -1709,8 +1829,10 @@ function synthesizeArgSvStage(params: {
   const destroyR = Number.isFinite(stage.destroyRadius)
     ? Math.max(-4.8, Math.min(4.8, stage.destroyRadius))
     : DEFAULT_DESTROY_RADIUS;
+  const targetEndR =
+    overrideEndR !== undefined && Number.isFinite(overrideEndR) ? overrideEndR : destroyR;
   const leftVal = stage.channel.leftValue;
-  const rightVal = isPosMode ? destroyR : stage.channel.rightValue;
+  const rightVal = isPosMode ? targetEndR : stage.channel.rightValue;
 
   let evalValueRaw: (t: number) => { val: number; raw: number };
   if (stage.mode === 'formula') {
@@ -1726,7 +1848,7 @@ function synthesizeArgSvStage(params: {
     if (isPosMode && stage.alignFormulaEndToDestroy) {
       try {
         const fEnd = compiled.evaluate({ t: 1 }, randomSeed);
-        if (Number.isFinite(fEnd)) endShift = destroyR - fEnd;
+        if (Number.isFinite(fEnd)) endShift = targetEndR - fEnd;
       } catch {
         endShift = 0;
       }
@@ -1901,11 +2023,11 @@ function synthesizeArgSvStage(params: {
       const msg = err instanceof Error ? err.message : '位置曲线采样失败';
       return { ok: false, error: `${stageLabel}：${msg}`, formulaError: msg };
     }
-    targetR[K] = destroyR;
+    targetR[K] = targetEndR;
 
     const svStrs: string[] = new Array(K);
     const denom = posDir * vEff * dt;
-    let nextActualR = destroyR;
+    let nextActualR = targetEndR;
     for (let k = K - 1; k >= 0; k--) {
       const neededDelta = nextActualR - targetR[k];
       const rawSv = Math.abs(denom) > 1e-9 ? neededDelta / denom : 1;
@@ -1959,7 +2081,7 @@ function synthesizeArgSvStage(params: {
 }
 
 /** Parse exact rational whole-note duration and trailing `{div}` of a single-line chart prefix (for `before_stream`). */
-function parseBeforeStreamPrefix(
+export function parseBeforeStreamPrefix(
   rawText: string,
   bpm: number,
   fallbackDiv: number
@@ -2111,23 +2233,235 @@ export function generateArgConvertResult(
     return makeError(mainStage.error);
   }
 
-  // 2. Synthesize Pre-Advance ("预行进") SV stage when duration > 0
-  let preStage: SynthesizedArgSvStage | null = null;
-  if (hasPreAdvance) {
-    const res = synthesizeArgSvStage({
-      stage: cfg.preAdvance,
-      bpm,
-      baseRingSpeed,
-      precision,
-      randomSeed: cfg.randomSeed,
-      varId: ARG_PRE_VAR_ID,
-      stageLabel: '预行进',
-    });
-    if (!res.ok) {
-      if (res.formulaError) formulaErrors[ARG_PRE_VAR_ID] = res.formulaError;
-      return makeError(res.error);
+  // 2. Partition notes in EVERY source stream (main + any pre-existing `@` / `@*...*@` overlays)
+  //    BEFORE Pre-Advance synthesis so Pre-Advance `note_position` can reference any migrated note,
+  //    and each source stream maintains its OWN independent SV timeline and static/live effects.
+  interface ArgSourceStreamCtx {
+    isMain: boolean;
+    rawOverlayText: string;
+    parsed: MainStreamParseResult;
+    slotPartitions: NotePartitionResult[];
+    sourceSvTimeline: SourceSvTimeline;
+    unmigratedCount: number;
+    hasNonNoteEffects: boolean;
+  }
+
+  const sourceStreams: ArgSourceStreamCtx[] = [];
+  const mainPartitions: NotePartitionResult[] = parsed.slots.map((sl) =>
+    partitionSlotNotesByTargets(sl.noteParts, cfg.targets)
+  );
+  sourceStreams.push({
+    isMain: true,
+    rawOverlayText: '',
+    parsed,
+    slotPartitions: mainPartitions,
+    sourceSvTimeline: extractSourceSvTimelineFromMainSlots(parsed.slots),
+    unmigratedCount: mainPartitions.reduce((acc, p) => acc + p.remaining.length, 0),
+    hasNonNoteEffects: parsed.slots.some((sl) => sl.effectTags.some((t) => !t.isNoteCategory)),
+  });
+
+  const fallbackDivForOverlays = parsed.slots[0]?.div ?? cfg.fallbackDiv;
+  const passthroughEmptyOverlays: string[] = [];
+  for (const ov of preExistingOverlays) {
+    if (!ov.trim()) continue;
+    const ovParsed = parseMainStreamWithSpans(ov, bpm, fallbackDivForOverlays);
+    if (ovParsed.slots.length === 0) {
+      passthroughEmptyOverlays.push(ov);
+      continue;
     }
-    preStage = res;
+    const ovParts = ovParsed.slots.map((sl) =>
+      partitionSlotNotesByTargets(sl.noteParts, cfg.targets)
+    );
+    sourceStreams.push({
+      isMain: false,
+      rawOverlayText: ov,
+      parsed: ovParsed,
+      slotPartitions: ovParts,
+      sourceSvTimeline: extractSourceSvTimelineFromMainSlots(ovParsed.slots),
+      unmigratedCount: ovParts.reduce((acc, p) => acc + p.remaining.length, 0),
+      hasNonNoteEffects: ovParsed.slots.some((sl) => sl.effectTags.some((t) => !t.isNoteCategory)),
+    });
+  }
+
+  const totalMigratedNotes = sourceStreams.reduce(
+    (sum, st) => sum + st.slotPartitions.reduce((acc, p) => acc + p.migrated.length, 0),
+    0
+  );
+  const totalUnmigratedNotes = sourceStreams[0].unmigratedCount;
+  const anySourceHasSv = sourceStreams.some((st) => st.sourceSvTimeline.hasAnySv);
+
+  // Collect metadata for every individual migrated note (used by Pre-Advance reference note index 1..N)
+  const migratedNoteRefs: Array<{
+    waitSec: number;
+    extraAfterMainSec: number;
+    extraPostMainSv: number;
+  }> = [];
+  for (const st of sourceStreams) {
+    const slotStartSec: number[] = new Array(st.parsed.slots.length);
+    let accSlotSec = 0;
+    for (let s = 0; s < st.parsed.slots.length; s++) {
+      slotStartSec[s] = accSlotSec;
+      accSlotSec +=
+        (240 / Math.max(1, st.parsed.slots[s].bpm)) * ratToNum(st.parsed.slots[s].dur);
+    }
+    const totalGroupsPreview = Math.ceil(st.parsed.slots.length / groupSlotCount);
+    for (let g = 0; g < totalGroupsPreview; g++) {
+      const startIdx = g * groupSlotCount;
+      const endIdx = Math.min(st.parsed.slots.length, startIdx + groupSlotCount);
+      let lastMig = -1;
+      for (let s = startIdx; s < endIdx; s++) {
+        if (st.slotPartitions[s].migrated.length > 0) lastMig = s;
+      }
+      if (lastMig === -1) continue;
+      const hasMulti = lastMig > startIdx;
+      const extraPostMainSv =
+        isPosMode && hasMulti && Math.abs(mainStage.endSvValue - 1) > 1e-4
+          ? 1
+          : mainStage.endSvValue;
+      for (let s = startIdx; s <= lastMig; s++) {
+        const cnt = st.slotPartitions[s].migrated.length;
+        for (let k = 0; k < cnt; k++) {
+          migratedNoteRefs.push({
+            waitSec: slotStartSec[startIdx],
+            extraAfterMainSec: Math.max(0, slotStartSec[s] - slotStartSec[startIdx]),
+            extraPostMainSv,
+          });
+        }
+      }
+    }
+  }
+
+  // 3. Synthesize Pre-Advance ("预行进") SV stage when duration > 0
+  let preStage: SynthesizedArgSvStage | null = null;
+  let preTargetEndR: number | undefined;
+  if (hasPreAdvance) {
+    const preSpawnR = Number.isFinite(cfg.preAdvance.spawnRadius)
+      ? Math.max(-4.8, Math.min(4.8, cfg.preAdvance.spawnRadius))
+      : DEFAULT_SPAWN_RADIUS;
+    const preDestroyR = Number.isFinite(cfg.preAdvance.destroyRadius)
+      ? Math.max(-4.8, Math.min(4.8, cfg.preAdvance.destroyRadius))
+      : DEFAULT_DESTROY_RADIUS;
+    const mainSpawnR = Number.isFinite(cfg.spawnRadius)
+      ? Math.max(-4.8, Math.min(4.8, cfg.spawnRadius))
+      : DEFAULT_SPAWN_RADIUS;
+    const mainDestroyR = Number.isFinite(cfg.destroyRadius)
+      ? Math.max(-4.8, Math.min(4.8, cfg.destroyRadius))
+      : DEFAULT_DESTROY_RADIUS;
+
+    if (cfg.preAdvance.controlMode === 'note_position') {
+      const rawRefIdx = Number.isFinite(cfg.preAdvance.refNoteIndex)
+        ? Math.round(cfg.preAdvance.refNoteIndex)
+        : 1;
+      const effRefIdx =
+        migratedNoteRefs.length === 0
+          ? 0
+          : Math.max(0, Math.min(migratedNoteRefs.length, rawRefIdx));
+
+      if (effRefIdx === 0) {
+        preTargetEndR = preDestroyR;
+        const res = synthesizeArgSvStage({
+          stage: cfg.preAdvance,
+          bpm,
+          baseRingSpeed,
+          precision,
+          randomSeed: cfg.randomSeed,
+          varId: ARG_PRE_VAR_ID,
+          stageLabel: '预行进',
+          overrideEndR: preTargetEndR,
+        });
+        if (!res.ok) {
+          if (res.formulaError) formulaErrors[ARG_PRE_VAR_ID] = res.formulaError;
+          return makeError(res.error);
+        }
+        preStage = res;
+      } else {
+        const refNote = migratedNoteRefs[effRefIdx - 1];
+        const mainIntegralSec = computeSvStageIntegralSec(
+          mainStage.events,
+          mainStage.durRat,
+          bpm
+        );
+        const effDestroyR = isPosMode ? mainDestroyR : preDestroyR;
+        const effPosDir = isPosMode
+          ? mainDestroyR >= mainSpawnR
+            ? 1
+            : -1
+          : preDestroyR >= preSpawnR
+          ? 1
+          : -1;
+        const vEff = toViewNoteSpeed(baseRingSpeed);
+        const fixedPostSec = mainIntegralSec + refNote.extraAfterMainSec * refNote.extraPostMainSv;
+
+        if (!cfg.syncPostPreSvWithPreEnd || refNote.waitSec <= 1e-9) {
+          const postSv = cfg.syncPostPreSvWithPreEnd
+            ? 0
+            : Number.isFinite(cfg.postPreSvValue)
+            ? cfg.postPreSvValue
+            : 1;
+          preTargetEndR =
+            effDestroyR - effPosDir * vEff * (refNote.waitSec * postSv + fixedPostSec);
+          const res = synthesizeArgSvStage({
+            stage: cfg.preAdvance,
+            bpm,
+            baseRingSpeed,
+            precision,
+            randomSeed: cfg.randomSeed,
+            varId: ARG_PRE_VAR_ID,
+            stageLabel: '预行进',
+            overrideEndR: preTargetEndR,
+          });
+          if (!res.ok) {
+            if (res.formulaError) formulaErrors[ARG_PRE_VAR_ID] = res.formulaError;
+            return makeError(res.error);
+          }
+          preStage = res;
+        } else {
+          // Fixed-point solve because waiting SV after pre-advance equals preStage.endSvValue
+          let postSvEst = 1;
+          let solved: SynthesizedArgSvStage | null = null;
+          for (let iter = 0; iter < 6; iter++) {
+            preTargetEndR =
+              effDestroyR - effPosDir * vEff * (refNote.waitSec * postSvEst + fixedPostSec);
+            const res = synthesizeArgSvStage({
+              stage: cfg.preAdvance,
+              bpm,
+              baseRingSpeed,
+              precision,
+              randomSeed: cfg.randomSeed,
+              varId: ARG_PRE_VAR_ID,
+              stageLabel: '预行进',
+              overrideEndR: preTargetEndR,
+            });
+            if (!res.ok) {
+              if (res.formulaError) formulaErrors[ARG_PRE_VAR_ID] = res.formulaError;
+              return makeError(res.error);
+            }
+            solved = res;
+            const nextSv = res.endSvValue;
+            if (!Number.isFinite(nextSv) || Math.abs(nextSv - postSvEst) < 1e-3) {
+              break;
+            }
+            postSvEst = iter === 0 ? nextSv : 0.5 * postSvEst + 0.5 * nextSv;
+          }
+          preStage = solved;
+        }
+      }
+    } else {
+      const res = synthesizeArgSvStage({
+        stage: cfg.preAdvance,
+        bpm,
+        baseRingSpeed,
+        precision,
+        randomSeed: cfg.randomSeed,
+        varId: ARG_PRE_VAR_ID,
+        stageLabel: '预行进',
+      });
+      if (!res.ok) {
+        if (res.formulaError) formulaErrors[ARG_PRE_VAR_ID] = res.formulaError;
+        return makeError(res.error);
+      }
+      preStage = res;
+    }
   }
 
   const leadRat = mainStage.durRat;
@@ -2146,54 +2480,23 @@ export function generateArgConvertResult(
     : 1;
   const postPreSvStr = formatCleanNum(effectivePostPreSv, precision);
 
-  // 3. Partition notes in every slot according to `cfg.targets`
-  const slotPartitions: NotePartitionResult[] = parsed.slots.map((sl) =>
-    partitionSlotNotesByTargets(sl.noteParts, cfg.targets)
-  );
-  const totalMigratedNotes = slotPartitions.reduce((acc, p) => acc + p.migrated.length, 0);
-  const totalUnmigratedNotes = slotPartitions.reduce((acc, p) => acc + p.remaining.length, 0);
+  // 4 & 5. Build independent note streams per source stream (main + overlays),
+  //        applying per-stream static/live effects and multiplicative source SV superposition.
+  const streamMaxChars =
+    cfg.wrapMode === 'chars' && cfg.wrapMaxCharsPerLine > 0 ? cfg.wrapMaxCharsPerLine : 0;
+  const generatedStreams: string[] = [];
+  let activeGroupCount = 0;
 
-  // 4. Separate STATIC note-category effects (bound at note creation) from LIVE `*V` note-category
-  //    effects (`ALPHAV`, `COLORV`, `SIZEV`, `ANGLEV`), which fire at the EXACT same relative
-  //    post-preOp timestamp `bodyShiftRat + sl.pos` (which equals absolute `totalShiftRat + sl.pos`).
-  const inheritedStaticBeforeSlot: Array<Map<string, string>> = [];
-  const runningStaticFx = new Map<string, string>();
+  // Prefer main stage SPAWN/DESTROY if main is in note_position mode, else pre-stage bounds
+  const effectivePosBoundsPrefix =
+    mainStage.posBoundsPrefix || (preStage ? preStage.posBoundsPrefix : '');
+
   interface LiveNoteFxEvent {
     bodyPos: Rat; // timestamp relative to end of `preOpBeforePrefix`: `preRat + leadRat + sl.pos`
     raw: string;
     key: string;
     transDur: Rat | null;
   }
-  const allLiveEvents: LiveNoteFxEvent[] = [];
-
-  for (let i = 0; i < parsed.slots.length; i++) {
-    const sl = parsed.slots[i];
-    inheritedStaticBeforeSlot.push(new Map(runningStaticFx));
-    for (const tg of sl.effectTags) {
-      if (!tg.isNoteCategory || tg.cmdName === 'SV') continue;
-      if (LIVE_V_NOTE_CMDS.has(tg.cmdName)) {
-        allLiveEvents.push({
-          bodyPos: ratAdd(bodyShiftRat, sl.pos),
-          raw: tg.raw,
-          key: extractTagKeyForState(tg.raw),
-          transDur: extractLiveTransitionDurRat(tg.raw, sl.bpm),
-        });
-      } else {
-        runningStaticFx.set(extractTagKeyForState(tg.raw), tg.raw);
-      }
-    }
-  }
-
-  // 5. Build independent note streams via unified rational event-timeline serialization
-  const streamMaxChars =
-    cfg.wrapMode === 'chars' && cfg.wrapMaxCharsPerLine > 0 ? cfg.wrapMaxCharsPerLine : 0;
-  const generatedStreams: string[] = [];
-  const totalGroups = Math.ceil(parsed.slots.length / groupSlotCount);
-  let activeGroupCount = 0;
-
-  // Prefer main stage SPAWN/DESTROY if main is in note_position mode, else pre-stage bounds
-  const effectivePosBoundsPrefix =
-    mainStage.posBoundsPrefix || (preStage ? preStage.posBoundsPrefix : '');
 
   interface StreamBucket {
     pos: Rat;
@@ -2201,255 +2504,341 @@ export function generateArgConvertResult(
     notes: string[];
   }
 
-  for (let g = 0; g < totalGroups; g++) {
-    const startIdx = g * groupSlotCount;
-    const endIdx = Math.min(parsed.slots.length, startIdx + groupSlotCount);
+  const useSvFuncForSuperposition = cfg.svSynthesisMode === 'sv_func';
 
-    let lastMigratedIdx = -1;
-    let groupHasSlide = false;
-    let groupHasNonSlide = false;
-    let streamEndPos = rat(0, 1);
-    for (let s = startIdx; s < endIdx; s++) {
-      const part = slotPartitions[s];
-      if (part.migrated.length > 0) {
-        lastMigratedIdx = s;
-        if (part.hasSlideMigrated) groupHasSlide = true;
-        if (part.hasNonSlideMigrated) groupHasNonSlide = true;
-        const sl = parsed.slots[s];
-        const baseNotePos = ratAdd(bodyShiftRat, sl.pos);
-        for (const tok of part.migrated) {
-          const endP = ratAdd(baseNotePos, estimateNoteEndOffsetRat(tok, sl.bpm));
-          if (ratCmp(endP, streamEndPos) > 0) streamEndPos = endP;
-        }
-      }
-    }
-    if (lastMigratedIdx === -1) continue; // Skip all-empty / all-unmatched group
-    activeGroupCount++;
+  for (const srcStream of sourceStreams) {
+    const stParsed = srcStream.parsed;
+    const stPartitions = srcStream.slotPartitions;
+    const stSvTimeline = srcStream.sourceSvTimeline;
 
-    const groupStartPos = parsed.slots[startIdx].pos;
-    // Where this group's own Arg SV begins (relative to end of `preOpBeforePrefix`):
-    // - When pre-advance > 0: `P + groupStartPos`
-    // - When pre-advance == 0: `groupStartPos` (classic independent staggered mode!)
-    const argSvStartPos = ratAdd(preRat, groupStartPos);
-    const streamOriginPos = preStage ? rat(0, 1) : groupStartPos;
+    const inheritedStaticBeforeSlot: Array<Map<string, string>> = [];
+    const runningStaticFx = new Map<string, string>();
+    const allLiveEvents: LiveNoteFxEvent[] = [];
 
-    const emitSvTagForGroup = (valExpr: string): string => {
-      if (cfg.targets.length === 0) {
-        return groupHasSlide && !groupHasNonSlide
-          ? `<SV*slide=${valExpr}>`
-          : `<SV*${valExpr}>`;
-      }
-      if (cfg.targets.includes('slide') && groupHasSlide) {
-        if (cfg.targets.length === 1 || !groupHasNonSlide) {
-          return `<SV*slide=${valExpr}>`;
-        }
-        return `<SV*${cfg.targets.map((t) => `${t}=${valExpr}`).join(',')}>`;
-      }
-      return `<SV*${valExpr}>`;
-    };
-
-    const buckets = new Map<string, StreamBucket>();
-    const getBucket = (p: Rat): StreamBucket => {
-      const k = ratKey(p);
-      let b = buckets.get(k);
-      if (!b) {
-        b = { pos: p, tags: [], notes: [] };
-        buckets.set(k, b);
-      }
-      return b;
-    };
-
-    // 5a. Position bounds + inherited static non-SV note effects at stream origin
-    const originBucket = getBucket(streamOriginPos);
-    if (effectivePosBoundsPrefix) originBucket.tags.push(effectivePosBoundsPrefix);
-    for (const staticTag of inheritedStaticBeforeSlot[startIdx].values()) {
-      originBucket.tags.push(staticTag);
-    }
-
-    // 5b. Pre-Advance ("预行进") SV across `[0, P)` + Post-Pre SV at `T = P`
-    if (preStage) {
-      for (const preEv of preStage.events) {
-        getBucket(preEv.offset).tags.push(emitSvTagForGroup(preEv.svExpr));
-      }
-      // When "与预行进SV调控的结束值一致" is checked, DO NOT emit any extra constant SV tag at `T = P`!
-      // Only emit custom constant `<SV*postPreSv>` when user explicitly unchecked sync AND stream waits (`groupStartPos > 0`).
-      if (!cfg.syncPostPreSvWithPreEnd && groupStartPos.n > 0) {
-        getBucket(preRat).tags.push(emitSvTagForGroup(postPreSvStr));
-      }
-    }
-
-    // 5c. Group's own Arg SV events across `[argSvStartPos, argSvStartPos + L)`
-    for (const svEv of mainStage.events) {
-      getBucket(ratAdd(argSvStartPos, svEv.offset)).tags.push(emitSvTagForGroup(svEv.svExpr));
-    }
-
-    // 5d. Synchronize ALL live `*V` events (`ALPHAV`, `COLORV`, `SIZEV`, `ANGLEV`) at exact `bodyPos`
-    const preLeadLiveScalar = new Map<string, string>();
-    const preLeadLiveTransitionKeys = new Set<string>();
-    for (const lv of allLiveEvents) {
-      if (ratCmp(lv.bodyPos, streamEndPos) > 0) continue;
-      if (ratCmp(lv.bodyPos, streamOriginPos) <= 0) {
-        if (lv.transDur && ratCmp(ratAdd(lv.bodyPos, lv.transDur), streamOriginPos) > 0) {
-          getBucket(lv.bodyPos).tags.push(lv.raw);
-          preLeadLiveTransitionKeys.add(lv.key);
-          preLeadLiveScalar.delete(lv.key);
+    for (let i = 0; i < stParsed.slots.length; i++) {
+      const sl = stParsed.slots[i];
+      inheritedStaticBeforeSlot.push(new Map(runningStaticFx));
+      for (const tg of sl.effectTags) {
+        if (!tg.isNoteCategory || tg.cmdName === 'SV') continue;
+        if (LIVE_V_NOTE_CMDS.has(tg.cmdName)) {
+          allLiveEvents.push({
+            bodyPos: ratAdd(bodyShiftRat, sl.pos),
+            raw: tg.raw,
+            key: extractTagKeyForState(tg.raw),
+            transDur: extractLiveTransitionDurRat(tg.raw, sl.bpm),
+          });
         } else {
-          preLeadLiveScalar.set(lv.key, lv.raw);
-          preLeadLiveTransitionKeys.delete(lv.key);
+          runningStaticFx.set(extractTagKeyForState(tg.raw), tg.raw);
         }
-      } else {
-        getBucket(lv.bodyPos).tags.push(lv.raw);
-      }
-    }
-    for (const [k, rawTag] of preLeadLiveScalar.entries()) {
-      if (!preLeadLiveTransitionKeys.has(k)) {
-        originBucket.tags.push(rawTag);
       }
     }
 
-    // 5e. Group's own slots (static non-SV effects + migrated notes) at exact `bodyShiftRat + sl.pos`
-    const hasMultipleSlotsInGroup = lastMigratedIdx > startIdx;
-    const needPosPostRestore =
-      isPosMode &&
-      hasMultipleSlotsInGroup &&
-      Math.abs(mainStage.endSvValue - 1) > 1e-4;
+    const totalGroups = Math.ceil(stParsed.slots.length / groupSlotCount);
+    for (let g = 0; g < totalGroups; g++) {
+      const startIdx = g * groupSlotCount;
+      const endIdx = Math.min(stParsed.slots.length, startIdx + groupSlotCount);
 
-    for (let s = startIdx; s <= lastMigratedIdx; s++) {
-      const sl = parsed.slots[s];
-      const part = slotPartitions[s];
-      const staticTagsHere = sl.effectTags
-        .filter((t) => t.isNoteCategory && t.cmdName !== 'SV' && !LIVE_V_NOTE_CMDS.has(t.cmdName))
-        .map((t) => t.raw);
-      const restoreTag = s === startIdx && needPosPostRestore ? emitSvTagForGroup('1') : '';
-      if (part.migrated.length === 0 && staticTagsHere.length === 0 && !restoreTag) {
-        continue;
+      let lastMigratedIdx = -1;
+      let groupHasSlide = false;
+      let groupHasNonSlide = false;
+      let groupHasDurationNote = false;
+      let streamEndPos = rat(0, 1);
+      const groupNotes: Array<{ rawTok: string; slotHasMultipleNotes: boolean }> = [];
+
+      for (let s = startIdx; s < endIdx; s++) {
+        const part = stPartitions[s];
+        if (part.migrated.length > 0) {
+          lastMigratedIdx = s;
+          if (part.hasSlideMigrated) groupHasSlide = true;
+          if (part.hasNonSlideMigrated) groupHasNonSlide = true;
+          const sl = stParsed.slots[s];
+          const baseNotePos = ratAdd(bodyShiftRat, sl.pos);
+          const slotMulti = sl.noteParts.length > 1;
+          for (const tok of part.migrated) {
+            groupNotes.push({ rawTok: tok, slotHasMultipleNotes: slotMulti });
+            const info = classifySingleNoteToken(tok);
+            if (info.isHold || info.isTouchHold || info.isSlideBody) groupHasDurationNote = true;
+            const endP = ratAdd(baseNotePos, estimateNoteEndOffsetRat(tok, sl.bpm));
+            if (ratCmp(endP, streamEndPos) > 0) streamEndPos = endP;
+          }
+        }
       }
-      const b = getBucket(ratAdd(bodyShiftRat, sl.pos));
-      if (restoreTag) b.tags.push(restoreTag);
-      for (const st of staticTagsHere) b.tags.push(st);
-      for (const nt of part.migrated) b.notes.push(nt);
-    }
+      if (lastMigratedIdx === -1) continue; // Skip all-empty / all-unmatched group
+      activeGroupCount++;
 
-    // 5f. Serialize sorted timeline buckets using shortest exact rest encoding between events
-    const sortedBuckets = Array.from(buckets.values()).sort((a, b) => ratCmp(a.pos, b.pos));
-    let streamItems: string[] = [];
-    let curDiv: number | null = preOpBeforePrefix.text ? preOpBeforePrefix.endDiv : null;
+      const groupStartPos = stParsed.slots[startIdx].pos;
+      const argSvStartPos = ratAdd(preRat, groupStartPos);
+      const streamOriginPos = preStage ? rat(0, 1) : groupStartPos;
 
-    if (sortedBuckets.length > 0 && sortedBuckets[0].pos.n > 0) {
-      const initRest = encodeShortestRest(sortedBuckets[0].pos, curDiv);
-      streamItems.push(...initRest.items);
-      curDiv = initRest.endDiv;
-    }
+      const emitSvTagForGroup = (valExpr: string): string => {
+        if (cfg.targets.length === 0) {
+          return groupHasSlide && !groupHasNonSlide
+            ? `<SV*slide=${valExpr}>`
+            : `<SV*${valExpr}>`;
+        }
+        if (cfg.targets.includes('slide') && groupHasSlide) {
+          if (cfg.targets.length === 1 || !groupHasNonSlide) {
+            return `<SV*slide=${valExpr}>`;
+          }
+          return `<SV*${cfg.targets.map((t) => `${t}=${valExpr}`).join(',')}>`;
+        }
+        return `<SV*${valExpr}>`;
+      };
 
-    for (let bi = 0; bi < sortedBuckets.length; bi++) {
-      const bk = sortedBuckets[bi];
-      const payload = `${bk.tags.join('')}${bk.notes.join('/')}`;
-      if (bi < sortedBuckets.length - 1) {
-        const gap = ratSub(sortedBuckets[bi + 1].pos, bk.pos);
-        const rest = encodeShortestRest(gap, curDiv);
-        streamItems.push(...insertTagIntoFirstSlotOfRest(rest.items, payload));
-        curDiv = rest.endDiv;
-      } else {
-        streamItems.push(`${payload},`);
+      const buckets = new Map<string, StreamBucket>();
+      const getBucket = (p: Rat): StreamBucket => {
+        const k = ratKey(p);
+        let b = buckets.get(k);
+        if (!b) {
+          b = { pos: p, tags: [], notes: [] };
+          buckets.set(k, b);
+        }
+        return b;
+      };
+
+      // 5a. Position bounds + inherited static non-SV note effects at stream origin
+      const originBucket = getBucket(streamOriginPos);
+      if (effectivePosBoundsPrefix) originBucket.tags.push(effectivePosBoundsPrefix);
+      for (const staticTag of inheritedStaticBeforeSlot[startIdx].values()) {
+        originBucket.tags.push(staticTag);
       }
-    }
 
-    // Apply "预行进前操作" onto non-main split stream:
-    // - `stream_start`: inject effect tags right after leading `@{div}` (first item's `{div}`)
-    // - `before_stream`: prepend user's single-line chart segment right after `@`
-    if (preOpStartTags && streamItems.length > 0) {
-      streamItems = insertTagIntoFirstSlotOfRest(streamItems, preOpStartTags);
-    } else if (preOpBeforePrefix.text) {
-      if (preOpBeforePrefix.endsWithComma || streamItems.length === 0) {
-        streamItems = [preOpBeforePrefix.text, ...streamItems];
-      } else {
-        streamItems = [`${preOpBeforePrefix.text}${streamItems[0]}`, ...streamItems.slice(1)];
+      // 5b & 5c. Collect preset SV events (Pre-Advance + Post-Pre + Main Arg + post-hit restore)
+      const presetSvEvents: Array<{ pos: Rat; svExpr: string }> = [];
+      if (preStage) {
+        for (const preEv of preStage.events) {
+          presetSvEvents.push({ pos: preEv.offset, svExpr: preEv.svExpr });
+        }
+        if (!cfg.syncPostPreSvWithPreEnd && groupStartPos.n > 0) {
+          presetSvEvents.push({ pos: preRat, svExpr: postPreSvStr });
+        }
       }
-    }
+      for (const svEv of mainStage.events) {
+        presetSvEvents.push({ pos: ratAdd(argSvStartPos, svEv.offset), svExpr: svEv.svExpr });
+      }
 
-    const wrappedBody = wrapStreamItems(
-      streamItems,
-      cfg.wrapMode,
-      cfg.wrapItemsPerLine,
-      cfg.wrapMaxCharsPerLine,
-      cfg.wrapPreserveItems
-    );
-    generatedStreams.push(formatNoteStreamBlock(wrappedBody, streamMaxChars));
+      const hasMultipleSlotsInGroup = lastMigratedIdx > startIdx;
+      const needPosPostRestore =
+        isPosMode &&
+        hasMultipleSlotsInGroup &&
+        Math.abs(mainStage.endSvValue - 1) > 1e-4;
+      if (needPosPostRestore) {
+        presetSvEvents.push({
+          pos: ratAdd(bodyShiftRat, stParsed.slots[startIdx].pos),
+          svExpr: '1',
+        });
+      }
+
+      emitComposedStreamSvTags({
+        presetEvents: presetSvEvents,
+        sourceTimeline: stSvTimeline,
+        groupNotes,
+        groupHasSlide,
+        emitSvTagForGroup,
+        bodyShiftRat,
+        streamOriginPos,
+        streamEndPos,
+        includeEndBoundary: hasMultipleSlotsInGroup || groupHasDurationNote,
+        bpm,
+        precision,
+        useSvFunc: useSvFuncForSuperposition,
+        maxFuncDiv: cfg.maxFuncDiv,
+        sampleDiv: cfg.sampleDiv,
+        combineMode: cfg.sourceSvCombineMode === 'add' ? 'add' : 'multiply',
+        pushTagAt: (p, tag) => {
+          getBucket(p).tags.push(tag);
+        },
+      });
+
+      // 5d. Synchronize ALL live `*V` events (`ALPHAV`, `COLORV`, `SIZEV`, `ANGLEV`) at exact `bodyPos`
+      const preLeadLiveScalar = new Map<string, string>();
+      const preLeadLiveTransitionKeys = new Set<string>();
+      for (const lv of allLiveEvents) {
+        if (ratCmp(lv.bodyPos, streamEndPos) > 0) continue;
+        if (ratCmp(lv.bodyPos, streamOriginPos) <= 0) {
+          if (lv.transDur && ratCmp(ratAdd(lv.bodyPos, lv.transDur), streamOriginPos) > 0) {
+            getBucket(lv.bodyPos).tags.push(lv.raw);
+            preLeadLiveTransitionKeys.add(lv.key);
+            preLeadLiveScalar.delete(lv.key);
+          } else {
+            preLeadLiveScalar.set(lv.key, lv.raw);
+            preLeadLiveTransitionKeys.delete(lv.key);
+          }
+        } else {
+          getBucket(lv.bodyPos).tags.push(lv.raw);
+        }
+      }
+      for (const [k, rawTag] of preLeadLiveScalar.entries()) {
+        if (!preLeadLiveTransitionKeys.has(k)) {
+          originBucket.tags.push(rawTag);
+        }
+      }
+
+      // 5e. Group's own slots (static non-SV effects + migrated notes) at exact `bodyShiftRat + sl.pos`
+      for (let s = startIdx; s <= lastMigratedIdx; s++) {
+        const sl = stParsed.slots[s];
+        const part = stPartitions[s];
+        const staticTagsHere = sl.effectTags
+          .filter((t) => t.isNoteCategory && t.cmdName !== 'SV' && !LIVE_V_NOTE_CMDS.has(t.cmdName))
+          .map((t) => t.raw);
+        if (part.migrated.length === 0 && staticTagsHere.length === 0) {
+          continue;
+        }
+        const b = getBucket(ratAdd(bodyShiftRat, sl.pos));
+        for (const st of staticTagsHere) b.tags.push(st);
+        for (const nt of part.migrated) b.notes.push(nt);
+      }
+
+      // 5f. Serialize sorted timeline buckets using shortest exact rest encoding between events
+      const sortedBuckets = Array.from(buckets.values()).sort((a, b) => ratCmp(a.pos, b.pos));
+      let streamItems: string[] = [];
+      let curDiv: number | null = preOpBeforePrefix.text ? preOpBeforePrefix.endDiv : null;
+
+      if (sortedBuckets.length > 0 && sortedBuckets[0].pos.n > 0) {
+        const initRest = encodeShortestRest(sortedBuckets[0].pos, curDiv);
+        streamItems.push(...initRest.items);
+        curDiv = initRest.endDiv;
+      }
+
+      for (let bi = 0; bi < sortedBuckets.length; bi++) {
+        const bk = sortedBuckets[bi];
+        const payload = `${bk.tags.join('')}${bk.notes.join('/')}`;
+        if (bi < sortedBuckets.length - 1) {
+          const gap = ratSub(sortedBuckets[bi + 1].pos, bk.pos);
+          const rest = encodeShortestRest(gap, curDiv);
+          streamItems.push(...insertTagIntoFirstSlotOfRest(rest.items, payload));
+          curDiv = rest.endDiv;
+        } else {
+          streamItems.push(`${payload},`);
+        }
+      }
+
+      // Apply "预行进前操作" onto non-main split stream
+      if (preOpStartTags && streamItems.length > 0) {
+        streamItems = insertTagIntoFirstSlotOfRest(streamItems, preOpStartTags);
+      } else if (preOpBeforePrefix.text) {
+        if (preOpBeforePrefix.endsWithComma || streamItems.length === 0) {
+          streamItems = [preOpBeforePrefix.text, ...streamItems];
+        } else {
+          streamItems = [`${preOpBeforePrefix.text}${streamItems[0]}`, ...streamItems.slice(1)];
+        }
+      }
+
+      const wrappedBody = wrapStreamItems(
+        streamItems,
+        cfg.wrapMode,
+        cfg.wrapItemsPerLine,
+        cfg.wrapMaxCharsPerLine,
+        cfg.wrapPreserveItems
+      );
+      generatedStreams.push(formatNoteStreamBlock(wrappedBody, streamMaxChars));
+    }
   }
 
   // 6. Build separator line (exact total lead duration `preOpRat + P + L` + unbroken inline comment)
   const sepRest = encodeShortestRest(totalShiftRat, null);
   const separatorLine = `${sepRest.text} || 请将上方音符流提前放置至原谱对应位置，下方为处理后的原主音符流（已迁移符合条件的音符）`;
 
-  // 7. Surgically reconstruct preserved original main stream WITHOUT merging any `{div}`!
-  const stripNoteFxFromMain = totalUnmigratedNotes === 0;
-  const preservedMainSlots: string[] = [];
+  // 7. Surgically reconstruct preserved original main stream (and any preserved unmigrated overlays)
+  const reconstructStreamRemainder = (
+    stParsed: MainStreamParseResult,
+    stPartitions: NotePartitionResult[],
+    stripNoteFx: boolean,
+    stripAllBpm: boolean
+  ): string => {
+    const preservedSlots: string[] = [];
+    for (let sIdx = 0; sIdx < stParsed.slots.length; sIdx++) {
+      const sl = stParsed.slots[sIdx];
+      const part = stPartitions[sIdx];
+      const edits: Array<{ start: number; end: number; replacement: string }> = [];
 
-  for (let sIdx = 0; sIdx < parsed.slots.length; sIdx++) {
-    const sl = parsed.slots[sIdx];
-    const part = slotPartitions[sIdx];
-
-    interface TextEdit {
-      start: number;
-      end: number;
-      replacement: string;
-    }
-    const edits: TextEdit[] = [];
-
-    if (sIdx === parsed.hoistedBpmSlotIndex && parsed.hoistedBpmSpanIndex >= 0) {
-      const bsp = sl.bpmSpans[parsed.hoistedBpmSpanIndex];
-      if (bsp) {
-        edits.push({ start: bsp.start, end: bsp.end, replacement: '' });
-      }
-    }
-
-    if (sl.noteSpans.length > 0) {
-      const remStr = part.remaining.join('/');
-      edits.push({
-        start: sl.noteSpans[0].start,
-        end: sl.noteSpans[0].end,
-        replacement: remStr,
-      });
-      for (let k = 1; k < sl.noteSpans.length; k++) {
-        edits.push({
-          start: sl.noteSpans[k].start,
-          end: sl.noteSpans[k].end,
-          replacement: '',
-        });
-      }
-    }
-
-    if (stripNoteFxFromMain) {
-      for (const tg of sl.effectTags) {
-        if (tg.isNoteCategory) {
-          edits.push({ start: tg.start, end: tg.end, replacement: '' });
+      if (stripAllBpm) {
+        for (const bsp of sl.bpmSpans) {
+          edits.push({ start: bsp.start, end: bsp.end, replacement: '' });
+        }
+      } else if (sIdx === stParsed.hoistedBpmSlotIndex && stParsed.hoistedBpmSpanIndex >= 0) {
+        const bsp = sl.bpmSpans[stParsed.hoistedBpmSpanIndex];
+        if (bsp) {
+          edits.push({ start: bsp.start, end: bsp.end, replacement: '' });
         }
       }
+
+      if (sl.noteSpans.length > 0) {
+        const remStr = part.remaining.join('/');
+        edits.push({
+          start: sl.noteSpans[0].start,
+          end: sl.noteSpans[0].end,
+          replacement: remStr,
+        });
+        for (let k = 1; k < sl.noteSpans.length; k++) {
+          edits.push({
+            start: sl.noteSpans[k].start,
+            end: sl.noteSpans[k].end,
+            replacement: '',
+          });
+        }
+      }
+
+      if (stripNoteFx) {
+        for (const tg of sl.effectTags) {
+          if (tg.isNoteCategory) {
+            edits.push({ start: tg.start, end: tg.end, replacement: '' });
+          }
+        }
+      }
+
+      edits.sort((a, b) => b.start - a.start);
+      let slotOut = sl.rawText;
+      for (const ed of edits) {
+        slotOut = slotOut.slice(0, ed.start) + ed.replacement + slotOut.slice(ed.end);
+      }
+      preservedSlots.push(slotOut);
     }
 
-    edits.sort((a, b) => b.start - a.start);
-    let slotOut = sl.rawText;
-    for (const ed of edits) {
-      slotOut = slotOut.slice(0, ed.start) + ed.replacement + slotOut.slice(ed.end);
+    let textOut = `${preservedSlots.join('')}${stParsed.trailingText}`;
+    textOut = textOut.replace(/^(?:[ \t]*\n)+/, '');
+    if (!stParsed.mainStartsWithDiv) {
+      const leadWsM = textOut.match(/^(\s*)/);
+      const leadWs = leadWsM ? leadWsM[1] : '';
+      const firstDiv = stParsed.slots[0]?.div ?? cfg.fallbackDiv;
+      textOut = `${leadWs}{${formatCleanNum(firstDiv, 4)}}${textOut.slice(leadWs.length)}`;
     }
-    preservedMainSlots.push(slotOut);
+    return textOut;
+  };
+
+  const stripNoteFxFromMain = totalUnmigratedNotes === 0;
+  const preservedMainText = reconstructStreamRemainder(
+    parsed,
+    mainPartitions,
+    stripNoteFxFromMain,
+    false
+  );
+
+  // Preserve any unmigrated notes / global effects from pre-existing overlays, shifted by `totalShiftRat`
+  const preservedOverlayBlocks: string[] = [];
+  for (const ov of passthroughEmptyOverlays) {
+    if (ov.trim()) {
+      preservedOverlayBlocks.push(formatNoteStreamBlock(ov, streamMaxChars));
+    }
   }
-
-  let preservedMainText = `${preservedMainSlots.join('')}${parsed.trailingText}`;
-  preservedMainText = preservedMainText.replace(/^(?:[ \t]*\n)+/, '');
-  if (!parsed.mainStartsWithDiv) {
-    const leadWsM = preservedMainText.match(/^(\s*)/);
-    const leadWs = leadWsM ? leadWsM[1] : '';
-    const firstDiv = parsed.slots[0]?.div ?? cfg.fallbackDiv;
-    preservedMainText = `${leadWs}{${formatCleanNum(firstDiv, 4)}}${preservedMainText.slice(leadWs.length)}`;
+  for (let si = 1; si < sourceStreams.length; si++) {
+    const st = sourceStreams[si];
+    if (st.unmigratedCount === 0 && !st.hasNonNoteEffects) continue;
+    const remBody = reconstructStreamRemainder(
+      st.parsed,
+      st.slotPartitions,
+      st.unmigratedCount === 0,
+      true
+    ).trim();
+    if (!remBody) continue;
+    const shiftedBody = totalShiftRat.n > 0 ? `${sepRest.text}${remBody}` : remBody;
+    preservedOverlayBlocks.push(formatNoteStreamBlock(shiftedBody, streamMaxChars));
   }
 
   // 8. Assemble final output
   const outputLines: string[] = [`(${formatCleanNum(bpm, 4)})`];
-  for (const ov of preExistingOverlays) {
-    if (ov.trim()) {
-      outputLines.push(formatNoteStreamBlock(ov, streamMaxChars));
-    }
+  for (const ov of preservedOverlayBlocks) {
+    outputLines.push(ov);
   }
   for (const st of generatedStreams) {
     outputLines.push(st);
@@ -2494,6 +2883,14 @@ export function generateArgConvertResult(
       passed: !mainStage.inexact && (!preStage || !preStage.inexact),
     },
     { label: `${mainStage.summary} · ${targetSummary}`, passed: true },
+    ...(anySourceHasSv
+      ? [
+          {
+            label: cfg.sourceSvCombineMode === 'add' ? '已加法叠加原谱 SV' : '已乘法叠加原谱 SV',
+            passed: true,
+          },
+        ]
+      : []),
   ];
 
   return {
@@ -2516,5 +2913,7 @@ export function generateArgConvertResult(
     argPreSamples: preStage ? preStage.samples : undefined,
     argPreEndSv: preStage ? preStage.endSvValue : undefined,
     argPreDurSec: preStage ? preStage.durSec : undefined,
+    argActiveNoteCount: totalMigratedNotes,
+    argPreTargetEndR: preTargetEndR,
   };
 }

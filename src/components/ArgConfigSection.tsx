@@ -14,6 +14,7 @@ import {
   EASINGS,
   formatPiecewiseBezierCss,
 } from '../easings/easings';
+import { loadSavedEditorHeight, saveEditorHeightHabit } from '../utils/storageEngine';
 import {
   ARG_NOTE_TARGETS,
   ARG_PRE_VAR_ID,
@@ -32,6 +33,7 @@ import {
   analyzeAlphaOutput,
   tokenizeAlphaChart,
 } from '../core/alphaSyntax';
+import { chartHasSourceSvTag } from '../core/svSuperposition';
 import { CurveChannelConfig } from '../core/generator';
 import {
   computeQuickFormulaAlignOffset,
@@ -54,6 +56,8 @@ import { useAlphaTextareaAssist } from './useAlphaTextareaAssist';
 interface ArgConfigSectionProps {
   argConfig: ArgConvertConfig;
   argPreEndSv: number;
+  argActiveNoteCount: number;
+  argPreTargetEndR?: number;
   activeCurveTarget: 'main' | 'pre';
   formulaErrors: Record<string, string>;
   pulseGenerate: boolean;
@@ -77,6 +81,8 @@ const POWER_PRESETS = [1.5, 2, 3, 4, 5];
 export const ArgConfigSection: React.FC<ArgConfigSectionProps> = ({
   argConfig,
   argPreEndSv,
+  argActiveNoteCount,
+  argPreTargetEndR,
   activeCurveTarget,
   formulaErrors,
   pulseGenerate,
@@ -91,9 +97,9 @@ export const ArgConfigSection: React.FC<ArgConfigSectionProps> = ({
   const backdropRef = useRef<HTMLDivElement>(null);
   const preOpTaRef = useRef<HTMLTextAreaElement>(null);
   const preOpBackdropRef = useRef<HTMLDivElement>(null);
-  const [editorHeight, setEditorHeight] = useState<number>(88);
+  const [editorHeight, setEditorHeight] = useState<number>(() => loadSavedEditorHeight('arg', 88));
   const [preEditorOpen, setPreEditorOpen] = useState<boolean>(false);
-  const resizeDragRef = useRef<{ startY: number; startH: number } | null>(null);
+  const resizeDragRef = useRef<{ startY: number; startH: number; lastH: number } | null>(null);
 
   const ch = argConfig.channel;
   const easing = EASING_MAP[ch.easingId] ?? EASINGS[0];
@@ -172,6 +178,10 @@ export const ArgConfigSection: React.FC<ArgConfigSectionProps> = ({
     () => (argConfig.sourceChart.trim() ? analyzeAlphaOutput(argConfig.sourceChart) : null),
     [argConfig.sourceChart]
   );
+  const hasSourceSv = useMemo(
+    () => chartHasSourceSvTag(argConfig.sourceChart),
+    [argConfig.sourceChart]
+  );
   const sourceErrors = useMemo(
     () => sourceReport?.issues.filter((i) => i.severity === 'error') ?? [],
     [sourceReport]
@@ -214,7 +224,7 @@ export const ArgConfigSection: React.FC<ArgConfigSectionProps> = ({
   const handleResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
     e.currentTarget.setPointerCapture(e.pointerId);
-    resizeDragRef.current = { startY: e.clientY, startH: editorHeight };
+    resizeDragRef.current = { startY: e.clientY, startH: editorHeight, lastH: editorHeight };
   };
 
   const handleResizePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -223,12 +233,16 @@ export const ArgConfigSection: React.FC<ArgConfigSectionProps> = ({
       72,
       Math.min(340, Math.round(resizeDragRef.current.startH + (e.clientY - resizeDragRef.current.startY)))
     );
+    resizeDragRef.current.lastH = nextH;
     setEditorHeight(nextH);
   };
 
   const handleResizePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    if (resizeDragRef.current) {
+      saveEditorHeightHabit('arg', resizeDragRef.current.lastH);
     }
     resizeDragRef.current = null;
   };
@@ -285,13 +299,22 @@ export const ArgConfigSection: React.FC<ArgConfigSectionProps> = ({
     [pre.durationExpr, effectiveBpm, preUseSvFunc, pre.maxFuncDiv, pre.sampleDiv]
   );
 
+  const clampedPreRefNote =
+    argActiveNoteCount <= 0
+      ? 0
+      : Math.max(0, Math.min(argActiveNoteCount, Math.round(pre.refNoteIndex ?? 1)));
+  const effectivePreEndR =
+    argPreTargetEndR !== undefined && Number.isFinite(argPreTargetEndR)
+      ? argPreTargetEndR
+      : pre.destroyRadius;
+
   const preAlignOffsetGhost = useMemo(() => {
     if (!isPrePosMode || pre.mode !== 'formula' || !pre.alignFormulaEndToDestroy) {
       return null;
     }
     const offset = computeQuickFormulaAlignOffset(
       pre.formula,
-      pre.destroyRadius,
+      effectivePreEndR,
       argConfig.randomSeed
     );
     return formatAlignOffsetGhost(offset);
@@ -300,7 +323,7 @@ export const ArgConfigSection: React.FC<ArgConfigSectionProps> = ({
     pre.mode,
     pre.alignFormulaEndToDestroy,
     pre.formula,
-    pre.destroyRadius,
+    effectivePreEndR,
     argConfig.randomSeed,
   ]);
 
@@ -481,6 +504,42 @@ export const ArgConfigSection: React.FC<ArgConfigSectionProps> = ({
             icon={<CheckCircle2 size={12} />}
             text="输入谱面语法通过"
           />
+        )}
+        {hasSourceSv && (
+          <div className="field-label-row sv-combine-mode-row">
+            <span
+              className="field-label"
+              title={'检测到输入谱面包含原谱 SV：\n乘法：预制 SV × 原谱 SV（默认）\n加法：预制 SV + 原谱 SV'}
+            >
+              原谱 SV 复合方式
+            </span>
+            <div className="mini-segment" role="group" aria-label="原谱 SV 复合方式">
+              <button
+                type="button"
+                className={`mini-seg-btn seg-cyan ${
+                  (argConfig.sourceSvCombineMode ?? 'multiply') === 'multiply' ? 'active' : ''
+                }`}
+                onClick={() => {
+                  if ((argConfig.sourceSvCombineMode ?? 'multiply') !== 'multiply') playTap();
+                  onArgChange({ sourceSvCombineMode: 'multiply' });
+                }}
+              >
+                乘法
+              </button>
+              <button
+                type="button"
+                className={`mini-seg-btn seg-pink ${
+                  argConfig.sourceSvCombineMode === 'add' ? 'active' : ''
+                }`}
+                onClick={() => {
+                  if (argConfig.sourceSvCombineMode !== 'add') playTap();
+                  onArgChange({ sourceSvCombineMode: 'add' });
+                }}
+              >
+                加法
+              </button>
+            </div>
+          </div>
         )}
       </div>
 
@@ -972,40 +1031,80 @@ export const ArgConfigSection: React.FC<ArgConfigSectionProps> = ({
                 )}
 
                 {isPrePosMode && (
-                  <div className="two-col">
+                  <>
                     <div className="field-group">
-                      <label className="field-label" htmlFor="input-arg-pre-spawn">
-                        SPAWN
-                      </label>
-                      <NumericInput
-                        id="input-arg-pre-spawn"
-                        className="dark-input"
-                        value={pre.spawnRadius}
-                        mode="decimal"
-                        allowNegative
-                        min={-4.8}
-                        max={4.8}
-                        fallback={1.225}
-                        onCommit={handleCommitPreSpawn}
-                      />
+                      <div className="field-label-row">
+                        <label className="field-label" htmlFor="input-arg-pre-refnote">
+                          参照音符
+                        </label>
+                        <span className="meta-muted">
+                          {argActiveNoteCount > 0
+                            ? `0=预行进末 · 1~${argActiveNoteCount}`
+                            : '0=预行进末（当前无音符）'}
+                        </span>
+                      </div>
+                      <div
+                        className="wrap-row"
+                        title="选择预行进位置调控所参照的音符：0 表示以预行进段结束时刻的虚拟音符为参照；1~N 表示以第 N 个参与变速的真实音符为参照"
+                      >
+                        <div className="wrap-inline-input">
+                          <span className="wrap-affix">第</span>
+                          <NumericInput
+                            id="input-arg-pre-refnote"
+                            className="dark-input wrap-num-input"
+                            value={clampedPreRefNote}
+                            mode="integer"
+                            allowNegative={false}
+                            min={0}
+                            max={Math.max(0, argActiveNoteCount)}
+                            fallback={argActiveNoteCount > 0 ? 1 : 0}
+                            onCommit={(refNoteIndex) => {
+                              onActiveCurveTargetChange('pre');
+                              onArgPreChange({ refNoteIndex });
+                            }}
+                          />
+                          <span className="wrap-affix">
+                            {clampedPreRefNote === 0 ? '个（预行进末虚拟音符）' : '个音符'}
+                          </span>
+                        </div>
+                      </div>
                     </div>
-                    <div className="field-group">
-                      <label className="field-label" htmlFor="input-arg-pre-destroy">
-                        DESTROY
-                      </label>
-                      <NumericInput
-                        id="input-arg-pre-destroy"
-                        className="dark-input"
-                        value={pre.destroyRadius}
-                        mode="decimal"
-                        allowNegative
-                        min={-4.8}
-                        max={4.8}
-                        fallback={4.8}
-                        onCommit={handleCommitPreDestroy}
-                      />
+
+                    <div className="two-col">
+                      <div className="field-group">
+                        <label className="field-label" htmlFor="input-arg-pre-spawn">
+                          SPAWN
+                        </label>
+                        <NumericInput
+                          id="input-arg-pre-spawn"
+                          className="dark-input"
+                          value={pre.spawnRadius}
+                          mode="decimal"
+                          allowNegative
+                          min={-4.8}
+                          max={4.8}
+                          fallback={1.225}
+                          onCommit={handleCommitPreSpawn}
+                        />
+                      </div>
+                      <div className="field-group">
+                        <label className="field-label" htmlFor="input-arg-pre-destroy">
+                          DESTROY
+                        </label>
+                        <NumericInput
+                          id="input-arg-pre-destroy"
+                          className="dark-input"
+                          value={pre.destroyRadius}
+                          mode="decimal"
+                          allowNegative
+                          min={-4.8}
+                          max={4.8}
+                          fallback={4.8}
+                          onCommit={handleCommitPreDestroy}
+                        />
+                      </div>
                     </div>
-                  </div>
+                  </>
                 )}
 
                 {pre.mode === 'curve' ? (
@@ -1112,10 +1211,14 @@ export const ArgConfigSection: React.FC<ArgConfigSectionProps> = ({
                             id="input-arg-pre-right"
                             type="text"
                             className="dark-input locked-input"
-                            value={String(pre.destroyRadius)}
+                            value={String(Number(effectivePreEndR.toFixed(3)))}
                             disabled
                             readOnly
-                            title="终点位置固定等于 DESTROY，请修改上方 DESTROY"
+                            title={
+                              clampedPreRefNote === 0
+                                ? '参照预行进段结束虚拟音符：终点位置固定等于 DESTROY'
+                                : `参照第 ${clampedPreRefNote} 个真实音符：终点位置由后续等待段与变速段反推锁定，保证最终精准落于 DESTROY`
+                            }
                           />
                         ) : (
                           <NumericInput
@@ -1167,9 +1270,15 @@ export const ArgConfigSection: React.FC<ArgConfigSectionProps> = ({
                       {isPrePosMode && (
                         <div
                           className="quick-align-toggle"
-                          title="开启后自动在公式末尾加上常偏移 C = DESTROY - r(1)，使函数终点严格对齐至 DESTROY"
+                          title={
+                            clampedPreRefNote === 0
+                              ? '开启后自动在公式末尾加上常偏移 C = DESTROY - r(1)，使函数终点严格对齐至 DESTROY'
+                              : `开启后自动在公式末尾加上常偏移 C，使函数终点严格对齐至第 ${clampedPreRefNote} 个音符进入后续变速前的起始位置 (${Number(effectivePreEndR.toFixed(3))})`
+                          }
                         >
-                          <span className="quick-align-label">终点对齐至DESTROY</span>
+                          <span className="quick-align-label">
+                            {clampedPreRefNote === 0 ? '终点对齐至DESTROY' : '终点对齐至衔接位置'}
+                          </span>
                           <label className="mini-switch-btn" aria-label="终点对齐至DESTROY">
                             <input
                               type="checkbox"

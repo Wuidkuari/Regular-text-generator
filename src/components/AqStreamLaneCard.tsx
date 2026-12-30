@@ -53,13 +53,13 @@ function formatRadius(v: number): string {
 }
 
 function getDefaultNoteColor(note: ParsedMonitorNote): string {
-  if (note.isMine) return '#94a3b8';
-  if (note.isBreak) return '#fb923c';
-  if (note.isEach) return '#facc15';
-  if (note.kind === 'star') return '#38e8ff';
-  if (note.kind === 'touch' || note.kind === 'touchhold') return '#38bdf8';
-  if (note.kind === 'blockarea') return '#a78bfa';
-  return '#f472b6';
+  if (note.isMine) return 'var(--note-mine, #94a3b8)';
+  if (note.isBreak) return 'var(--note-break, #fb923c)';
+  if (note.isEach) return 'var(--note-each, #facc15)';
+  if (note.kind === 'star') return 'var(--note-star, #38e8ff)';
+  if (note.kind === 'touch' || note.kind === 'touchhold') return 'var(--note-touch, #38bdf8)';
+  if (note.kind === 'blockarea') return 'var(--note-block, #a78bfa)';
+  return 'var(--note-tap, #f472b6)';
 }
 
 function buildMiniStarPoints(cx: number, cy: number, outerR: number, innerR: number): string {
@@ -92,7 +92,7 @@ function buildMiniHexPoints(
   ].join(' ');
 }
 
-export const AqStreamLaneCard: React.FC<AqStreamLaneCardProps> = ({
+export const AqStreamLaneCard: React.FC<AqStreamLaneCardProps> = React.memo(({
   parsedChart,
   baseRingSpeed,
   playbackRate,
@@ -536,9 +536,9 @@ export const AqStreamLaneCard: React.FC<AqStreamLaneCardProps> = ({
               <stop offset="100%" stopColor="var(--track-lane-stop-a, rgba(11, 17, 32, 0.8))" />
             </linearGradient>
             <linearGradient id="aqActiveZoneGrad" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="rgba(52, 211, 153, 0.22)" />
-              <stop offset="50%" stopColor="rgba(56, 232, 255, 0.18)" />
-              <stop offset="100%" stopColor="rgba(244, 114, 182, 0.24)" />
+              <stop offset="0%" stopColor="var(--track-active-top, rgba(52, 211, 153, 0.22))" />
+              <stop offset="50%" stopColor="var(--track-active-mid, rgba(56, 232, 255, 0.18))" />
+              <stop offset="100%" stopColor="var(--track-active-bot, rgba(244, 114, 182, 0.24))" />
             </linearGradient>
             <clipPath id="aqClipCorridor">
               <rect x={0} y={padTop} width={svgW} height={trackH} />
@@ -838,7 +838,7 @@ export const AqStreamLaneCard: React.FC<AqStreamLaneCardProps> = ({
                       <g clipPath="url(#aqClipOutsideZone)" opacity={clamp(f.alpha * 0.4, 0.08, 0.5)}>
                         <polygon
                           points={pts}
-                          fill="rgba(11,17,32,0.45)"
+                          fill="var(--note-core-dim, rgba(11,17,32,0.45))"
                           stroke={col}
                           strokeWidth="1.5"
                           strokeDasharray="2.2 2.2"
@@ -848,7 +848,7 @@ export const AqStreamLaneCard: React.FC<AqStreamLaneCardProps> = ({
                       <g clipPath="url(#aqClipActiveZone)" opacity={clamp(f.alpha, 0.08, 1)}>
                         <polygon
                           points={pts}
-                          fill="rgba(11,17,32,0.88)"
+                          fill="var(--note-core-fill, rgba(11,17,32,0.88))"
                           stroke={col}
                           strokeWidth="1.7"
                           strokeLinejoin="round"
@@ -874,7 +874,11 @@ export const AqStreamLaneCard: React.FC<AqStreamLaneCardProps> = ({
                     {f.note.kind === 'star' ? (
                       <polygon
                         points={buildMiniStarPoints(laneX, ny, 4.9, 2.1)}
-                        fill={f.isSpawned ? 'rgba(11,17,32,0.85)' : 'rgba(11,17,32,0.4)'}
+                        fill={
+                          f.isSpawned
+                            ? 'var(--note-core-fill, rgba(11,17,32,0.85))'
+                            : 'var(--note-core-dim, rgba(11,17,32,0.4))'
+                        }
                         stroke={col}
                         strokeWidth="1.4"
                         strokeDasharray={dash}
@@ -883,14 +887,14 @@ export const AqStreamLaneCard: React.FC<AqStreamLaneCardProps> = ({
                     ) : f.isTouch ? (
                       <polygon
                         points={`${laneX},${ny - 4.2} ${laneX + 4.2},${ny} ${laneX},${ny + 4.2} ${laneX - 4.2},${ny}`}
-                        fill="rgba(11,17,32,0.82)"
+                        fill="var(--note-core-fill, rgba(11,17,32,0.82))"
                         stroke={col}
                         strokeWidth="1.4"
                         opacity={op}
                       />
                     ) : f.note.isMine ? (
                       <g transform={`translate(${laneX.toFixed(1)}, ${ny.toFixed(1)})`} opacity={op}>
-                        <circle cx={0} cy={0} r={4.0} fill="rgba(15,23,42,0.9)" stroke={col} strokeWidth="1.4" strokeDasharray={dash ?? '2 1.5'} />
+                        <circle cx={0} cy={0} r={4.0} fill="var(--note-core-fill, rgba(15,23,42,0.9))" stroke={col} strokeWidth="1.4" strokeDasharray={dash ?? '2 1.5'} />
                         <line x1={-2.2} y1={-2.2} x2={2.2} y2={2.2} stroke="#f87171" strokeWidth="1.3" />
                         <line x1={2.2} y1={-2.2} x2={-2.2} y2={2.2} stroke="#f87171" strokeWidth="1.3" />
                       </g>
@@ -899,7 +903,11 @@ export const AqStreamLaneCard: React.FC<AqStreamLaneCardProps> = ({
                         cx={laneX}
                         cy={ny}
                         r={4.2}
-                        fill={f.isSpawned ? 'rgba(11,17,32,0.88)' : 'rgba(11,17,32,0.35)'}
+                        fill={
+                          f.isSpawned
+                            ? 'var(--note-core-fill, rgba(11,17,32,0.88))'
+                            : 'var(--note-core-dim, rgba(11,17,32,0.35))'
+                        }
                         stroke={col}
                         strokeWidth="1.8"
                         strokeDasharray={dash}
@@ -1064,4 +1072,4 @@ export const AqStreamLaneCard: React.FC<AqStreamLaneCardProps> = ({
       </div>
     </aside>
   );
-};
+});

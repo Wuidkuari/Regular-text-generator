@@ -29,3 +29,24 @@ Always follow these non-negotiable conventions when adding or editing UI in `src
 6. **Multi-theme fidelity (Neon Dark/Light & MajdataAlpha Edit Dark/Light)**:
    - Never add hardcoded dark backgrounds (`#080b14`, `#0e1320`, `rgba(15, 22, 38, ...)`) or hardcoded white text (`#f8fafc`) without ensuring matching light-mode and MajdataAlpha Edit overrides exist in `src/styles/themes.css`.
    - In `alpha-dark` and `alpha-light` themes, keep ALL UI chrome strictly monochrome slate + steel-blue (`#8DBDEB` / `#356B9C`) with `3-4px` corners — no neon cyan-pink gradients or green/purple accent buttons.
+
+7. **Canonical Primary Generate Button & `Ctrl + Enter` Shortcut Badge**:
+   - Every config section's primary generate CTA MUST use this exact DOM structure, wrapper, icon sizing, and `.kbd-badge` class (NEVER omit `.generate-btn-wrap`, NEVER use `<kbd>` or invented classes like `shortcut-kbd`):
+     ```tsx
+     <div className="generate-btn-wrap">
+       <button
+         type="button"
+         className={`generate-btn ${pulseGenerate ? 'pulse' : ''}`}
+         onClick={onGenerate}
+       >
+         <Wand2 size={15} strokeWidth={2.4} />
+         <span>生成...</span>
+         <span className="kbd-badge">{UI_TEXT.config.generateShortcut}</span>
+       </button>
+     </div>
+     ```
+
+8. **Right-Pane Monitor Preview Mode Convention (Single-Note vs. All-Lanes)**:
+   - Multi-stream / full-chart Alpha tools (`aq_sv`, `hold_spectrum`, `beat_swap`, `fake_fix`, `arg_sv`, `spacing_sv`) ALWAYS render in full-lane (`AqStreamLaneCard`) preview mode with NO `单音符 | 全轨道` switcher (`previewModeToggle={undefined}`).
+   - Single-note preview (`NoteTrackCard`) applies to template mode and `note_position`.
+   - ONLY `chart_organize` (`一键整理谱面`) exposes the `单音符 | 全轨道` `previewModeToggle`.

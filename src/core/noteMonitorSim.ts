@@ -219,9 +219,27 @@ function getPathPosition(radius: number, spawn: number, destroy: number): number
 // Alpha Built-in NoteValueTransition Easing Evaluator
 // =========================================================================
 
+function bounceOutMonitor(x: number): number {
+  const n1 = 7.5625;
+  const d1 = 2.75;
+  if (x < 1 / d1) return n1 * x * x;
+  if (x < 2 / d1) {
+    const t = x - 1.5 / d1;
+    return n1 * t * t + 0.75;
+  }
+  if (x < 2.5 / d1) {
+    const t = x - 2.25 / d1;
+    return n1 * t * t + 0.9375;
+  }
+  const t = x - 2.625 / d1;
+  return n1 * t * t + 0.984375;
+}
+
 function evalAlphaEasing(name: string, uRaw: number, power = 2): number {
   const u = Math.max(0, Math.min(1, uRaw));
   const p = Math.max(0.1, Math.min(100, power || 2));
+  const c4 = (2 * Math.PI) / 3;
+  const c5 = (2 * Math.PI) / 4.5;
   switch (name.toLowerCase()) {
     case 'linear':
       return u;
@@ -276,6 +294,34 @@ function evalAlphaEasing(name: string, uRaw: number, power = 2): number {
         ? (Math.pow(2 * u, 2) * ((c2 + 1) * 2 * u - c2)) / 2
         : (Math.pow(2 * u - 2, 2) * ((c2 + 1) * (u * 2 - 2) + c2) + 2) / 2;
     }
+    case 'elasticin':
+      return u === 0
+        ? 0
+        : u === 1
+        ? 1
+        : -Math.pow(2, 10 * u - 10) * Math.sin((u * 10 - 10.75) * c4);
+    case 'elasticout':
+      return u === 0
+        ? 0
+        : u === 1
+        ? 1
+        : Math.pow(2, -10 * u) * Math.sin((u * 10 - 0.75) * c4) + 1;
+    case 'elasticinout':
+      return u === 0
+        ? 0
+        : u === 1
+        ? 1
+        : u < 0.5
+        ? -(Math.pow(2, 20 * u - 10) * Math.sin((20 * u - 11.125) * c5)) / 2
+        : (Math.pow(2, -20 * u + 10) * Math.sin((20 * u - 11.125) * c5)) / 2 + 1;
+    case 'bouncein':
+      return 1 - bounceOutMonitor(1 - u);
+    case 'bounceout':
+      return bounceOutMonitor(u);
+    case 'bounceinout':
+      return u < 0.5
+        ? (1 - bounceOutMonitor(1 - 2 * u)) / 2
+        : (1 + bounceOutMonitor(2 * u - 1)) / 2;
     default:
       return u;
   }
@@ -1438,9 +1484,22 @@ function buildScrollCurveForNote(
   for (const ev of relevant) {
     if (ev.time > 0) timeSet.add(ev.time);
     if (ev.transition && ev.transition.duration > EPSILON) {
-      const steps = ev.transition.easing === 'linear' ? 1 : 64;
+      const d = ev.transition.duration;
+      const fn = ev.transition.easing;
+      let steps: number;
+      if (fn === 'linear') {
+        steps = 1;
+      } else if (d <= 0.025) {
+        steps = 6;
+      } else if (d <= 0.1) {
+        steps = 12;
+      } else if (d <= 0.4) {
+        steps = 24;
+      } else {
+        steps = fn.startsWith('bounce') || fn.startsWith('elastic') ? 64 : 40;
+      }
       for (let s = 1; s <= steps; s++) {
-        const at = ev.time + (ev.transition.duration * s) / steps;
+        const at = ev.time + (d * s) / steps;
         if (at > 0) timeSet.add(at);
       }
     }
@@ -2369,16 +2428,42 @@ export function buildAqPreviewEngine(
     list.push(ev);
   }
 
-  // Check whether any non-global SV exists so we can share a single global curve in the common case
-  const hasTypedSv = svEvents.some((e) => e.noteType !== '');
+  // Precompute which explicit noteType SV overrides exist per stream so notes sharing
+  // the same resolved SV channel reuse one single ScrollPoint curve (e.g. `slide` SV won't
+  // duplicate global curves for `tap`, `hold`, `star`, `each`, `break`!).
+  const typedSvTargetsByStream = new Map<number, Set<string>>();
+  for (let i = 0; i < svEvents.length; i++) {
+    const ev = svEvents[i];
+    if (!ev.noteType) continue;
+    let set = typedSvTargetsByStream.get(ev.streamIndex);
+    if (!set) {
+      set = new Set<string>();
+      typedSvTargetsByStream.set(ev.streamIndex, set);
+    }
+    set.add(ev.noteType);
+  }
   const curveCache = new Map<string, number>();
   const curves: ScrollPoint[][] = [];
 
   const getCurveIdx = (streamIndex: number, targetPriority: string[]): number => {
-    const key = hasTypedSv ? `${streamIndex}:${targetPriority.join(',')}` : `${streamIndex}:global`;
+    const streamTargets = typedSvTargetsByStream.get(streamIndex);
+    let resolvedTyped = '';
+    if (streamTargets && streamTargets.size > 0) {
+      for (let k = 0; k < targetPriority.length; k++) {
+        if (streamTargets.has(targetPriority[k])) {
+          resolvedTyped = targetPriority[k];
+          break;
+        }
+      }
+    }
+    const key = `${streamIndex}:${resolvedTyped || 'global'}`;
     const cached = curveCache.get(key);
     if (cached !== undefined) return cached;
-    const { points } = buildScrollCurveForNote(svEvents, streamIndex, targetPriority);
+    const { points } = buildScrollCurveForNote(
+      svEvents,
+      streamIndex,
+      resolvedTyped ? [resolvedTyped] : []
+    );
     const idx = curves.length;
     curves.push(points);
     curveCache.set(key, idx);

@@ -13,7 +13,10 @@ import {
   AqConvertConfig,
   AqNearestDistMode,
   inspectAqSourceMeta,
+  parseAqFixedIntervalExpr,
 } from '../core/aqConverter';
+import { ALPHA_EASING_UI_GROUPS, chartHasSourceSvTag } from '../core/svSuperposition';
+import { loadSavedEditorHeight, saveEditorHeightHabit } from '../utils/storageEngine';
 import {
   AlphaIssue,
   analyzeAlphaOutput,
@@ -23,6 +26,7 @@ import {
   QuickNoteTarget,
   toggleQuickTarget,
 } from '../core/quickGen';
+import { UI_TEXT } from '../config/uiText';
 import {
   computeGutterWidthPx,
   countTextLines,
@@ -44,11 +48,14 @@ interface AqConfigSectionProps {
 
 const MAX_DIV_PRESETS = [128, 256, 512, 1024, 2048];
 const SPACING_PRESETS = [0.5, 1, 1.5, 2];
+const GLOBAL_BASE_SV_PRESETS = [0, 0.25, 0.5, 1];
+const NOTE_GROUP_PRESETS = [1, 2, 4, 8];
+const FIXED_INTERVAL_PRESETS = ['16:1', '8:1', '4:1', '2:1', '1:1'];
 
 const PROPORTIONAL_TOOLTIP =
   '默认采用 aq 变速模式，\n强行将所有音符拉到等距；\n勾选此项后将保持音符正常排列时\n音符间距的比例（与 aq 有所不同）；\n音符时值间隔固定时，此选项对结果无影响。';
 
-export const AqConfigSection: React.FC<AqConfigSectionProps> = ({
+export const AqConfigSection: React.FC<AqConfigSectionProps> = React.memo(({
   aqConfig,
   pulseGenerate,
   onAqChange,
@@ -56,13 +63,21 @@ export const AqConfigSection: React.FC<AqConfigSectionProps> = ({
 }) => {
   const taRef = useRef<HTMLTextAreaElement>(null);
   const backdropRef = useRef<HTMLDivElement>(null);
-  const [editorHeight, setEditorHeight] = useState<number>(96);
+  const [editorHeight, setEditorHeight] = useState<number>(() => loadSavedEditorHeight('aq', 96));
   const [moreOpen, setMoreOpen] = useState<boolean>(false);
-  const resizeDragRef = useRef<{ startY: number; startH: number } | null>(null);
+  const [dragSpacing, setDragSpacing] = useState<number | null>(null);
+  const spacingCommitTimerRef = useRef<number>(0);
+  const resizeDragRef = useRef<{ startY: number; startH: number; lastH: number } | null>(null);
 
   const isGlobalTarget = aqConfig.targets.length === 0;
+  const isFixedInterval = Boolean(aqConfig.fixedIntervalEnabled);
+  const fixedIntervalValid = useMemo(
+    () => !isFixedInterval || parseAqFixedIntervalExpr(aqConfig.fixedIntervalExpr) !== null,
+    [isFixedInterval, aqConfig.fixedIntervalExpr]
+  );
   const slideAdvanceEnabled =
-    aqConfig.slideAdvanceBeatsPerMeasure > 0 || aqConfig.slideAdvanceOnOtherNotes;
+    !isFixedInterval &&
+    (aqConfig.slideAdvanceBeatsPerMeasure > 0 || aqConfig.slideAdvanceOnOtherNotes);
   const activeMoreCount = useMemo(() => {
     let n = 0;
     if (aqConfig.nearestDistMode !== 'unchanged') n++;
@@ -71,6 +86,7 @@ export const AqConfigSection: React.FC<AqConfigSectionProps> = ({
     if (aqConfig.applySvAtSlideStart) n++;
     if (aqConfig.slideAdvanceBeatsPerMeasure > 0) n++;
     if (aqConfig.slideAdvanceOnOtherNotes) n++;
+    if (aqConfig.noteGroupSize > 1 || aqConfig.noteGroupIncludeEmptySlots) n++;
     if (aqConfig.targets.length > 0) n++;
     return n;
   }, [
@@ -80,6 +96,8 @@ export const AqConfigSection: React.FC<AqConfigSectionProps> = ({
     aqConfig.applySvAtSlideStart,
     aqConfig.slideAdvanceBeatsPerMeasure,
     aqConfig.slideAdvanceOnOtherNotes,
+    aqConfig.noteGroupSize,
+    aqConfig.noteGroupIncludeEmptySlots,
     aqConfig.targets.length,
   ]);
   const sourceMeta = useMemo(
@@ -88,6 +106,10 @@ export const AqConfigSection: React.FC<AqConfigSectionProps> = ({
   );
   const sourceReport = useMemo(
     () => (aqConfig.sourceChart.trim() ? analyzeAlphaOutput(aqConfig.sourceChart) : null),
+    [aqConfig.sourceChart]
+  );
+  const hasSourceSv = useMemo(
+    () => chartHasSourceSvTag(aqConfig.sourceChart),
     [aqConfig.sourceChart]
   );
   const lineCount = useMemo(() => countTextLines(aqConfig.sourceChart), [aqConfig.sourceChart]);
@@ -123,7 +145,7 @@ export const AqConfigSection: React.FC<AqConfigSectionProps> = ({
   const handleResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
     e.currentTarget.setPointerCapture(e.pointerId);
-    resizeDragRef.current = { startY: e.clientY, startH: editorHeight };
+    resizeDragRef.current = { startY: e.clientY, startH: editorHeight, lastH: editorHeight };
   };
 
   const handleResizePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -132,12 +154,16 @@ export const AqConfigSection: React.FC<AqConfigSectionProps> = ({
       72,
       Math.min(340, Math.round(resizeDragRef.current.startH + (e.clientY - resizeDragRef.current.startY)))
     );
+    resizeDragRef.current.lastH = nextH;
     setEditorHeight(nextH);
   };
 
   const handleResizePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    if (resizeDragRef.current) {
+      saveEditorHeightHabit('aq', resizeDragRef.current.lastH);
     }
     resizeDragRef.current = null;
   };
@@ -240,6 +266,42 @@ export const AqConfigSection: React.FC<AqConfigSectionProps> = ({
             text="输入谱面语法通过"
           />
         )}
+        {hasSourceSv && (
+          <div className="field-label-row sv-combine-mode-row">
+            <span
+              className="field-label"
+              title={'检测到输入谱面包含原谱 SV：\n乘法：预制 SV × 原谱 SV（默认）\n加法：预制 SV + 原谱 SV'}
+            >
+              原谱 SV 复合方式
+            </span>
+            <div className="mini-segment" role="group" aria-label="原谱 SV 复合方式">
+              <button
+                type="button"
+                className={`mini-seg-btn seg-cyan ${
+                  (aqConfig.sourceSvCombineMode ?? 'multiply') === 'multiply' ? 'active' : ''
+                }`}
+                onClick={() => {
+                  if ((aqConfig.sourceSvCombineMode ?? 'multiply') !== 'multiply') playTap();
+                  onAqChange({ sourceSvCombineMode: 'multiply' });
+                }}
+              >
+                乘法
+              </button>
+              <button
+                type="button"
+                className={`mini-seg-btn seg-pink ${
+                  aqConfig.sourceSvCombineMode === 'add' ? 'active' : ''
+                }`}
+                onClick={() => {
+                  if (aqConfig.sourceSvCombineMode !== 'add') playTap();
+                  onAqChange({ sourceSvCombineMode: 'add' });
+                }}
+              >
+                加法
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* BPM & Division (auto-extracted & locked when present; em-dash "—" when varying) */}
@@ -316,7 +378,7 @@ export const AqConfigSection: React.FC<AqConfigSectionProps> = ({
             value={aqConfig.maxDiv}
             mode="integer"
             allowNegative={false}
-            min={16}
+            min={8}
             max={8192}
             fallback={512}
             onCommit={(maxDiv) => onAqChange({ maxDiv })}
@@ -365,13 +427,16 @@ export const AqConfigSection: React.FC<AqConfigSectionProps> = ({
           <NumericInput
             id="input-aq-spacing"
             className="dark-input"
-            value={aqConfig.noteSpacing}
+            value={dragSpacing ?? aqConfig.noteSpacing}
             mode="decimal"
             allowNegative={false}
             min={0.1}
             max={5}
             fallback={1}
-            onCommit={(noteSpacing) => onAqChange({ noteSpacing })}
+            onCommit={(noteSpacing) => {
+              setDragSpacing(null);
+              onAqChange({ noteSpacing });
+            }}
           />
           <div className="preset-group" role="group">
             {SPACING_PRESETS.map((sp) => (
@@ -379,10 +444,11 @@ export const AqConfigSection: React.FC<AqConfigSectionProps> = ({
                 key={sp}
                 type="button"
                 className={`preset-btn preset-btn-sm ${
-                  Math.abs(aqConfig.noteSpacing - sp) < 1e-4 ? 'active' : ''
+                  Math.abs((dragSpacing ?? aqConfig.noteSpacing) - sp) < 1e-4 ? 'active' : ''
                 }`}
                 onClick={() => {
                   playTap();
+                  setDragSpacing(null);
                   onAqChange({ noteSpacing: sp });
                 }}
               >
@@ -397,18 +463,178 @@ export const AqConfigSection: React.FC<AqConfigSectionProps> = ({
           min={0.2}
           max={3.0}
           step={0.05}
-          value={Math.max(0.2, Math.min(3.0, aqConfig.noteSpacing))}
+          value={Math.max(0.2, Math.min(3.0, dragSpacing ?? aqConfig.noteSpacing))}
           aria-label="调节音符间距"
-          onChange={(e) => onAqChange({ noteSpacing: Number(e.target.value) })}
+          onChange={(e) => {
+            const v = Number(e.target.value);
+            setDragSpacing(v);
+            if (spacingCommitTimerRef.current) {
+              window.clearTimeout(spacingCommitTimerRef.current);
+            }
+            spacingCommitTimerRef.current = window.setTimeout(() => {
+              spacingCommitTimerRef.current = 0;
+              onAqChange({ noteSpacing: v });
+            }, 60);
+          }}
+          onPointerUp={() => {
+            if (spacingCommitTimerRef.current) {
+              window.clearTimeout(spacingCommitTimerRef.current);
+              spacingCommitTimerRef.current = 0;
+            }
+            if (dragSpacing !== null) {
+              const finalVal = dragSpacing;
+              setDragSpacing(null);
+              onAqChange({ noteSpacing: finalVal });
+            }
+          }}
+          onBlur={() => {
+            if (spacingCommitTimerRef.current) {
+              window.clearTimeout(spacingCommitTimerRef.current);
+              spacingCommitTimerRef.current = 0;
+            }
+            if (dragSpacing !== null) {
+              const finalVal = dragSpacing;
+              setDragSpacing(null);
+              onAqChange({ noteSpacing: finalVal });
+            }
+          }}
         />
       </div>
 
-      {/* Collapsible More Settings: Nearest Note Distance, Hold Tail SV, Hold Per-Measure Advance, Note Targets */}
-      <div className={`aq-more-settings ${moreOpen ? 'open' : ''}`}>
+      {/* SV Function Pair Transition + Global Additive Base SV */}
+      <div className="field-group">
+        <div className="field-label-row">
+          <label
+            className="preserve-check"
+            title={'将原本最高分音处的定值脉冲改为成对的 Alpha 内置 SV 函数：\n前槽位从基础 SV 过渡至峰值，后槽位从峰值过渡回基础 SV；\n系统根据所选前/后段函数自动积分换算峰值，使总突进路程与定值 SV 保持一致。'}
+          >
+            <input
+              type="checkbox"
+              checked={aqConfig.useSvFuncTransition}
+              onChange={(e) => {
+                const next = e.target.checked;
+                playToggle(next);
+                onAqChange({ useSvFuncTransition: next });
+              }}
+            />
+            <span className="preserve-check-box" aria-hidden="true">
+              {aqConfig.useSvFuncTransition && <Check size={11} strokeWidth={3} />}
+            </span>
+            <span className="preserve-check-label">采用 SV 函数过渡</span>
+          </label>
+        </div>
+
+        {aqConfig.useSvFuncTransition && (
+          <div className="quick-params-grid">
+            <div className="field-group">
+              <label className="field-label" htmlFor="select-aq-rise-ease">
+                前段函数（升速）
+              </label>
+              <select
+                id="select-aq-rise-ease"
+                className="dark-select"
+                value={aqConfig.svFuncRiseEase}
+                onChange={(e) => {
+                  playTap();
+                  onAqChange({ svFuncRiseEase: e.target.value });
+                }}
+              >
+                {ALPHA_EASING_UI_GROUPS.map((grp) => (
+                  <optgroup key={grp.group} label={grp.group}>
+                    {grp.items.map((it) => (
+                      <option key={it.id} value={it.id}>
+                        {it.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                ))}
+              </select>
+            </div>
+            <div className="field-group">
+              <label className="field-label" htmlFor="select-aq-fall-ease">
+                后段函数（降速）
+              </label>
+              <select
+                id="select-aq-fall-ease"
+                className="dark-select"
+                value={aqConfig.svFuncFallEase}
+                onChange={(e) => {
+                  playTap();
+                  onAqChange({ svFuncFallEase: e.target.value });
+                }}
+              >
+                {ALPHA_EASING_UI_GROUPS.map((grp) => (
+                  <optgroup key={grp.group} label={grp.group}>
+                    {grp.items.map((it) => (
+                      <option key={it.id} value={it.id}>
+                        {it.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                ))}
+              </select>
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div className="field-group">
+        <div className="field-label-row">
+          <label
+            className="field-label"
+            htmlFor="input-aq-global-sv"
+            title={'默认为 0（停顿静止）；\n设为非 0 值时会在当前 aq 变速的基础上整体叠加此定值 SV\n（停顿段与突进脉冲同步叠加，例如设为 0.5 时停顿段为 SV=0.5）。'}
+          >
+            全局 SV
+          </label>
+        </div>
+        <div className="divisions-row">
+          <NumericInput
+            id="input-aq-global-sv"
+            className="dark-input"
+            value={aqConfig.globalBaseSv}
+            mode="decimal"
+            allowNegative
+            min={-100}
+            max={100}
+            fallback={0}
+            onCommit={(globalBaseSv) => onAqChange({ globalBaseSv })}
+          />
+          <div className="preset-group" role="group">
+            {GLOBAL_BASE_SV_PRESETS.map((v) => (
+              <button
+                key={v}
+                type="button"
+                className={`preset-btn preset-btn-sm ${
+                  Math.abs(aqConfig.globalBaseSv - v) < 1e-4 ? 'active' : ''
+                }`}
+                onClick={() => {
+                  playTap();
+                  onAqChange({ globalBaseSv: v });
+                }}
+              >
+                {v}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {/* Collapsible More Settings: Nearest Note Distance, Hold/Slide Rules, Note Grouping, Note Targets */}
+      <div
+        className={`aq-more-settings ${moreOpen ? 'open' : ''} ${
+          isFixedInterval ? 'fixed-locked' : ''
+        }`}
+      >
         <button
           type="button"
           className="aq-more-toggle"
           aria-expanded={moreOpen}
+          title={
+            isFixedInterval
+              ? '已启用“按固定间隔应用变速”，更多设置内的选项当前全部失效'
+              : undefined
+          }
           onClick={() => {
             playTap();
             setMoreOpen((v) => !v);
@@ -417,17 +643,21 @@ export const AqConfigSection: React.FC<AqConfigSectionProps> = ({
           <span className="aq-more-toggle-left">
             <SlidersHorizontal size={12} />
             <span>更多设置</span>
-            {activeMoreCount > 0 && (
-              <span className="aq-more-badge" title="已调整的进阶设置数量">
-                {activeMoreCount}
-              </span>
+            {isFixedInterval ? (
+              <span className="aq-more-locked-tag">已禁用</span>
+            ) : (
+              activeMoreCount > 0 && (
+                <span className="aq-more-badge" title="已调整的进阶设置数量">
+                  {activeMoreCount}
+                </span>
+              )
             )}
           </span>
           {moreOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
         </button>
 
         {moreOpen && (
-          <div className="aq-more-body">
+          <fieldset className={`aq-more-body ${isFixedInterval ? 'disabled' : ''}`} disabled={isFixedInterval}>
             {/* 1. Nearest Pending Note Distance to JLINE */}
             <div className="field-group">
               <div className="field-label-row">
@@ -630,7 +860,74 @@ export const AqConfigSection: React.FC<AqConfigSectionProps> = ({
               </div>
             </div>
 
-            {/* 4. Note Target Multi-Select */}
+            {/* 4. Note Grouping (above Note Targets) */}
+            <div className="field-group">
+              <div className="field-label-row">
+                <label
+                  className="field-label"
+                  htmlFor="input-aq-group-size"
+                  title={
+                    '每 N 个音符分一组，仅在每一组的首个音符处应用 aq 变速；\n设为 1 即每个音符独立变速。'
+                  }
+                >
+                  Note 分组
+                </label>
+              </div>
+              <div className="divisions-row">
+                <NumericInput
+                  id="input-aq-group-size"
+                  className="dark-input"
+                  value={aqConfig.noteGroupSize}
+                  mode="integer"
+                  allowNegative={false}
+                  min={1}
+                  max={64}
+                  fallback={1}
+                  onCommit={(noteGroupSize) => onAqChange({ noteGroupSize })}
+                />
+                <div className="preset-group" role="group">
+                  {NOTE_GROUP_PRESETS.map((n) => (
+                    <button
+                      key={n}
+                      type="button"
+                      disabled={isFixedInterval}
+                      className={`preset-btn preset-btn-sm ${
+                        aqConfig.noteGroupSize === n ? 'active' : ''
+                      }`}
+                      onClick={() => {
+                        playTap();
+                        onAqChange({ noteGroupSize: n });
+                      }}
+                    >
+                      {n}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <label
+                className="preserve-check aq-group-empty-check"
+                title={
+                  '未勾选时按有音符的槽位顺序每 N 个分一组；\n勾选后完全按谱面槽位每 N 槽分一组（空槽也计入分组，全空组自动忽略），\n并在每一组的首个音符处应用变速。'
+                }
+              >
+                <input
+                  type="checkbox"
+                  checked={aqConfig.noteGroupIncludeEmptySlots}
+                  disabled={isFixedInterval}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    playToggle(next);
+                    onAqChange({ noteGroupIncludeEmptySlots: next });
+                  }}
+                />
+                <span className="preserve-check-box" aria-hidden="true">
+                  {aqConfig.noteGroupIncludeEmptySlots && <Check size={11} strokeWidth={3} />}
+                </span>
+                <span className="preserve-check-label">空槽也计入分组</span>
+              </label>
+            </div>
+
+            {/* 5. Note Target Multi-Select (below Note Grouping) */}
             <div className="field-group">
               <div className="field-label-row">
                 <span className="field-label">应用音符类型</span>
@@ -638,6 +935,7 @@ export const AqConfigSection: React.FC<AqConfigSectionProps> = ({
               <div className="quick-target-grid" role="group" aria-label="应用音符类型">
                 <button
                   type="button"
+                  disabled={isFixedInterval}
                   className={`quick-target-btn global-btn ${isGlobalTarget ? 'active' : ''}`}
                   aria-pressed={isGlobalTarget}
                   onClick={() => handleTargetClick('global')}
@@ -650,6 +948,7 @@ export const AqConfigSection: React.FC<AqConfigSectionProps> = ({
                     <button
                       key={tg.id}
                       type="button"
+                      disabled={isFixedInterval}
                       className={`quick-target-btn ${active ? 'active' : ''}`}
                       aria-pressed={active}
                       onClick={() => handleTargetClick(tg.id)}
@@ -660,6 +959,96 @@ export const AqConfigSection: React.FC<AqConfigSectionProps> = ({
                 })}
               </div>
             </div>
+          </fieldset>
+        )}
+      </div>
+
+      {/* Fixed-Interval AQ Mode (outside More Settings, directly above Line Wrapping) */}
+      <div className="field-group">
+        <label
+          className="preserve-check"
+          title={
+            '勾选后上方「更多设置」内的全部选项失效（置灰），\n改按指定时长间隔统一触发 aq 变速；\n最高分音、音符间距、SV 函数过渡、全局 SV、原谱 SV 叠加、换行与末尾恢复 SV*1 依然生效。'
+          }
+        >
+          <input
+            type="checkbox"
+            checked={isFixedInterval}
+            onChange={(e) => {
+              const next = e.target.checked;
+              playToggle(next);
+              onAqChange({ fixedIntervalEnabled: next });
+            }}
+          />
+          <span className="preserve-check-box" aria-hidden="true">
+            {isFixedInterval && <Check size={11} strokeWidth={3} />}
+          </span>
+          <span className="preserve-check-label">按固定间隔应用变速</span>
+        </label>
+
+        {isFixedInterval && (
+          <div className="org-bpm-details aq-fixed-interval-box">
+            <div className="field-group">
+              <div className="field-label-row">
+                <label
+                  className="field-label"
+                  htmlFor="input-aq-fixed-interval"
+                  title="支持拍数比值（如 8:1、4:1、16:3）或纯秒数（如 0.25、0.5）"
+                >
+                  变速间隔时长
+                </label>
+              </div>
+              <div className="divisions-row">
+                <input
+                  id="input-aq-fixed-interval"
+                  type="text"
+                  className={`dark-input aq-fixed-interval-input ${
+                    fixedIntervalValid ? '' : 'input-error'
+                  }`}
+                  value={aqConfig.fixedIntervalExpr}
+                  placeholder="8:1"
+                  onChange={(e) => onAqChange({ fixedIntervalExpr: e.target.value })}
+                />
+                <div className="preset-group" role="group">
+                  {FIXED_INTERVAL_PRESETS.map((expr) => (
+                    <button
+                      key={expr}
+                      type="button"
+                      className={`preset-btn preset-btn-sm ${
+                        aqConfig.fixedIntervalExpr.trim() === expr ? 'active' : ''
+                      }`}
+                      onClick={() => {
+                        playTap();
+                        onAqChange({ fixedIntervalExpr: expr });
+                      }}
+                    >
+                      {expr}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <label
+              className="preserve-check"
+              title={
+                '在有效 Slide 运动持续时间内，按同样的固定间隔同步应用停顿/突进 <SV*slide=...>：\n• 自动按 Slide 归一化时值校准脉冲幅度，确保多条不同时长 Slide 都能准时抵达终点；\n• 若单次脉冲或 SV 函数会超出 Slide 持续时值，或 Slide 过短无法容纳单次脉冲，则自动跳过该处/该条 Slide，避免卡死。'
+              }
+            >
+              <input
+                type="checkbox"
+                checked={aqConfig.fixedIntervalApplyToSlide}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  playToggle(next);
+                  onAqChange({ fixedIntervalApplyToSlide: next });
+                }}
+              />
+              <span className="preserve-check-box" aria-hidden="true">
+                {aqConfig.fixedIntervalApplyToSlide && <Check size={11} strokeWidth={3} />}
+              </span>
+              <span className="preserve-check-label">对 slide 也应用变速</span>
+            </label>
           </div>
         )}
       </div>
@@ -763,10 +1152,10 @@ export const AqConfigSection: React.FC<AqConfigSectionProps> = ({
         >
           <Wand2 size={15} strokeWidth={2.4} />
           <span>生成文本</span>
-          <span className="kbd-badge">Ctrl+Enter</span>
+          <span className="kbd-badge">{UI_TEXT.config.generateShortcut}</span>
         </button>
       </div>
       {alphaAssist.popoverNode}
     </>
   );
-};
+});

@@ -11,6 +11,8 @@ import {
   Trash2,
   Wand2,
 } from 'lucide-react';
+import { UI_TEXT } from '../config/uiText';
+import { loadSavedEditorHeight, saveEditorHeightHabit } from '../utils/storageEngine';
 import {
   ALPHA_COMMAND_EXACT_MAP,
   AlphaIssue,
@@ -59,6 +61,7 @@ const ACTION_OPTIONS: ReadonlyArray<{
 ];
 
 const WRAP_PRESETS = [2, 4, 8, 16];
+const SV_TOLERANCE_PRESETS = [0, 1, 3, 5, 10, 25];
 
 export const ChartOrganizeSection: React.FC<ChartOrganizeSectionProps> = ({
   organizeConfig,
@@ -68,9 +71,9 @@ export const ChartOrganizeSection: React.FC<ChartOrganizeSectionProps> = ({
 }) => {
   const taRef = useRef<HTMLTextAreaElement>(null);
   const backdropRef = useRef<HTMLDivElement>(null);
-  const [editorHeight, setEditorHeight] = useState<number>(112);
+  const [editorHeight, setEditorHeight] = useState<number>(() => loadSavedEditorHeight('organize', 112));
   const [activeCat, setActiveCat] = useState<'音符' | '显示' | '滤镜' | '媒体'>('音符');
-  const resizeDragRef = useRef<{ startY: number; startH: number } | null>(null);
+  const resizeDragRef = useRef<{ startY: number; startH: number; lastH: number } | null>(null);
 
   const sourceReport = useMemo(
     () => (organizeConfig.sourceChart.trim() ? analyzeAlphaOutput(organizeConfig.sourceChart) : null),
@@ -112,7 +115,7 @@ export const ChartOrganizeSection: React.FC<ChartOrganizeSectionProps> = ({
   const handleResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
     e.currentTarget.setPointerCapture(e.pointerId);
-    resizeDragRef.current = { startY: e.clientY, startH: editorHeight };
+    resizeDragRef.current = { startY: e.clientY, startH: editorHeight, lastH: editorHeight };
   };
 
   const handleResizePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -121,12 +124,16 @@ export const ChartOrganizeSection: React.FC<ChartOrganizeSectionProps> = ({
       76,
       Math.min(360, Math.round(resizeDragRef.current.startH + (e.clientY - resizeDragRef.current.startY)))
     );
+    resizeDragRef.current.lastH = nextH;
     setEditorHeight(nextH);
   };
 
   const handleResizePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    if (resizeDragRef.current) {
+      saveEditorHeightHabit('organize', resizeDragRef.current.lastH);
     }
     resizeDragRef.current = null;
   };
@@ -664,6 +671,88 @@ export const ChartOrganizeSection: React.FC<ChartOrganizeSectionProps> = ({
             </div>
           )}
 
+          {/* Simplify / Approximate SV ("整理（近似）SV") */}
+          <label
+            className="preserve-check"
+            title={
+              '在音符位置误差不超过容忍度的前提下，以字数最少为目标自动近似 SV：\n• 短时值 SV 过渡函数合并为定值 SV\n• 密集采样 SV 拟合为更短的 Alpha 过渡函数\n• 自动降低冗余小数精度、删除重复 SV 并压缩空槽分音\n• 0% 仅执行无损精简；所有音符击打时机保持不变'
+            }
+          >
+            <input
+              type="checkbox"
+              checked={organizeConfig.simplifySv}
+              onChange={(e) => {
+                const next = e.target.checked;
+                playToggle(next);
+                onOrganizeChange({ simplifySv: next });
+              }}
+            />
+            <span className="preserve-check-box" aria-hidden="true">
+              {organizeConfig.simplifySv && <Check size={11} strokeWidth={3} />}
+            </span>
+            <span className="preserve-check-label">整理（近似）SV</span>
+          </label>
+
+          {organizeConfig.simplifySv && (
+            <div className="org-bpm-details org-sv-simplify-box">
+              <div className="org-sv-tol-head">
+                <label
+                  className="field-label org-sv-tol-label"
+                  htmlFor="input-org-sv-tol"
+                  title="允许音符偏离原位置的最大百分比（以 SPAWN→DESTROY 轨道总长 3.575 为 100% 基准；0% 仅无损整理）"
+                >
+                  允许误差
+                </label>
+                <div className="org-sv-tol-input-wrap">
+                  <NumericInput
+                    id="input-org-sv-tol"
+                    className="dark-input org-sv-tol-num"
+                    value={organizeConfig.svSimplifyTolerancePct}
+                    mode="decimal"
+                    allowNegative={false}
+                    min={0}
+                    max={100}
+                    fallback={2}
+                    onCommit={(svSimplifyTolerancePct) =>
+                      onOrganizeChange({ svSimplifyTolerancePct })
+                    }
+                  />
+                  <span className="wrap-affix">%</span>
+                </div>
+              </div>
+              <input
+                type="range"
+                className="settings-volume-slider org-sv-tol-slider"
+                min={0}
+                max={100}
+                step={0.5}
+                value={Math.max(0, Math.min(100, organizeConfig.svSimplifyTolerancePct))}
+                aria-label="允许误差百分比"
+                onChange={(e) =>
+                  onOrganizeChange({ svSimplifyTolerancePct: Number(e.target.value) })
+                }
+              />
+              <div className="preset-group org-sv-tol-presets" role="group" aria-label="快捷误差档位">
+                {SV_TOLERANCE_PRESETS.map((pct) => {
+                  const active = Math.abs(organizeConfig.svSimplifyTolerancePct - pct) < 1e-6;
+                  return (
+                    <button
+                      key={pct}
+                      type="button"
+                      className={`preset-btn preset-btn-sm ${active ? 'active' : ''}`}
+                      onClick={() => {
+                        playTap();
+                        onOrganizeChange({ svSimplifyTolerancePct: pct });
+                      }}
+                    >
+                      {pct}%
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {/* High-Division Approximation */}
           <div
             className="wrap-inline-input org-approx-row"
@@ -904,7 +993,7 @@ export const ChartOrganizeSection: React.FC<ChartOrganizeSectionProps> = ({
         >
           <Wand2 size={15} strokeWidth={2.4} />
           <span>执行整理</span>
-          <span className="kbd-badge">Ctrl+Enter</span>
+          <span className="kbd-badge">{UI_TEXT.config.generateShortcut}</span>
         </button>
       </div>
       {alphaAssist.popoverNode}

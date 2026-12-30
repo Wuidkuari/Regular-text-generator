@@ -39,6 +39,11 @@ import {
   createDefaultArgConvertConfig,
 } from './argConverter';
 import {
+  SpacingConvertConfig,
+  SpacingStageConfig,
+  createDefaultSpacingConvertConfig,
+} from './spacingConverter';
+import {
   BeatSwapConfig,
   BeatSwapPattern,
   BeatSwapSvScope,
@@ -69,6 +74,7 @@ export interface AppExportState {
   quickConfig: QuickPositionConfig;
   aqConfig: AqConvertConfig;
   argConfig?: ArgConvertConfig;
+  spacingConfig?: SpacingConvertConfig;
   spectrumConfig: HoldSpectrumConfig;
   organizeConfig: ChartOrganizeConfig;
   beatSwapConfig?: BeatSwapConfig;
@@ -154,7 +160,17 @@ interface CompactAqDelta {
   son?: 1;
   snf?: 1;
   sne?: 0;
+  ngs?: number;
+  nge?: 1;
+  fie?: 1;
+  fix?: string;
+  fis?: 1;
   p?: number;
+  gb?: number;
+  sft?: 1;
+  sfr?: string;
+  sff?: string;
+  svcm?: 1;
   tg?: number;
   rs?: 1;
   wpn?: 1;
@@ -175,6 +191,8 @@ interface CompactOrganizeDelta {
   stc?: 1;
   ci?: 1;
   cit?: string[];
+  svs?: 1;
+  svt?: number;
   ad?: number;
   bm?: 'double' | 'half' | 'custom';
   bt?: number;
@@ -252,6 +270,7 @@ interface CompactArgPreDelta {
   sm?: 1;
   sd?: number;
   mfd?: number;
+  rn?: number;
   sp?: number;
   ds?: number;
   iy?: 1;
@@ -261,6 +280,48 @@ interface CompactArgPreDelta {
   ae?: 0;
 }
 
+interface CompactSpacingStageDelta {
+  spm?: 1;
+  spch?: CompactChannel;
+  spf?: string;
+  ocm?: 0 | 1;
+  rn?: number;
+  sp?: number;
+  ds?: number;
+  iy?: 1;
+  om?: 1;
+  och?: CompactChannel;
+  of?: string;
+  oae?: 0 | 1;
+}
+
+interface CompactSpacingDelta {
+  src?: string;
+  b?: number;
+  d?: number;
+  ld?: string;
+  gs?: number;
+  tg?: number;
+  svcm?: 1;
+  poe?: 1;
+  pom?: 1;
+  pos?: string;
+  pob?: string;
+  sm?: 1;
+  sd?: number;
+  mfd?: number;
+  p?: number;
+  s1?: CompactSpacingStageDelta;
+  sy?: 0;
+  s2e?: 1;
+  s2?: CompactSpacingStageDelta;
+  wm?: 1;
+  w?: number;
+  wc?: number;
+  wp?: 0;
+  s?: number;
+}
+
 interface CompactArgDelta {
   src?: string;
   b?: number;
@@ -268,6 +329,7 @@ interface CompactArgDelta {
   ld?: string;
   gs?: number;
   tg?: number;
+  svcm?: 1;
   am?: 1;
   pa?: CompactArgPreDelta;
   sy?: 0;
@@ -303,8 +365,8 @@ interface CompactPayloadV2 {
   al?: 1;
   /** Workspace mode: 1 = quick ("写谱妙妙工具") */
   m?: 1;
-  /** Quick sub-feature: 1 = aq_sv, 2 = chart_organize, 3 = hold_spectrum, 4 = beat_swap, 5 = fake_fix, 6 = arg_sv */
-  qs?: 1 | 2 | 3 | 4 | 5 | 6;
+  /** Quick sub-feature: 1 = aq_sv, 2 = chart_organize, 3 = hold_spectrum, 4 = beat_swap, 5 = fake_fix, 6 = arg_sv, 7 = spacing_sv */
+  qs?: 1 | 2 | 3 | 4 | 5 | 6 | 7;
   cl?: 0;
   n?: number;
   p?: number;
@@ -324,6 +386,8 @@ interface CompactPayloadV2 {
   aq?: CompactAqDelta;
   /** ARG SV Converter ("一键arg变速") non-default diff */
   arg?: CompactArgDelta;
+  /** Note Spacing SV Converter ("音符间距变速") non-default diff */
+  spc?: CompactSpacingDelta;
   /** Hold Audio Spectrum ("hold模拟频谱") non-default diff */
   sp?: CompactSpectrumDelta;
   /** Chart Organizer ("一键整理谱面") non-default diff */
@@ -664,8 +728,22 @@ function encodeAqDelta(aq: AqConvertConfig): CompactAqDelta | undefined {
   if (aq.slideAdvanceNoFunc) d.snf = 1;
   if (!aq.slideNoStayAtEnd) d.sne = 0;
   if (Math.round(aq.precision) !== def.precision) d.p = Math.round(aq.precision);
+  if (Math.abs(aq.globalBaseSv - def.globalBaseSv) > 1e-6) d.gb = round4(aq.globalBaseSv);
+  if (aq.useSvFuncTransition) {
+    d.sft = 1;
+    if (aq.svFuncRiseEase !== def.svFuncRiseEase) d.sfr = aq.svFuncRiseEase;
+    if (aq.svFuncFallEase !== def.svFuncFallEase) d.sff = aq.svFuncFallEase;
+  }
+  if (aq.sourceSvCombineMode === 'add') d.svcm = 1;
   const tgMask = encodeTargetsMask(aq.targets);
   if (tgMask > 0) d.tg = tgMask;
+  if (Math.round(aq.noteGroupSize) !== def.noteGroupSize && aq.noteGroupSize > 1) {
+    d.ngs = Math.max(1, Math.min(64, Math.round(aq.noteGroupSize)));
+  }
+  if (aq.noteGroupIncludeEmptySlots) d.nge = 1;
+  if (aq.fixedIntervalEnabled) d.fie = 1;
+  if (aq.fixedIntervalExpr !== def.fixedIntervalExpr) d.fix = aq.fixedIntervalExpr;
+  if (aq.fixedIntervalApplyToSlide) d.fis = 1;
   if (aq.restoreSvAtEnd) d.rs = 1;
   if (aq.wrapPerNote) d.wpn = 1;
   if (aq.wrapMaxCharsPerLine > 0) d.wc = Math.round(aq.wrapMaxCharsPerLine);
@@ -710,7 +788,26 @@ function decodeAqDelta(raw: unknown): AqConvertConfig {
       typeof d.p === 'number' && Number.isFinite(d.p)
         ? Math.max(0, Math.min(6, Math.round(d.p)))
         : base.precision,
+    globalBaseSv:
+      typeof d.gb === 'number' && Number.isFinite(d.gb)
+        ? Math.max(-100, Math.min(100, d.gb))
+        : base.globalBaseSv,
+    useSvFuncTransition: d.sft === 1,
+    svFuncRiseEase:
+      typeof d.sfr === 'string' && d.sfr.trim() ? d.sfr.trim().toLowerCase() : base.svFuncRiseEase,
+    svFuncFallEase:
+      typeof d.sff === 'string' && d.sff.trim() ? d.sff.trim().toLowerCase() : base.svFuncFallEase,
+    sourceSvCombineMode: d.svcm === 1 ? 'add' : 'multiply',
     targets: typeof d.tg === 'number' ? decodeTargetsMask(d.tg) : [],
+    noteGroupSize:
+      typeof d.ngs === 'number' && Number.isFinite(d.ngs) && d.ngs >= 1
+        ? Math.max(1, Math.min(64, Math.round(d.ngs)))
+        : base.noteGroupSize,
+    noteGroupIncludeEmptySlots: d.nge === 1,
+    fixedIntervalEnabled: d.fie === 1,
+    fixedIntervalExpr:
+      typeof d.fix === 'string' && d.fix.trim() ? d.fix.trim() : base.fixedIntervalExpr,
+    fixedIntervalApplyToSlide: d.fis === 1,
     restoreSvAtEnd: d.rs === 1,
     wrapPerNote: d.wpn === 1,
     wrapMaxCharsPerLine:
@@ -738,6 +835,10 @@ function encodeOrganizeDelta(org: ChartOrganizeConfig): CompactOrganizeDelta | u
   if (org.stripComments) d.stc = 1;
   if (org.clearInheritance) d.ci = 1;
   if (org.clearInheritanceTypes.length > 0) d.cit = [...org.clearInheritanceTypes];
+  if (org.simplifySv) d.svs = 1;
+  if (Math.abs(org.svSimplifyTolerancePct - def.svSimplifyTolerancePct) > 1e-6) {
+    d.svt = round4(org.svSimplifyTolerancePct);
+  }
   if (org.maxApproxDiv > 0) d.ad = Math.round(org.maxApproxDiv);
   if (org.bpmTransformMode !== 'none') d.bm = org.bpmTransformMode;
   if (org.bpmTransformMode === 'custom' && Math.abs(org.bpmTargetValue - def.bpmTargetValue) > 1e-6) {
@@ -786,6 +887,11 @@ function decodeOrganizeDelta(raw: unknown): ChartOrganizeConfig {
     clearInheritanceTypes: Array.isArray(d.cit)
       ? (d.cit.filter((x): x is string => typeof x === 'string') as ChartOrganizeConfig['clearInheritanceTypes'])
       : [],
+    simplifySv: d.svs === 1,
+    svSimplifyTolerancePct:
+      typeof d.svt === 'number' && Number.isFinite(d.svt)
+        ? Math.max(0, Math.min(100, d.svt))
+        : base.svSimplifyTolerancePct,
     maxApproxDiv:
       typeof d.ad === 'number' && Number.isFinite(d.ad) ? Math.max(0, Math.round(d.ad)) : 0,
     bpmTransformMode:
@@ -1084,6 +1190,7 @@ function encodeArgDelta(arg?: ArgConvertConfig): CompactArgDelta | undefined {
   if (pa.svSynthesisMode === 'sampled') paDelta.sm = 1;
   if (Math.round(pa.sampleDiv) !== defPa.sampleDiv) paDelta.sd = Math.round(pa.sampleDiv);
   if (Math.round(pa.maxFuncDiv) !== defPa.maxFuncDiv) paDelta.mfd = Math.round(pa.maxFuncDiv);
+  if (Math.round(pa.refNoteIndex) !== defPa.refNoteIndex) paDelta.rn = Math.round(pa.refNoteIndex);
   if (Math.abs(pa.spawnRadius - defPa.spawnRadius) > 1e-4) paDelta.sp = round4(pa.spawnRadius);
   if (Math.abs(pa.destroyRadius - defPa.destroyRadius) > 1e-4) paDelta.ds = round4(pa.destroyRadius);
   if (pa.invertYAxis) paDelta.iy = 1;
@@ -1095,6 +1202,7 @@ function encodeArgDelta(arg?: ArgConvertConfig): CompactArgDelta | undefined {
   if (!pa.alignFormulaEndToDestroy) paDelta.ae = 0;
   if (Object.keys(paDelta).length > 0) d.pa = paDelta;
   if (!arg.syncPostPreSvWithPreEnd) d.sy = 0;
+  if (arg.sourceSvCombineMode === 'add') d.svcm = 1;
   if (Math.abs(arg.postPreSvValue - def.postPreSvValue) > 1e-6) d.pp = round4(arg.postPreSvValue);
   if (arg.preOpEnabled) d.poe = 1;
   if (arg.preOpMode === 'before_stream') d.pom = 1;
@@ -1142,6 +1250,7 @@ function decodeArgDelta(raw: unknown): ArgConvertConfig {
         ? Math.max(1, Math.min(256, Math.round(d.gs)))
         : base.groupSlotCount,
     targets: typeof d.tg === 'number' ? decodeArgTargetsMask(d.tg) : base.targets,
+    sourceSvCombineMode: d.svcm === 1 ? 'add' : 'multiply',
     preAdvance: d.pa
       ? {
           durationExpr:
@@ -1160,6 +1269,10 @@ function decodeArgDelta(raw: unknown): ArgConvertConfig {
             typeof d.pa.mfd === 'number' && Number.isFinite(d.pa.mfd) && d.pa.mfd >= 4
               ? Math.max(4, Math.min(4096, Math.round(d.pa.mfd)))
               : base.preAdvance.maxFuncDiv,
+          refNoteIndex:
+            typeof d.pa.rn === 'number' && Number.isFinite(d.pa.rn) && d.pa.rn >= 0
+              ? Math.max(0, Math.round(d.pa.rn))
+              : base.preAdvance.refNoteIndex,
           spawnRadius:
             typeof d.pa.sp === 'number' && Number.isFinite(d.pa.sp)
               ? Math.max(-4.8, Math.min(4.8, d.pa.sp))
@@ -1224,6 +1337,162 @@ function decodeArgDelta(raw: unknown): ArgConvertConfig {
   };
 }
 
+function encodeSpacingStageDelta(
+  st: SpacingStageConfig,
+  def: SpacingStageConfig
+): CompactSpacingStageDelta | undefined {
+  const d: CompactSpacingStageDelta = {};
+  if (st.spacingMode === 'formula') d.spm = 1;
+  const spCh = encodeChannel(st.spacingChannel);
+  if (!sameJson(spCh, encodeChannel(def.spacingChannel))) d.spch = spCh;
+  if (st.spacingFormula !== def.spacingFormula) d.spf = st.spacingFormula;
+  if (st.overallControlMode !== def.overallControlMode) {
+    d.ocm = st.overallControlMode === 'note_position' ? 1 : 0;
+  }
+  if (Math.round(st.refNoteIndex) !== def.refNoteIndex) d.rn = Math.round(st.refNoteIndex);
+  if (Math.abs(st.spawnRadius - def.spawnRadius) > 1e-4) d.sp = round4(st.spawnRadius);
+  if (Math.abs(st.destroyRadius - def.destroyRadius) > 1e-4) d.ds = round4(st.destroyRadius);
+  if (st.invertYAxis) d.iy = 1;
+  if (st.overallMode === 'formula') d.om = 1;
+  const ovCh = encodeChannel(st.overallChannel);
+  if (!sameJson(ovCh, encodeChannel(def.overallChannel))) d.och = ovCh;
+  if (st.overallFormula !== def.overallFormula) d.of = st.overallFormula;
+  if (st.alignOverallFormulaToDestroy !== def.alignOverallFormulaToDestroy) {
+    d.oae = st.alignOverallFormulaToDestroy ? 1 : 0;
+  }
+  return Object.keys(d).length > 0 ? d : undefined;
+}
+
+function decodeSpacingStageDelta(
+  raw: unknown,
+  base: SpacingStageConfig
+): SpacingStageConfig {
+  if (!raw || typeof raw !== 'object') return base;
+  const d = raw as CompactSpacingStageDelta;
+  return {
+    spacingMode: d.spm === 1 ? 'formula' : 'curve',
+    spacingChannel: d.spch ? decodeChannel(d.spch, base.spacingChannel) : base.spacingChannel,
+    spacingFormula: typeof d.spf === 'string' ? d.spf : base.spacingFormula,
+    overallControlMode:
+      d.ocm === 1 ? 'note_position' : d.ocm === 0 ? 'sv_direct' : base.overallControlMode,
+    refNoteIndex:
+      typeof d.rn === 'number' && Number.isFinite(d.rn) && d.rn >= 0
+        ? Math.max(0, Math.round(d.rn))
+        : base.refNoteIndex,
+    spawnRadius:
+      typeof d.sp === 'number' && Number.isFinite(d.sp)
+        ? Math.max(-4.8, Math.min(4.8, d.sp))
+        : base.spawnRadius,
+    destroyRadius:
+      typeof d.ds === 'number' && Number.isFinite(d.ds)
+        ? Math.max(-4.8, Math.min(4.8, d.ds))
+        : base.destroyRadius,
+    invertYAxis: d.iy === 1,
+    overallMode: d.om === 1 ? 'formula' : 'curve',
+    overallChannel: d.och ? decodeChannel(d.och, base.overallChannel) : base.overallChannel,
+    overallFormula: typeof d.of === 'string' ? d.of : base.overallFormula,
+    alignOverallFormulaToDestroy:
+      d.oae === 1 ? true : d.oae === 0 ? false : base.alignOverallFormulaToDestroy,
+  };
+}
+
+function encodeSpacingDelta(spc?: SpacingConvertConfig): CompactSpacingDelta | undefined {
+  if (!spc) return undefined;
+  const def = createDefaultSpacingConvertConfig();
+  const d: CompactSpacingDelta = {};
+  if (spc.sourceChart !== def.sourceChart) d.src = spc.sourceChart;
+  if (Math.abs(spc.fallbackBpm - def.fallbackBpm) > 1e-6) d.b = round4(spc.fallbackBpm);
+  if (Math.round(spc.fallbackDiv) !== def.fallbackDiv) d.d = Math.round(spc.fallbackDiv);
+  if (spc.leadDurationExpr !== def.leadDurationExpr) d.ld = spc.leadDurationExpr;
+  if (Math.round(spc.groupSlotCount) !== def.groupSlotCount) {
+    d.gs = Math.round(spc.groupSlotCount);
+  }
+  const tgMask = encodeArgTargetsMask(spc.targets);
+  if (tgMask !== 0) d.tg = tgMask;
+  if (spc.sourceSvCombineMode === 'add') d.svcm = 1;
+  if (spc.preOpEnabled) d.poe = 1;
+  if (spc.preOpMode === 'before_stream') d.pom = 1;
+  if (spc.preOpStartText !== def.preOpStartText) d.pos = spc.preOpStartText;
+  if (spc.preOpBeforeText !== def.preOpBeforeText) d.pob = spc.preOpBeforeText;
+  if (spc.svSynthesisMode === 'sampled') d.sm = 1;
+  if (Math.round(spc.sampleDiv) !== def.sampleDiv) d.sd = Math.round(spc.sampleDiv);
+  if (Math.round(spc.maxFuncDiv) !== def.maxFuncDiv) d.mfd = Math.round(spc.maxFuncDiv);
+  if (Math.round(spc.precision) !== def.precision) d.p = Math.round(spc.precision);
+  const s1Delta = encodeSpacingStageDelta(spc.stage1, def.stage1);
+  if (s1Delta) d.s1 = s1Delta;
+  if (!spc.syncAfterFirstHit) d.sy = 0;
+  if (spc.stage2UserEdited) d.s2e = 1;
+  const s2Delta = encodeSpacingStageDelta(spc.stage2, def.stage2);
+  if (s2Delta) d.s2 = s2Delta;
+  if (spc.wrapMode === 'chars') d.wm = 1;
+  if (spc.wrapItemsPerLine > 0) d.w = Math.round(spc.wrapItemsPerLine);
+  if (spc.wrapMaxCharsPerLine > 0) d.wc = Math.round(spc.wrapMaxCharsPerLine);
+  if (!spc.wrapPreserveItems) d.wp = 0;
+  const usesRand =
+    (spc.stage1.spacingMode === 'formula' && /\bRAND\s*\(/.test(spc.stage1.spacingFormula)) ||
+    (spc.stage1.overallMode === 'formula' && /\bRAND\s*\(/.test(spc.stage1.overallFormula)) ||
+    (!spc.syncAfterFirstHit &&
+      ((spc.stage2.spacingMode === 'formula' && /\bRAND\s*\(/.test(spc.stage2.spacingFormula)) ||
+        (spc.stage2.overallMode === 'formula' && /\bRAND\s*\(/.test(spc.stage2.overallFormula))));
+  if (usesRand && spc.randomSeed > 0) {
+    d.s = Math.floor(spc.randomSeed);
+  }
+  return Object.keys(d).length > 0 ? d : undefined;
+}
+
+function decodeSpacingDelta(raw: unknown): SpacingConvertConfig {
+  const base = createDefaultSpacingConvertConfig();
+  if (!raw || typeof raw !== 'object') return base;
+  const d = raw as CompactSpacingDelta;
+  return {
+    sourceChart: typeof d.src === 'string' ? d.src : base.sourceChart,
+    fallbackBpm:
+      typeof d.b === 'number' && Number.isFinite(d.b) && d.b >= 1 ? d.b : base.fallbackBpm,
+    fallbackDiv:
+      typeof d.d === 'number' && Number.isFinite(d.d) && d.d >= 1
+        ? Math.round(d.d)
+        : base.fallbackDiv,
+    leadDurationExpr: typeof d.ld === 'string' && d.ld.trim() ? d.ld : base.leadDurationExpr,
+    groupSlotCount:
+      typeof d.gs === 'number' && Number.isFinite(d.gs) && d.gs >= 1
+        ? Math.max(1, Math.min(256, Math.round(d.gs)))
+        : base.groupSlotCount,
+    targets: typeof d.tg === 'number' ? decodeArgTargetsMask(d.tg) : base.targets,
+    sourceSvCombineMode: d.svcm === 1 ? 'add' : 'multiply',
+    preOpEnabled: d.poe === 1,
+    preOpMode: d.pom === 1 ? 'before_stream' : 'stream_start',
+    preOpStartText: typeof d.pos === 'string' ? d.pos : base.preOpStartText,
+    preOpBeforeText: typeof d.pob === 'string' ? d.pob : base.preOpBeforeText,
+    svSynthesisMode: d.sm === 1 ? 'sampled' : 'sv_func',
+    sampleDiv:
+      typeof d.sd === 'number' && Number.isFinite(d.sd) && d.sd >= 1
+        ? Math.max(1, Math.min(4096, Math.round(d.sd)))
+        : base.sampleDiv,
+    maxFuncDiv:
+      typeof d.mfd === 'number' && Number.isFinite(d.mfd) && d.mfd >= 4
+        ? Math.max(4, Math.min(4096, Math.round(d.mfd)))
+        : base.maxFuncDiv,
+    precision:
+      typeof d.p === 'number' && Number.isFinite(d.p)
+        ? Math.max(0, Math.min(6, Math.round(d.p)))
+        : base.precision,
+    stage1: decodeSpacingStageDelta(d.s1, base.stage1),
+    syncAfterFirstHit: d.sy !== 0,
+    stage2UserEdited: d.s2e === 1 || d.s2 !== undefined,
+    stage2: decodeSpacingStageDelta(d.s2, base.stage2),
+    wrapMode: d.wm === 1 ? 'chars' : 'items',
+    wrapItemsPerLine:
+      typeof d.w === 'number' && Number.isFinite(d.w) ? Math.max(0, Math.round(d.w)) : 0,
+    wrapMaxCharsPerLine:
+      typeof d.wc === 'number' && Number.isFinite(d.wc) ? Math.max(0, Math.round(d.wc)) : 0,
+    wrapPreserveItems: d.wp !== 0,
+    randomSeed:
+      typeof d.s === 'number' && Number.isFinite(d.s) && d.s > 0
+        ? Math.floor(d.s)
+        : base.randomSeed,
+  };
+}
+
 export function exportAppStateCode(state: AppExportState): string {
   const { config } = state;
   const defCfg = createDefaultConfig();
@@ -1268,6 +1537,7 @@ export function exportAppStateCode(state: AppExportState): string {
   else if (state.quickSubFeature === 'beat_swap') payload.qs = 4;
   else if (state.quickSubFeature === 'fake_fix') payload.qs = 5;
   else if (state.quickSubFeature === 'arg_sv') payload.qs = 6;
+  else if (state.quickSubFeature === 'spacing_sv') payload.qs = 7;
   if (!config.alphaClampBounds) payload.cl = 0;
   if (config.sampleCount !== defCfg.sampleCount) payload.n = config.sampleCount;
   if (config.precision !== defCfg.precision) payload.p = config.precision;
@@ -1290,6 +1560,8 @@ export function exportAppStateCode(state: AppExportState): string {
   if (aqDelta) payload.aq = aqDelta;
   const argDelta = encodeArgDelta(state.argConfig);
   if (argDelta) payload.arg = argDelta;
+  const spcDelta = encodeSpacingDelta(state.spacingConfig);
+  if (spcDelta) payload.spc = spcDelta;
   const spDelta = encodeSpectrumDelta(state.spectrumConfig);
   if (spDelta) payload.sp = spDelta;
   const orgDelta = encodeOrganizeDelta(state.organizeConfig);
@@ -1594,7 +1866,9 @@ export function importAppStateCode(
     const workspaceMode: AppWorkspaceMode =
       isV3 && alphaMode && data.m === 1 ? 'quick' : 'template';
     const quickSubFeature: QuickSubFeature =
-      isV3 && data.qs === 6
+      isV3 && data.qs === 7
+        ? 'spacing_sv'
+        : isV3 && data.qs === 6
         ? 'arg_sv'
         : isV3 && data.qs === 5
         ? 'fake_fix'
@@ -1610,6 +1884,7 @@ export function importAppStateCode(
     const quickConfig = isV3 ? decodeQuickDelta(data.q) : createDefaultQuickPositionConfig();
     const aqConfig = isV3 ? decodeAqDelta(data.aq) : createDefaultAqConvertConfig();
     const argConfig = isV3 ? decodeArgDelta(data.arg) : createDefaultArgConvertConfig();
+    const spacingConfig = isV3 ? decodeSpacingDelta(data.spc) : createDefaultSpacingConvertConfig();
     const spectrumConfig = isV3 ? decodeSpectrumDelta(data.sp) : createDefaultHoldSpectrumConfig();
     const organizeConfig = isV3 ? decodeOrganizeDelta(data.org) : createDefaultChartOrganizeConfig();
     const beatSwapConfig = isV3 ? decodeBeatSwapDelta(data.bs) : createDefaultBeatSwapConfig();
@@ -1641,6 +1916,7 @@ export function importAppStateCode(
         quickConfig,
         aqConfig,
         argConfig,
+        spacingConfig,
         spectrumConfig,
         organizeConfig,
         beatSwapConfig,

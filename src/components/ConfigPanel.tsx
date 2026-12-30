@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  Bookmark,
   Check,
   ChevronDown,
   Download,
@@ -9,8 +10,6 @@ import {
   Sliders,
   Sparkles,
   Upload,
-  Volume2,
-  VolumeX,
   Wand2,
   X,
 } from 'lucide-react';
@@ -46,13 +45,11 @@ import { AppExportState, importAppStateCode } from '../core/configCodec';
 import { UI_TEXT } from '../config/uiText';
 import { copyTextToClipboard } from '../utils/platform';
 import {
-  isSoundEnabled,
   playRainbowToggle,
   playSoftDelete,
   playSuccess,
   playTap,
   playToggle,
-  setSoundEnabled,
 } from '../utils/sound';
 import { TemplateEditor } from './TemplateEditor';
 import { FormulaEditor } from './FormulaEditor';
@@ -61,6 +58,11 @@ import { QuickConfigSection } from './QuickConfigSection';
 import { AppWorkspaceMode, QuickPositionConfig, QuickSubFeature } from '../core/quickGen';
 import { AqConvertConfig } from '../core/aqConverter';
 import { ArgConvertConfig, ArgPreAdvanceConfig } from '../core/argConverter';
+import {
+  SpacingConvertConfig,
+  SpacingCurveTarget,
+  SpacingStageConfig,
+} from '../core/spacingConverter';
 import { BeatSwapConfig } from '../core/beatSwap';
 import { FakeFixConfig } from '../core/fakeOverflowFix';
 import { ChartOrganizeConfig } from '../core/chartOrganizer';
@@ -75,7 +77,19 @@ interface ConfigPanelProps {
   aqConfig: AqConvertConfig;
   argConfig: ArgConvertConfig;
   argPreEndSv: number;
+  argActiveNoteCount: number;
+  argPreTargetEndR?: number;
   argCurveTarget: 'main' | 'pre';
+  spacingConfig: SpacingConvertConfig;
+  spacingCurveTarget: SpacingCurveTarget;
+  spacingActiveNoteCount: number;
+  spacingStage1DurSec: number;
+  spacingStage2DurSec: number;
+  spacingStage1EndSv: number;
+  spacingStage1SpacingEnd: number;
+  spacingSyncedPostSv: number;
+  spacingStage1TargetEndR?: number;
+  spacingStage2RefHitT: number;
   spectrumConfig: HoldSpectrumConfig;
   audioData: DecodedAudioState | null;
   organizeConfig: ChartOrganizeConfig;
@@ -95,6 +109,14 @@ interface ConfigPanelProps {
   onArgPreChange: (patch: Partial<ArgPreAdvanceConfig>) => void;
   onArgPreChannelChange: (patch: Partial<CurveChannelConfig>) => void;
   onArgCurveTargetChange: (target: 'main' | 'pre') => void;
+  onSpacingChange: (patch: Partial<SpacingConvertConfig>) => void;
+  onSpacingStageChange: (stage: 'stage1' | 'stage2', patch: Partial<SpacingStageConfig>) => void;
+  onSpacingStageChannelChange: (
+    stage: 'stage1' | 'stage2',
+    which: 'spacingChannel' | 'overallChannel',
+    patch: Partial<CurveChannelConfig>
+  ) => void;
+  onSpacingCurveTargetChange: (target: SpacingCurveTarget) => void;
   onSpectrumChange: (patch: Partial<HoldSpectrumConfig>) => void;
   onAudioDataChange: (next: DecodedAudioState | null) => void;
   onSpectrumAudioSync?: (event: SpectrumAudioSyncEvent) => void;
@@ -124,6 +146,8 @@ interface ConfigPanelProps {
   ) => void;
   onExportAppStateCode: () => string;
   onImportAppState: (next: AppExportState) => void;
+  presetCount: number;
+  onOpenPresets: () => void;
   onGenerate: () => void;
 }
 
@@ -248,7 +272,19 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
   aqConfig,
   argConfig,
   argPreEndSv,
+  argActiveNoteCount,
+  argPreTargetEndR,
   argCurveTarget,
+  spacingConfig,
+  spacingCurveTarget,
+  spacingActiveNoteCount,
+  spacingStage1DurSec,
+  spacingStage2DurSec,
+  spacingStage1EndSv,
+  spacingStage1SpacingEnd,
+  spacingSyncedPostSv,
+  spacingStage1TargetEndR,
+  spacingStage2RefHitT,
   spectrumConfig,
   audioData,
   organizeConfig,
@@ -268,6 +304,10 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
   onArgPreChange,
   onArgPreChannelChange,
   onArgCurveTargetChange,
+  onSpacingChange,
+  onSpacingStageChange,
+  onSpacingStageChannelChange,
+  onSpacingCurveTargetChange,
   onSpectrumChange,
   onAudioDataChange,
   onSpectrumAudioSync,
@@ -290,13 +330,14 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
   onRgbAxisChannelChange,
   onExportAppStateCode,
   onImportAppState,
+  presetCount,
+  onOpenPresets,
   onGenerate,
 }) => {
   const [exportToast, setExportToast] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [importText, setImportText] = useState('');
   const [importError, setImportError] = useState<string | null>(null);
-  const [soundOn, setSoundOn] = useState<boolean>(() => isSoundEnabled());
   const [tabContextMenu, setTabContextMenu] = useState<{
     varId: string;
     x: number;
@@ -368,13 +409,6 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
     }
     playSuccess();
     setRenameModal(null);
-  };
-
-  const handleToggleSound = () => {
-    const next = !soundOn;
-    setSoundEnabled(next);
-    setSoundOn(next);
-    if (next) playToggle(true);
   };
 
   const handleExport = async () => {
@@ -871,14 +905,15 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
         <div className="header-btn-group">
           <button
             type="button"
-            className={`ghost-btn compact-btn sound-toggle-btn ${soundOn ? '' : 'muted'}`}
-            onClick={handleToggleSound}
-            title={soundOn ? UI_TEXT.config.soundOnTitle : UI_TEXT.config.soundOffTitle}
-            aria-label={
-              soundOn ? UI_TEXT.config.soundOnTitle : UI_TEXT.config.soundOffTitle
-            }
+            className="ghost-btn compact-btn"
+            onClick={() => {
+              playTap();
+              onOpenPresets();
+            }}
+            title="个人预设库（收藏、加载、覆盖或管理常用参数预设）"
           >
-            {soundOn ? <Volume2 size={13} /> : <VolumeX size={13} />}
+            <Bookmark size={12} />
+            <span>预设{presetCount > 0 ? ` (${presetCount})` : ''}</span>
           </button>
           <button
             type="button"
@@ -1025,7 +1060,19 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
           aqConfig={aqConfig}
           argConfig={argConfig}
           argPreEndSv={argPreEndSv}
+          argActiveNoteCount={argActiveNoteCount}
+          argPreTargetEndR={argPreTargetEndR}
           argCurveTarget={argCurveTarget}
+          spacingConfig={spacingConfig}
+          spacingCurveTarget={spacingCurveTarget}
+          spacingActiveNoteCount={spacingActiveNoteCount}
+          spacingStage1DurSec={spacingStage1DurSec}
+          spacingStage2DurSec={spacingStage2DurSec}
+          spacingStage1EndSv={spacingStage1EndSv}
+          spacingStage1SpacingEnd={spacingStage1SpacingEnd}
+          spacingSyncedPostSv={spacingSyncedPostSv}
+          spacingStage1TargetEndR={spacingStage1TargetEndR}
+          spacingStage2RefHitT={spacingStage2RefHitT}
           spectrumConfig={spectrumConfig}
           audioData={audioData}
           organizeConfig={organizeConfig}
@@ -1043,6 +1090,10 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
           onArgPreChange={onArgPreChange}
           onArgPreChannelChange={onArgPreChannelChange}
           onArgCurveTargetChange={onArgCurveTargetChange}
+          onSpacingChange={onSpacingChange}
+          onSpacingStageChange={onSpacingStageChange}
+          onSpacingStageChannelChange={onSpacingStageChannelChange}
+          onSpacingCurveTargetChange={onSpacingCurveTargetChange}
           onSpectrumChange={onSpectrumChange}
           onAudioDataChange={onAudioDataChange}
           onSpectrumAudioSync={onSpectrumAudioSync}

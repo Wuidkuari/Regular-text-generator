@@ -55,6 +55,7 @@ import {
   playTap,
   playToggle,
 } from '../utils/sound';
+import { loadUserHabits, patchUserHabits } from '../utils/storageEngine';
 import { NumericInput } from './NumericInput';
 import { BezierNodeParamDialog } from './BezierNodeParamDialog';
 
@@ -87,6 +88,12 @@ interface CurveCardProps {
   notePositionDurationSec?: number;
   /** Optional context label appended to the CurveCard header title (e.g., "预行进曲线" / "变速曲线") */
   curveTitleSuffix?: string;
+  /** Optional vertical reference-note judgement marker (e.g. for Spacing SV overall curve) */
+  refHitMarker?: {
+    t: number;
+    value?: number;
+    label: string;
+  } | null;
   onPlaybackBpmChange: (next: number) => void;
   onPlaybackDivChange: (next: number) => void;
   onAnchorsChange: (
@@ -375,6 +382,7 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
   notePositionBpm = 120,
   notePositionDurationSec = 0,
   curveTitleSuffix,
+  refHitMarker = null,
   onPlaybackBpmChange,
   onPlaybackDivChange,
   onAnchorsChange,
@@ -439,14 +447,28 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
   const [nodeCtxMenu, setNodeCtxMenu] = useState<CurveNodeContextMenu | null>(null);
   const [editingAnchorId, setEditingAnchorId] = useState<string | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [snapToGrid, setSnapToGrid] = useState(false);
-  const [fsGridCols, setFsGridCols] = useState<number>(0); // 0 = auto
-  const [fsGridRows, setFsGridRows] = useState<number>(0); // 0 = auto
-  const [fsGridNoteDiv, setFsGridNoteDiv] = useState<number>(0); // >0 = beat-division X grid (Note Position mode)
+  const [snapToGrid, setSnapToGrid] = useState<boolean>(() => Boolean(loadUserHabits().curveSnapToGrid));
+  const [fsGridCols, setFsGridCols] = useState<number>(() => loadUserHabits().curveGridCols ?? 0); // 0 = auto
+  const [fsGridRows, setFsGridRows] = useState<number>(() => loadUserHabits().curveGridRows ?? 0); // 0 = auto
+  const [fsGridNoteDiv, setFsGridNoteDiv] = useState<number>(() => loadUserHabits().curveGridNoteDiv ?? 0); // >0 = beat-division X grid (Note Position mode)
   const [fsGridOffsetX, setFsGridOffsetX] = useState<number>(0); // 0..1 cell fraction
   const [fsGridOffsetY, setFsGridOffsetY] = useState<number>(0); // 0..1 cell fraction
   const [fsStageSize, setFsStageSize] = useState<{ w: number; h: number }>({ w: 1080, h: 500 });
   const [clipboardTick, setClipboardTick] = useState(0);
+  const gridHabitsMountedRef = useRef(false);
+
+  useEffect(() => {
+    if (!gridHabitsMountedRef.current) {
+      gridHabitsMountedRef.current = true;
+      return;
+    }
+    patchUserHabits({
+      curveSnapToGrid: snapToGrid,
+      curveGridCols: fsGridCols,
+      curveGridRows: fsGridRows,
+      curveGridNoteDiv: fsGridNoteDiv,
+    });
+  }, [snapToGrid, fsGridCols, fsGridRows, fsGridNoteDiv]);
 
   const stageRef = useRef<HTMLDivElement>(null);
   const fsStageRef = useRef<HTMLDivElement>(null);
@@ -1920,8 +1942,8 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
   const rightAxisAccent = activeRgbAxis
     ? RGB_AXIS_COLORS[activeRgbAxis].main
     : activeMeta.category === 'x'
-    ? '#38e8ff'
-    : '#c084fc';
+    ? 'var(--cyan)'
+    : 'var(--purple)';
 
   const heroFormulaText =
     activeX && activeX.mode === 'formula'
@@ -2360,10 +2382,10 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
               x2={svgW - padR}
               y2={0}
             >
-              <stop offset="0%" stopColor="#38e8ff" />
-              <stop offset="32%" stopColor="#6366f1" />
-              <stop offset="65%" stopColor="#ec4899" />
-              <stop offset="100%" stopColor="#f472b6" />
+              <stop offset="0%" stopColor="var(--curve-grad-0, #38e8ff)" />
+              <stop offset="32%" stopColor="var(--curve-grad-1, #6366f1)" />
+              <stop offset="65%" stopColor="var(--curve-grad-2, #ec4899)" />
+              <stop offset="100%" stopColor="var(--curve-grad-3, #f472b6)" />
             </linearGradient>
 
             {mergedRgbStops && (
@@ -2382,9 +2404,9 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
             )}
 
             <linearGradient id="curveSpawnBandGrad" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="rgba(52, 211, 153, 0.12)" />
-              <stop offset="50%" stopColor="rgba(56, 232, 255, 0.09)" />
-              <stop offset="100%" stopColor="rgba(244, 114, 182, 0.12)" />
+              <stop offset="0%" stopColor="var(--track-active-top, rgba(52, 211, 153, 0.12))" />
+              <stop offset="50%" stopColor="var(--track-active-mid, rgba(56, 232, 255, 0.09))" />
+              <stop offset="100%" stopColor="var(--track-active-bot, rgba(244, 114, 182, 0.12))" />
             </linearGradient>
 
             {/* Clip paths for in-bounds crisp vs out-of-bounds semi-transparent preview (RGB [0,255] or [SPAWN,DESTROY]) */}
@@ -2416,7 +2438,7 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
             x={padL - 8}
             y={15}
             textAnchor="end"
-            fill="#94a3b8"
+            fill="var(--text-secondary)"
             fontSize="10"
             fontWeight="600"
             letterSpacing="0.06em"
@@ -2519,7 +2541,7 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                     <text
                       x={padL + 4}
                       y={positionBandClip.yJlineNeg - 3}
-                      fill="rgba(252, 211, 77, 0.82)"
+                      fill="var(--marker-jline, rgba(252, 211, 77, 0.82))"
                       fontSize="8.5"
                       fontFamily="var(--font-mono)"
                       fontWeight="600"
@@ -2543,7 +2565,7 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                       <text
                         x={padL + 4}
                         y={positionBandClip.yJlinePos - 3}
-                        fill="rgba(252, 211, 77, 0.82)"
+                        fill="var(--marker-jline, rgba(252, 211, 77, 0.82))"
                         fontSize="8.5"
                         fontFamily="var(--font-mono)"
                         fontWeight="600"
@@ -2566,9 +2588,14 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                       strokeDasharray="2 3"
                     />
                     <text
-                      x={padL + 4}
+                      x={
+                        inPlot(positionBandClip.ySpawn) &&
+                        Math.abs(positionBandClip.yAppear - positionBandClip.ySpawn) < 12
+                          ? padL + 46
+                          : padL + 4
+                      }
                       y={positionBandClip.yAppear - 3}
-                      fill="rgba(165, 180, 252, 0.88)"
+                      fill="var(--marker-appear, rgba(165, 180, 252, 0.88))"
                       fontSize="8.5"
                       fontFamily="var(--font-mono)"
                       fontWeight="600"
@@ -2590,9 +2617,14 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                       strokeDasharray="4 3"
                     />
                     <text
-                      x={padL + 4}
+                      x={
+                        inPlot(positionBandClip.yDestroy) &&
+                        Math.abs(positionBandClip.yDestroy - positionBandClip.ySpawn) < 14
+                          ? padL + 84
+                          : padL + 4
+                      }
                       y={positionBandClip.ySpawn - 3}
-                      fill="rgba(110, 231, 183, 0.92)"
+                      fill="var(--marker-spawn, rgba(110, 231, 183, 0.92))"
                       fontSize="8.5"
                       fontFamily="var(--font-mono)"
                       fontWeight="700"
@@ -2617,10 +2649,10 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                       x={padL + 4}
                       y={
                         destroyMatchesPosJl || destroyMatchesNegJl
-                          ? positionBandClip.yDestroy + 10
+                          ? positionBandClip.yDestroy - 3
                           : positionBandClip.yDestroy - 3
                       }
-                      fill="rgba(249, 168, 212, 0.94)"
+                      fill="var(--marker-destroy, rgba(249, 168, 212, 0.94))"
                       fontSize="8.5"
                       fontFamily="var(--font-mono)"
                       fontWeight="700"
@@ -2655,10 +2687,10 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                   y2={yPos}
                   stroke={
                     isPrimary
-                      ? 'rgba(148, 163, 184, 0.22)'
+                      ? 'var(--curve-grid-major, rgba(148, 163, 184, 0.22))'
                       : snapToGrid && fullscreenView
-                      ? 'rgba(56, 232, 255, 0.13)'
-                      : 'rgba(148, 163, 184, 0.09)'
+                      ? 'var(--curve-grid-snap, rgba(56, 232, 255, 0.13))'
+                      : 'var(--curve-grid-minor, rgba(148, 163, 184, 0.09))'
                   }
                   strokeWidth={1}
                 />
@@ -2668,7 +2700,7 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                       x={padL - 8}
                       y={yPos + 3.5}
                       textAnchor="end"
-                      fill="#64748b"
+                      fill="var(--text-muted)"
                       fontSize="10"
                       fontFamily="var(--font-mono)"
                     >
@@ -2679,7 +2711,7 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                       y={yPos + 3.5}
                       textAnchor="start"
                       fill={rightAxisAccent}
-                      opacity={0.82}
+                      opacity={0.92}
                       fontSize="10"
                       fontFamily="var(--font-mono)"
                     >
@@ -2728,10 +2760,10 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                   y2={svgH - padB}
                   stroke={
                     isEdge
-                      ? 'rgba(148, 163, 184, 0.2)'
+                      ? 'var(--curve-grid-major, rgba(148, 163, 184, 0.2))'
                       : snapToGrid && fullscreenView
-                      ? 'rgba(56, 232, 255, 0.12)'
-                      : 'rgba(148, 163, 184, 0.08)'
+                      ? 'var(--curve-grid-snap, rgba(56, 232, 255, 0.12))'
+                      : 'var(--curve-grid-minor, rgba(148, 163, 184, 0.08))'
                   }
                   strokeWidth={1}
                 />
@@ -2740,7 +2772,7 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                     x={xPos}
                     y={svgH - 10}
                     textAnchor="middle"
-                    fill="#64748b"
+                    fill="var(--text-muted)"
                     fontSize="10"
                     fontFamily="var(--font-mono)"
                   >
@@ -2751,13 +2783,67 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
             );
           })}
 
+          {/* Reference-note judgement time vertical marker (Spacing SV) */}
+          {refHitMarker &&
+            refHitMarker.t >= 0 &&
+            refHitMarker.t <= 1 &&
+            (() => {
+              const rx = toX(refHitMarker.t);
+              let dotY: number | null = null;
+              if (refHitMarker.value !== undefined && Number.isFinite(refHitMarker.value)) {
+                if (isFormulaView) {
+                  dotY = toY(refHitMarker.value);
+                } else if (channelCfg) {
+                  const span = channelCfg.rightValue - channelCfg.leftValue;
+                  if (Math.abs(span) > 1e-9) {
+                    dotY = toY((refHitMarker.value - channelCfg.leftValue) / span);
+                  }
+                }
+              }
+              const placeLeft = refHitMarker.t > 0.72;
+              return (
+                <g pointerEvents="none">
+                  <line
+                    x1={rx}
+                    y1={padT}
+                    x2={rx}
+                    y2={svgH - padB}
+                    stroke="rgba(244, 114, 182, 0.65)"
+                    strokeWidth={1.25}
+                    strokeDasharray="4 3"
+                  />
+                  <text
+                    x={placeLeft ? rx - 5 : rx + 5}
+                    y={padT + 11}
+                    textAnchor={placeLeft ? 'end' : 'start'}
+                    fill="var(--marker-destroy, rgba(249, 168, 212, 0.94))"
+                    fontSize="8.5"
+                    fontFamily="var(--font-mono)"
+                    fontWeight="700"
+                  >
+                    {refHitMarker.label}
+                  </text>
+                  {dotY !== null && dotY >= padT - 2 && dotY <= svgH - padB + 2 && (
+                    <circle
+                      cx={rx}
+                      cy={dotY}
+                      r={4}
+                      fill="rgba(244, 114, 182, 0.95)"
+                      stroke="var(--bg-card, #0f172a)"
+                      strokeWidth={1.5}
+                    />
+                  )}
+                </g>
+              );
+            })()}
+
           {/* Linear playhead guide line */}
           <line
             x1={toX(playT)}
             y1={padT}
             x2={toX(playT)}
             y2={svgH - padB}
-            stroke="rgba(56, 232, 255, 0.25)"
+            stroke="var(--cyan-border)"
             strokeWidth={1}
             strokeDasharray="3 3"
           />
@@ -2869,6 +2955,7 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
           {dotCoords.map(({ sample: s, cx, cy, color, isOob }, idx) => {
             const isEdge = idx === 0 || idx === dotCoords.length - 1;
             if (useBezierEdit && isEdge) return null;
+            const dotStroke = activeRgb ? color : 'url(#curveStrokeGrad)';
             return (
               <g
                 key={s.index}
@@ -2876,13 +2963,13 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
               >
                 {isEdge ? (
                   <>
-                    <circle cx={cx} cy={cy} r={5.5} fill={color} opacity={isOob ? 0.14 : 0.26} />
+                    <circle cx={cx} cy={cy} r={5.5} fill={dotStroke} opacity={isOob ? 0.14 : 0.24} />
                     <circle
                       cx={cx}
                       cy={cy}
                       r={3.3}
-                      fill={idx === 0 ? '#0b1220' : color}
-                      stroke={color}
+                      fill={idx === 0 ? 'var(--svg-dot-core, #0b1220)' : dotStroke}
+                      stroke={dotStroke}
                       strokeWidth={1.75}
                       opacity={isOob ? 0.42 : 1}
                     />
@@ -2892,10 +2979,10 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                     cx={cx}
                     cy={cy}
                     r={dotCoords.length > 64 ? 1.85 : useBezierEdit ? 2.0 : 2.6}
-                    fill="#0b1020"
+                    fill="var(--svg-dot-core, #0b1020)"
                     opacity={isOob ? 0.35 : useBezierEdit ? 0.55 : 1}
-                    stroke={color}
-                    strokeWidth={1.35}
+                    stroke={dotStroke}
+                    strokeWidth={1.45}
                   />
                 )}
               </g>
@@ -2906,15 +2993,15 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
           <circle
             cx={toX(playT)}
             cy={toY(currentEval.raw)}
-            r={6}
-            fill={currentEval.rgbHex ?? 'rgba(56, 232, 255, 0.24)'}
+            r={6.5}
+            fill={currentEval.rgbHex ?? 'var(--cyan-soft)'}
             opacity={currentEval.rgbHex ? 0.35 : 1}
           />
           <circle
             cx={toX(playT)}
             cy={toY(currentEval.raw)}
-            r={3}
-            fill={currentEval.rgbHex ?? '#67e8f9'}
+            r={3.2}
+            fill={currentEval.rgbHex ?? 'var(--cyan)'}
           />
 
           {/* PR / AE Bezier Handles & Editable Nodes */}
@@ -2942,7 +3029,7 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                         y1={ay}
                         x2={inX}
                         y2={inY}
-                        stroke={isSelected ? '#38e8ff' : 'rgba(148, 163, 184, 0.65)'}
+                        stroke={isSelected ? 'var(--cyan)' : 'var(--svg-handle-line, rgba(148, 163, 184, 0.65))'}
                         strokeWidth={1.4}
                       />
                       <circle
@@ -2959,8 +3046,8 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                         cx={inX}
                         cy={inY}
                         r={4.2}
-                        fill={isSelected ? '#38e8ff' : '#e2e8f0'}
-                        stroke="#070a13"
+                        fill={isSelected ? 'var(--cyan)' : 'var(--svg-handle-fill, #e2e8f0)'}
+                        stroke="var(--svg-handle-stroke, #070a13)"
                         strokeWidth={1.6}
                         style={{ pointerEvents: 'none' }}
                       />
@@ -2974,7 +3061,7 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                         y1={ay}
                         x2={outX}
                         y2={outY}
-                        stroke={isSelected ? '#f472b6' : 'rgba(148, 163, 184, 0.65)'}
+                        stroke={isSelected ? 'var(--pink)' : 'var(--svg-handle-line, rgba(148, 163, 184, 0.65))'}
                         strokeWidth={1.4}
                       />
                       <circle
@@ -2991,8 +3078,8 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                         cx={outX}
                         cy={outY}
                         r={4.2}
-                        fill={isSelected ? '#f472b6' : '#e2e8f0'}
-                        stroke="#070a13"
+                        fill={isSelected ? 'var(--pink)' : 'var(--svg-handle-fill, #e2e8f0)'}
+                        stroke="var(--svg-handle-stroke, #070a13)"
                         strokeWidth={1.6}
                         style={{ pointerEvents: 'none' }}
                       />
@@ -3044,15 +3131,15 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                           isOutOfBoundsDrag
                             ? 'rgba(248, 113, 113, 0.25)'
                             : isSelected
-                            ? '#38e8ff'
-                            : '#0b1020'
+                            ? 'var(--cyan)'
+                            : 'var(--svg-dot-core, #0b1020)'
                         }
                         stroke={
                           isOutOfBoundsDrag
                             ? '#f87171'
                             : anchor.handleMode === 'broken'
-                            ? '#fbbf24'
-                            : '#38e8ff'
+                            ? 'var(--amber)'
+                            : 'var(--cyan)'
                         }
                         strokeDasharray={isOutOfBoundsDrag ? '2 2' : undefined}
                         strokeWidth={2}
@@ -3062,8 +3149,8 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
                         cx={ax}
                         cy={ay}
                         r={5.2}
-                        fill={isSelected ? '#38e8ff' : '#0b1020'}
-                        stroke="#67e8f9"
+                        fill={isSelected ? 'var(--cyan)' : 'var(--svg-dot-core, #0b1020)'}
+                        stroke="var(--cyan)"
                         strokeWidth={2}
                       />
                     )}
@@ -3080,8 +3167,8 @@ const CurveCardInner: React.FC<CurveCardProps> = ({
               y={marquee.y1}
               width={Math.max(1, marquee.x2 - marquee.x1)}
               height={Math.max(1, marquee.y2 - marquee.y1)}
-              fill="rgba(56, 232, 255, 0.14)"
-              stroke="#38e8ff"
+              fill="var(--cyan-soft)"
+              stroke="var(--cyan)"
               strokeWidth={1.2}
               strokeDasharray="4 3"
               pointerEvents="none"

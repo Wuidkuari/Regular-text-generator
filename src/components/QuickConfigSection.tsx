@@ -11,6 +11,7 @@ import {
   GitBranch,
   MoreHorizontal,
   RotateCcw,
+  SlidersHorizontal,
   Sparkles,
   Wand2,
   Zap,
@@ -36,6 +37,11 @@ import {
 } from '../core/quickGen';
 import { AqConvertConfig } from '../core/aqConverter';
 import { ArgConvertConfig, ArgPreAdvanceConfig } from '../core/argConverter';
+import {
+  SpacingConvertConfig,
+  SpacingCurveTarget,
+  SpacingStageConfig,
+} from '../core/spacingConverter';
 import { BeatSwapConfig } from '../core/beatSwap';
 import { FakeFixConfig } from '../core/fakeOverflowFix';
 import { ChartOrganizeConfig } from '../core/chartOrganizer';
@@ -44,6 +50,7 @@ import { UI_TEXT } from '../config/uiText';
 import { playTap, playToggle } from '../utils/sound';
 import { AqConfigSection } from './AqConfigSection';
 import { ArgConfigSection } from './ArgConfigSection';
+import { SpacingConfigSection } from './SpacingConfigSection';
 import { BeatSwapSection } from './BeatSwapSection';
 import { ChartOrganizeSection } from './ChartOrganizeSection';
 import { FakeFixSection } from './FakeFixSection';
@@ -57,7 +64,19 @@ interface QuickConfigSectionProps {
   aqConfig: AqConvertConfig;
   argConfig: ArgConvertConfig;
   argPreEndSv: number;
+  argActiveNoteCount: number;
+  argPreTargetEndR?: number;
   argCurveTarget: 'main' | 'pre';
+  spacingConfig: SpacingConvertConfig;
+  spacingCurveTarget: SpacingCurveTarget;
+  spacingActiveNoteCount: number;
+  spacingStage1DurSec: number;
+  spacingStage2DurSec: number;
+  spacingStage1EndSv: number;
+  spacingStage1SpacingEnd: number;
+  spacingSyncedPostSv: number;
+  spacingStage1TargetEndR?: number;
+  spacingStage2RefHitT: number;
   spectrumConfig: HoldSpectrumConfig;
   audioData: DecodedAudioState | null;
   organizeConfig: ChartOrganizeConfig;
@@ -75,6 +94,14 @@ interface QuickConfigSectionProps {
   onArgPreChange: (patch: Partial<ArgPreAdvanceConfig>) => void;
   onArgPreChannelChange: (patch: Partial<CurveChannelConfig>) => void;
   onArgCurveTargetChange: (target: 'main' | 'pre') => void;
+  onSpacingChange: (patch: Partial<SpacingConvertConfig>) => void;
+  onSpacingStageChange: (stage: 'stage1' | 'stage2', patch: Partial<SpacingStageConfig>) => void;
+  onSpacingStageChannelChange: (
+    stage: 'stage1' | 'stage2',
+    which: 'spacingChannel' | 'overallChannel',
+    patch: Partial<CurveChannelConfig>
+  ) => void;
+  onSpacingCurveTargetChange: (target: SpacingCurveTarget) => void;
   onSpectrumChange: (patch: Partial<HoldSpectrumConfig>) => void;
   onAudioDataChange: (next: DecodedAudioState | null) => void;
   onSpectrumAudioSync?: (event: SpectrumAudioSyncEvent) => void;
@@ -95,7 +122,19 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
   aqConfig,
   argConfig,
   argPreEndSv,
+  argActiveNoteCount,
+  argPreTargetEndR,
   argCurveTarget,
+  spacingConfig,
+  spacingCurveTarget,
+  spacingActiveNoteCount,
+  spacingStage1DurSec,
+  spacingStage2DurSec,
+  spacingStage1EndSv,
+  spacingStage1SpacingEnd,
+  spacingSyncedPostSv,
+  spacingStage1TargetEndR,
+  spacingStage2RefHitT,
   spectrumConfig,
   audioData,
   organizeConfig,
@@ -113,6 +152,10 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
   onArgPreChange,
   onArgPreChannelChange,
   onArgCurveTargetChange,
+  onSpacingChange,
+  onSpacingStageChange,
+  onSpacingStageChannelChange,
+  onSpacingCurveTargetChange,
   onSpectrumChange,
   onAudioDataChange,
   onSpectrumAudioSync,
@@ -308,6 +351,20 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
         <button
           type="button"
           role="tab"
+          aria-selected={quickSubFeature === 'spacing_sv'}
+          className={`quick-subfeature-pill arg-pill ${quickSubFeature === 'spacing_sv' ? 'active' : ''}`}
+          onClick={() => {
+            if (quickSubFeature !== 'spacing_sv') playTap();
+            setMoreToolsOpen(false);
+            onQuickSubFeatureChange('spacing_sv');
+          }}
+        >
+          <SlidersHorizontal size={11} />
+          <span>音符间距变速</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
           aria-selected={quickSubFeature === 'chart_organize'}
           className={`quick-subfeature-pill org-pill ${quickSubFeature === 'chart_organize' ? 'active' : ''}`}
           onClick={() => {
@@ -446,6 +503,8 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
         <ArgConfigSection
           argConfig={argConfig}
           argPreEndSv={argPreEndSv}
+          argActiveNoteCount={argActiveNoteCount}
+          argPreTargetEndR={argPreTargetEndR}
           activeCurveTarget={argCurveTarget}
           formulaErrors={formulaErrors}
           pulseGenerate={pulseGenerate}
@@ -454,6 +513,27 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
           onArgPreChange={onArgPreChange}
           onArgPreChannelChange={onArgPreChannelChange}
           onActiveCurveTargetChange={onArgCurveTargetChange}
+          onGenerate={onGenerate}
+        />
+      ) : quickSubFeature === 'spacing_sv' ? (
+        <SpacingConfigSection
+          spacingConfig={spacingConfig}
+          activeCurveTarget={spacingCurveTarget}
+          spacingActiveNoteCount={spacingActiveNoteCount}
+          spacingStage1DurSec={spacingStage1DurSec}
+          spacingStage2DurSec={spacingStage2DurSec}
+          spacingStage1EndSv={spacingStage1EndSv}
+          spacingStage1SpacingEnd={spacingStage1SpacingEnd}
+          spacingSyncedPostSv={spacingSyncedPostSv}
+          spacingStage1TargetEndR={spacingStage1TargetEndR}
+          spacingStage2RefHitT={spacingStage2RefHitT}
+          baseRingSpeed={baseRingSpeed}
+          formulaErrors={formulaErrors}
+          pulseGenerate={pulseGenerate}
+          onSpacingChange={onSpacingChange}
+          onStageChange={onSpacingStageChange}
+          onStageChannelChange={onSpacingStageChannelChange}
+          onActiveCurveTargetChange={onSpacingCurveTargetChange}
           onGenerate={onGenerate}
         />
       ) : quickSubFeature === 'hold_spectrum' ? (

@@ -16,6 +16,7 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
+import { UI_TEXT } from '../config/uiText';
 import {
   DecodedAudioState,
   HoldSpectrumConfig,
@@ -1993,7 +1994,7 @@ export const HoldSpectrumSection: React.FC<HoldSpectrumSectionProps> = ({
         >
           <Wand2 size={15} strokeWidth={2.4} />
           <span>生成频谱模拟</span>
-          <span className="kbd-badge">Ctrl+Enter</span>
+          <span className="kbd-badge">{UI_TEXT.config.generateShortcut}</span>
         </button>
       </div>
 

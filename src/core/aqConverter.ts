@@ -24,6 +24,20 @@ import {
   toViewNoteSpeed,
 } from './noteMonitorSim';
 import { QuickNoteTarget } from './quickGen';
+import {
+  AqPresetSubslotSv,
+  SourceSvCombineMode,
+  SourceSvEvent,
+  SourceSvTimeline,
+  buildSourceSvTimeline,
+  computeAqFuncPairPeak,
+  evaluateSourceSvScalar,
+  formatSvTransitionExpr,
+  hasActiveTypedSourceSvAt,
+  multiplyAqSubslotSv,
+  parseSvCommandTag,
+  snapshotSourceSvAtTime,
+} from './svSuperposition';
 
 export type AqSpacingMode = 'uniform' | 'proportional';
 export type AqNearestDistMode = 'unchanged' | 'zero' | 'custom';
@@ -61,8 +75,28 @@ export interface AqConvertConfig {
   slideNoStayAtEnd: boolean;
   /** Decimal digits for generated SV values */
   precision: number;
+  /** Global additive base SV offset (default 0; e.g. 0.5 makes pause SV=0.5 and adds +0.5 to pulses) */
+  globalBaseSv: number;
+  /** Use pairs of Alpha built-in SV transition functions across the 2 highest-div slots instead of constant pulses */
+  useSvFuncTransition: boolean;
+  /** Alpha built-in easing function for rising half (`B -> B + V_peak`) */
+  svFuncRiseEase: string;
+  /** Alpha built-in easing function for falling half (`B + V_peak -> B`) */
+  svFuncFallEase: string;
+  /** How to combine source chart `<SV*...>` tags when present: 'multiply' (default) | 'add' */
+  sourceSvCombineMode: SourceSvCombineMode;
   /** Empty = global <SV*...>; non-empty = combined multi-target <SV*tap=...,hold=...> */
   targets: QuickNoteTarget[];
+  /** Group N notes (or N slots when noteGroupIncludeEmptySlots is true) and apply AQ SV on each group's first note (default 1) */
+  noteGroupSize: number;
+  /** When noteGroupSize > 1, count empty slots in each group (pure slot grouping) */
+  noteGroupIncludeEmptySlots: boolean;
+  /** Fixed-interval AQ mode: disables all "更多设置" options and triggers AQ pulses at a fixed duration interval */
+  fixedIntervalEnabled: boolean;
+  /** Fixed interval duration expression (e.g. '8:1', '4:1', or seconds like '0.5') */
+  fixedIntervalExpr: string;
+  /** In fixed-interval mode, also apply synchronized stop-motion SV pulses to active Slides (skipping pulses/functions that overflow slide duration) */
+  fixedIntervalApplyToSlide: boolean;
   /** Replace the final <SV*...> tag with <SV*1> to restore normal scroll speed */
   restoreSvAtEnd: boolean;
   /** Start a new line for each original note-bearing slot */
@@ -94,7 +128,17 @@ export function createDefaultAqConvertConfig(): AqConvertConfig {
     slideAdvanceNoFunc: false,
     slideNoStayAtEnd: true,
     precision: 2,
+    globalBaseSv: 0,
+    useSvFuncTransition: false,
+    svFuncRiseEase: 'linear',
+    svFuncFallEase: 'linear',
+    sourceSvCombineMode: 'multiply',
     targets: [],
+    noteGroupSize: 1,
+    noteGroupIncludeEmptySlots: false,
+    fixedIntervalEnabled: false,
+    fixedIntervalExpr: '8:1',
+    fixedIntervalApplyToSlide: false,
     restoreSvAtEnd: false,
     wrapPerNote: false,
     wrapMaxCharsPerLine: 0,
@@ -104,8 +148,9 @@ export function createDefaultAqConvertConfig(): AqConvertConfig {
 
 export function cloneAqConvertConfig(cfg: AqConvertConfig): AqConvertConfig {
   return {
+    ...createDefaultAqConvertConfig(),
     ...cfg,
-    targets: [...cfg.targets],
+    targets: [...(cfg.targets ?? [])],
   };
 }
 
@@ -505,13 +550,63 @@ function slotBodyHasPlayableNote(bodyWithoutTags: string): boolean {
   return false;
 }
 
+function filterSourceSvTagForUntargeted(rawTag: string, aqTargets: ReadonlyArray<string>): string {
+  if (aqTargets.length === 0) return '';
+  const targetSet = new Set(aqTargets.map((t) => t.toLowerCase()));
+  const inner = rawTag.slice(1, -1);
+  const starIdx = inner.indexOf('*');
+  if (starIdx <= 0) return '';
+  const body = inner.slice(starIdx + 1).trim();
+  if (!body) return '';
+  // Split top-level comma entries outside (...)
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let k = 0; k < body.length; k++) {
+    const c = body[k];
+    if (c === '(') depth++;
+    else if (c === ')' && depth > 0) depth--;
+    else if (c === ',' && depth === 0) {
+      parts.push(body.slice(start, k).trim());
+      start = k + 1;
+    }
+  }
+  parts.push(body.slice(start).trim());
+
+  const kept: string[] = [];
+  for (const p of parts) {
+    if (!p) continue;
+    const eq = p.indexOf('=');
+    if (eq > 0 && !p.startsWith('(')) {
+      const tg = p.slice(0, eq).trim().toLowerCase();
+      if (!targetSet.has(tg)) kept.push(p);
+    } else {
+      // Global SV entry stays intact for non-AQ note types; AQ-targeted types override it
+      kept.push(p);
+    }
+  }
+  return kept.length > 0 ? `<SV*${kept.join(',')}>` : '';
+}
+
 function parseSourceSlotsForAq(
   source: string,
   fallbackBpm: number,
   fallbackDiv: number,
-  stripGlobalSv: boolean
-): { slots: ParsedAqSlot[]; firstExplicitBpm: number | null; firstExplicitDiv: number | null } {
+  aqTargets: QuickNoteTarget[],
+  initialSvEvents: ReadonlyArray<SourceSvEvent> = []
+): {
+  slots: ParsedAqSlot[];
+  firstExplicitBpm: number | null;
+  firstExplicitDiv: number | null;
+  sourceSvTimeline: SourceSvTimeline;
+} {
   const slots: ParsedAqSlot[] = [];
+  const sourceSvEvents: SourceSvEvent[] = initialSvEvents.map((e, idx) => ({
+    ...e,
+    timeSec: 0,
+    seq: idx,
+  }));
+  let svSeq = sourceSvEvents.length;
   let bpm = Math.max(1, fallbackBpm || 120);
   let div = Math.max(1, Math.round(fallbackDiv || 8));
   let fixedSlotSec: number | null = null;
@@ -589,8 +684,24 @@ function parseSourceSlotsForAq(
         const rawTag = source.slice(i, close + 1);
         const inner = source.slice(i + 1, close);
         const starIdx = inner.indexOf('*');
-        const cmdName = starIdx > 0 ? inner.slice(0, starIdx).trim() : '';
-        if (!(stripGlobalSv && cmdName === 'SV')) {
+        const cmdName = starIdx > 0 ? inner.slice(0, starIdx).trim().toUpperCase() : '';
+        if (cmdName === 'SV') {
+          const entries = parseSvCommandTag(rawTag, bpm);
+          for (const entry of entries) {
+            sourceSvEvents.push({
+              pos: null,
+              timeSec: currentTime,
+              bpm,
+              target: entry.target,
+              value: entry.value,
+              seq: svSeq++,
+            });
+          }
+          const preserved = filterSourceSvTagForUntargeted(rawTag, aqTargets);
+          if (preserved) {
+            bodyContent += preserved;
+          }
+        } else {
           bodyContent += rawTag;
         }
         i = close + 1;
@@ -645,7 +756,12 @@ function parseSourceSlotsForAq(
     i++;
   }
 
-  return { slots, firstExplicitBpm, firstExplicitDiv };
+  return {
+    slots,
+    firstExplicitBpm,
+    firstExplicitDiv,
+    sourceSvTimeline: buildSourceSvTimeline(sourceSvEvents),
+  };
 }
 
 export type AqExtractedFieldState =
@@ -744,6 +860,44 @@ export function inspectAqSourceMeta(source: string): AqSourceMeta {
   };
 }
 
+export interface ParsedAqFixedInterval {
+  kind: 'ratio' | 'seconds';
+  num: number;
+  den: number;
+  sec: number;
+}
+
+/**
+ * Parse a fixed-interval duration expression:
+ * - Simai beat ratio `den:num` (e.g. `8:1`, `4:1`, `16:3`, `1:1`) -> whole-note fraction `num / den`
+ * - Positive decimal seconds (e.g. `0.25`, `0.5`) -> fixed wall-clock seconds
+ */
+export function parseAqFixedIntervalExpr(raw: string): ParsedAqFixedInterval | null {
+  const s = (raw || '').trim();
+  if (!s) return null;
+  const colonIdx = s.indexOf(':');
+  if (colonIdx > 0) {
+    const den = Number(s.slice(0, colonIdx).trim());
+    const num = Number(s.slice(colonIdx + 1).trim());
+    if (Number.isFinite(den) && Number.isFinite(num) && den > 0 && num > 0) {
+      return { kind: 'ratio', num, den, sec: 0 };
+    }
+    return null;
+  }
+  const sec = Number(s);
+  if (Number.isFinite(sec) && sec > 0) {
+    return { kind: 'seconds', num: 0, den: 1, sec };
+  }
+  return null;
+}
+
+interface FixedSlideWindow {
+  tLaunch: number;
+  tEnd: number;
+  lastFittedPulseT: number;
+  shootSec: number;
+}
+
 function buildSvTag(targets: QuickNoteTarget[], valStr: string): string {
   if (targets.length === 0) return `<SV*${valStr}>`;
   return `<SV*${targets.map((tg) => `${tg}=${valStr}`).join(',')}>`;
@@ -756,19 +910,61 @@ function buildSvTag(targets: QuickNoteTarget[], valStr: string): string {
  * Global SV events and Slide-only pulses are tracked independently so Slide-only split points
  * never trigger global Tap/Hold jumps, while coexisting cleanly when they fall on the same slot.
  */
+const sourceReportCache = { text: '', report: null as ReturnType<typeof analyzeAlphaOutput> | null };
+
+function getCachedAqSourceReport(source: string): ReturnType<typeof analyzeAlphaOutput> {
+  if (sourceReportCache.report && sourceReportCache.text === source) {
+    return sourceReportCache.report;
+  }
+  const rep = analyzeAlphaOutput(source);
+  sourceReportCache.text = source;
+  sourceReportCache.report = rep;
+  return rep;
+}
+
+function lowerBoundNumber(arr: ReadonlyArray<number>, target: number): number {
+  let lo = 0;
+  let hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (arr[mid] < target) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
 function buildAqWorkSlots(
   slots: ParsedAqSlot[],
   cfg: AqConvertConfig,
-  maxDiv: number
-): { workSlots: AqWorkSlot[]; hasTrailingEndEvent: boolean; usedApproxTail: boolean } {
+  maxDiv: number,
+  fixedIntervalParsed: ParsedAqFixedInterval | null
+): {
+  workSlots: AqWorkSlot[];
+  hasTrailingEndEvent: boolean;
+  usedApproxTail: boolean;
+  activeSlideWindows: FixedSlideWindow[];
+  skippedShortSlides: number;
+} {
   const EPS = 1e-5;
   const chartEndTime = slots.length > 0 ? slots[slots.length - 1].endTime : 0;
 
+  // O(log N) binary search for active BPM at timestamp `t` (replaces O(N) backward scan)
   const findBpmAtTime = (t: number, fallbackBpm: number): number => {
-    for (let k = slots.length - 1; k >= 0; k--) {
-      if (t >= slots[k].startTime - EPS) return slots[k].bpm;
+    const n = slots.length;
+    if (n === 0) return fallbackBpm;
+    let lo = 0;
+    let hi = n - 1;
+    let ans = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      if (slots[mid].startTime <= t + EPS) {
+        ans = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
     }
-    return fallbackBpm;
+    return ans >= 0 ? slots[ans].bpm : fallbackBpm;
   };
 
   interface VirtualPoint {
@@ -777,76 +973,182 @@ function buildAqWorkSlots(
     isSlide: boolean;
   }
 
-  // 1. Collect all virtual event timestamps
   const rawPoints: VirtualPoint[] = [];
-  const beatN =
-    Number.isFinite(cfg.holdAdvanceBeatsPerMeasure) && cfg.holdAdvanceBeatsPerMeasure > 0
-      ? cfg.holdAdvanceBeatsPerMeasure
-      : 0;
-  const slideBeatN =
-    Number.isFinite(cfg.slideAdvanceBeatsPerMeasure) && cfg.slideAdvanceBeatsPerMeasure > 0
-      ? cfg.slideAdvanceBeatsPerMeasure
-      : 0;
-  const slideOnOtherNotes = Boolean(cfg.slideAdvanceOnOtherNotes);
-  const slideAdvanceActive = slideBeatN > 0 || slideOnOtherNotes;
-  const noteHitTimes = slideOnOtherNotes
-    ? slots.filter((s) => s.hasNote).map((s) => s.startTime)
-    : [];
+  const activeSlideWindows: FixedSlideWindow[] = [];
+  let skippedShortSlides = 0;
 
-  if (cfg.applySvAtHoldTail || beatN > 0 || cfg.applySvAtSlideStart || slideAdvanceActive) {
-    for (let i = 0; i < slots.length; i++) {
-      const slot = slots[i];
-      const tHead = slot.startTime;
-      if ((cfg.applySvAtHoldTail || beatN > 0) && slot.holdDurationsSec.length > 0) {
-        for (const durSec of slot.holdDurationsSec) {
-          const tTail = tHead + durSec;
-          if (cfg.applySvAtHoldTail && tTail <= chartEndTime + EPS) {
-            rawPoints.push({ time: tTail, isGlobal: true, isSlide: false });
+  // Determine which original note slots trigger a global AQ pulse (respecting Note Grouping when not in fixed-interval mode)
+  const slotTriggersNoteSv: boolean[] = new Array(slots.length).fill(false);
+  const isFixedMode = Boolean(cfg.fixedIntervalEnabled && fixedIntervalParsed);
+
+  if (isFixedMode && fixedIntervalParsed) {
+    // ── Fixed-Interval Mode: ignore all "更多设置" rules, pulse at strict fixed interval ──
+    const fallbackBpm = slots.length > 0 ? slots[0].bpm : Math.max(1, Number(cfg.fallbackBpm) || 120);
+    const fixedPulseTimes: number[] = [];
+    let curT = 0;
+    for (let iter = 0; iter < 4096; iter++) {
+      const bpmNow = findBpmAtTime(curT, fallbackBpm);
+      const stepSec =
+        fixedIntervalParsed.kind === 'seconds'
+          ? fixedIntervalParsed.sec
+          : (240 / Math.max(1, bpmNow)) * (fixedIntervalParsed.num / fixedIntervalParsed.den);
+      if (!Number.isFinite(stepSec) || stepSec <= 1e-5) break;
+      const nextT = curT + stepSec;
+      if (nextT > chartEndTime + EPS) break;
+      fixedPulseTimes.push(nextT);
+      rawPoints.push({ time: nextT, isGlobal: true, isSlide: false });
+      curT = nextT;
+    }
+
+    // Optional synchronized Slide stop-motion windows (skipping slides too short or overflowing)
+    if (cfg.fixedIntervalApplyToSlide && fixedPulseTimes.length > 0) {
+      const pulseSlotFactor = cfg.useSvFuncTransition ? 2 : 1;
+      for (let i = 0; i < slots.length; i++) {
+        const slot = slots[i];
+        if (slot.slideSpansSec.length === 0) continue;
+        for (const span of slot.slideSpansSec) {
+          if (span.shootSec <= 1e-6) continue;
+          const tLaunch = slot.startTime + span.waitSec;
+          const tEnd = tLaunch + span.shootSec;
+          if (tLaunch >= chartEndTime - EPS) continue;
+          const launchBpm = findBpmAtTime(tLaunch, slot.bpm);
+          const minPulseSpan = (pulseSlotFactor * 240) / (Math.max(1, launchBpm) * maxDiv);
+
+          // Binary-search only fixedPulseTimes inside [tLaunch, tEnd] (O(log P) instead of O(P))
+          const startIdx = lowerBoundNumber(fixedPulseTimes, tLaunch - EPS);
+          let lastFittedPulseT = -1;
+          for (let p = startIdx; p < fixedPulseTimes.length; p++) {
+            const tp = fixedPulseTimes[p];
+            if (tp > tEnd + EPS) break;
+            const pBpm = findBpmAtTime(Math.max(0, tp - EPS), launchBpm);
+            const pSpan = (pulseSlotFactor * 240) / (Math.max(1, pBpm) * maxDiv);
+            if (tp - pSpan >= tLaunch - EPS) {
+              lastFittedPulseT = tp;
+            }
           }
-          if (beatN > 0) {
-            const stepSec = 240 / (slot.bpm * beatN);
-            if (stepSec > 1e-5) {
-              for (let m = 1; m <= 512; m++) {
-                const tBeat = tHead + m * stepSec;
-                if (tBeat > tTail + EPS || tBeat > chartEndTime + EPS) break;
-                rawPoints.push({ time: tBeat, isGlobal: true, isSlide: false });
+
+          if (span.shootSec <= minPulseSpan + EPS || lastFittedPulseT < 0) {
+            skippedShortSlides++;
+            continue;
+          }
+
+          activeSlideWindows.push({
+            tLaunch,
+            tEnd,
+            lastFittedPulseT,
+            shootSec: span.shootSec,
+          });
+          // Inject non-global split boundaries at tLaunch and lastFittedPulseT so <SV*slide=...> toggles cleanly
+          if (tLaunch > EPS && tLaunch < chartEndTime - EPS) {
+            rawPoints.push({ time: tLaunch, isGlobal: false, isSlide: false });
+          }
+          if (lastFittedPulseT > EPS && lastFittedPulseT < chartEndTime - EPS) {
+            rawPoints.push({ time: lastFittedPulseT, isGlobal: false, isSlide: false });
+          }
+        }
+      }
+    }
+  } else {
+    // ── Normal AQ Mode (with optional Note Grouping + "更多设置") ──
+    const groupSize = Math.max(1, Math.min(64, Math.round(Number(cfg.noteGroupSize) || 1)));
+    if (groupSize <= 1) {
+      for (let i = 0; i < slots.length; i++) {
+        slotTriggersNoteSv[i] = slots[i].hasNote;
+      }
+    } else if (cfg.noteGroupIncludeEmptySlots) {
+      // Slot-based grouping: empty slots count toward group size; first note in each non-empty group gets AQ SV
+      const seenGroups = new Set<number>();
+      for (let i = 0; i < slots.length; i++) {
+        if (!slots[i].hasNote) continue;
+        const g = Math.floor(i / groupSize);
+        if (!seenGroups.has(g)) {
+          seenGroups.add(g);
+          slotTriggersNoteSv[i] = true;
+        }
+      }
+    } else {
+      // Note-based grouping: group consecutive notes by groupSize; first note of each group gets AQ SV
+      let noteOrdinal = 0;
+      for (let i = 0; i < slots.length; i++) {
+        if (!slots[i].hasNote) continue;
+        if (noteOrdinal % groupSize === 0) {
+          slotTriggersNoteSv[i] = true;
+        }
+        noteOrdinal++;
+      }
+    }
+
+    // 1. Collect all virtual event timestamps from "更多设置"
+    const beatN =
+      Number.isFinite(cfg.holdAdvanceBeatsPerMeasure) && cfg.holdAdvanceBeatsPerMeasure > 0
+        ? cfg.holdAdvanceBeatsPerMeasure
+        : 0;
+    const slideBeatN =
+      Number.isFinite(cfg.slideAdvanceBeatsPerMeasure) && cfg.slideAdvanceBeatsPerMeasure > 0
+        ? cfg.slideAdvanceBeatsPerMeasure
+        : 0;
+    const slideOnOtherNotes = Boolean(cfg.slideAdvanceOnOtherNotes);
+    const slideAdvanceActive = slideBeatN > 0 || slideOnOtherNotes;
+    const noteHitTimes = slideOnOtherNotes
+      ? slots.filter((s) => s.hasNote).map((s) => s.startTime)
+      : [];
+
+    if (cfg.applySvAtHoldTail || beatN > 0 || cfg.applySvAtSlideStart || slideAdvanceActive) {
+      for (let i = 0; i < slots.length; i++) {
+        const slot = slots[i];
+        const tHead = slot.startTime;
+        if ((cfg.applySvAtHoldTail || beatN > 0) && slot.holdDurationsSec.length > 0) {
+          for (const durSec of slot.holdDurationsSec) {
+            const tTail = tHead + durSec;
+            if (cfg.applySvAtHoldTail && tTail <= chartEndTime + EPS) {
+              rawPoints.push({ time: tTail, isGlobal: true, isSlide: false });
+            }
+            if (beatN > 0) {
+              const stepSec = 240 / (slot.bpm * beatN);
+              if (stepSec > 1e-5) {
+                for (let m = 1; m <= 512; m++) {
+                  const tBeat = tHead + m * stepSec;
+                  if (tBeat > tTail + EPS || tBeat > chartEndTime + EPS) break;
+                  rawPoints.push({ time: tBeat, isGlobal: true, isSlide: false });
+                }
               }
             }
           }
         }
-      }
-      if ((cfg.applySvAtSlideStart || slideAdvanceActive) && slot.slideSpansSec.length > 0) {
-        for (const span of slot.slideSpansSec) {
-          const tLaunch = tHead + span.waitSec;
-          if (cfg.applySvAtSlideStart && span.waitSec > 1e-6 && tLaunch <= chartEndTime + EPS) {
-            rawPoints.push({ time: tLaunch, isGlobal: true, isSlide: false });
-          }
-          if (slideAdvanceActive && span.shootSec > 1e-6) {
-            const tEnd = tLaunch + span.shootSec;
-            const launchBpm = findBpmAtTime(tLaunch, slot.bpm);
-            if (slideBeatN > 0) {
-              const stepSec = 240 / (launchBpm * slideBeatN);
-              if (stepSec > 1e-5) {
-                for (let m = 0; m <= 512; m++) {
-                  const tPulse = tLaunch + m * stepSec;
-                  if (tPulse >= tEnd - EPS || tPulse >= chartEndTime - EPS) break;
-                  rawPoints.push({ time: tPulse, isGlobal: false, isSlide: true });
+        if ((cfg.applySvAtSlideStart || slideAdvanceActive) && slot.slideSpansSec.length > 0) {
+          for (const span of slot.slideSpansSec) {
+            const tLaunch = tHead + span.waitSec;
+            if (cfg.applySvAtSlideStart && span.waitSec > 1e-6 && tLaunch <= chartEndTime + EPS) {
+              rawPoints.push({ time: tLaunch, isGlobal: true, isSlide: false });
+            }
+            if (slideAdvanceActive && span.shootSec > 1e-6) {
+              const tEnd = tLaunch + span.shootSec;
+              const launchBpm = findBpmAtTime(tLaunch, slot.bpm);
+              if (slideBeatN > 0) {
+                const stepSec = 240 / (launchBpm * slideBeatN);
+                if (stepSec > 1e-5) {
+                  for (let m = 0; m <= 512; m++) {
+                    const tPulse = tLaunch + m * stepSec;
+                    if (tPulse >= tEnd - EPS || tPulse >= chartEndTime - EPS) break;
+                    rawPoints.push({ time: tPulse, isGlobal: false, isSlide: true });
+                  }
                 }
               }
-            }
-            if (slideOnOtherNotes) {
-              for (const tNote of noteHitTimes) {
-                if (tNote < tLaunch - EPS) continue;
-                if (tNote >= tEnd - EPS || tNote >= chartEndTime - EPS) break;
-                rawPoints.push({ time: tNote, isGlobal: false, isSlide: true });
+              if (slideOnOtherNotes) {
+                const startN = lowerBoundNumber(noteHitTimes, tLaunch - EPS);
+                for (let nIdx = startN; nIdx < noteHitTimes.length; nIdx++) {
+                  const tNote = noteHitTimes[nIdx];
+                  if (tNote >= tEnd - EPS || tNote >= chartEndTime - EPS) break;
+                  rawPoints.push({ time: tNote, isGlobal: false, isSlide: true });
+                }
               }
-            }
-            if (cfg.slideNoStayAtEnd && tEnd <= chartEndTime + EPS) {
-              const endBpm = findBpmAtTime(tEnd - EPS, launchBpm);
-              const preOffsetSec = 480 / (endBpm * maxDiv);
-              const tPreEnd = tEnd - preOffsetSec;
-              if (tPreEnd > tLaunch + EPS && tPreEnd < chartEndTime - EPS) {
-                rawPoints.push({ time: tPreEnd, isGlobal: false, isSlide: true });
+              if (cfg.slideNoStayAtEnd && tEnd <= chartEndTime + EPS) {
+                const endBpm = findBpmAtTime(tEnd - EPS, launchBpm);
+                const preOffsetSec = 480 / (endBpm * maxDiv);
+                const tPreEnd = tEnd - preOffsetSec;
+                if (tPreEnd > tLaunch + EPS && tPreEnd < chartEndTime - EPS) {
+                  rawPoints.push({ time: tPreEnd, isGlobal: false, isSlide: true });
+                }
               }
             }
           }
@@ -925,7 +1227,7 @@ function buildAqWorkSlots(
         bpmPrefix: slot.bpmPrefix,
         bodyContent: slot.bodyContent,
         hasNote: slot.hasNote,
-        hasSvEvent: slot.hasNote || startHasGlobal,
+        hasSvEvent: slotTriggersNoteSv[i] || startHasGlobal,
         hasSlidePulse: startHasSlide,
         hadNewlineBefore: slot.hadNewlineBefore,
       });
@@ -935,7 +1237,7 @@ function buildAqWorkSlots(
     // Slot contains interior virtual event(s) -> split while keeping exact total duration
     if (!isIntDiv) {
       const cuts: Array<{ time: number; isGlobal: boolean; isSlide: boolean }> = [
-        { time: slot.startTime, isGlobal: slot.hasNote || startHasGlobal, isSlide: startHasSlide },
+        { time: slot.startTime, isGlobal: slotTriggersNoteSv[i] || startHasGlobal, isSlide: startHasSlide },
         ...interior,
         { time: slot.endTime, isGlobal: false, isSlide: false },
       ];
@@ -1062,7 +1364,7 @@ function buildAqWorkSlots(
         bpmPrefix: isFirst ? slot.bpmPrefix : [],
         bodyContent: isFirst ? slot.bodyContent : '',
         hasNote: isFirst ? slot.hasNote : false,
-        hasSvEvent: isFirst ? slot.hasNote || effStartGlobal : tickGlobal.has(tickA),
+        hasSvEvent: isFirst ? slotTriggersNoteSv[i] || effStartGlobal : tickGlobal.has(tickA),
         hasSlidePulse: isFirst ? effStartSlide : tickSlide.has(tickA),
         hadNewlineBefore: isFirst ? slot.hadNewlineBefore : false,
       });
@@ -1073,13 +1375,37 @@ function buildAqWorkSlots(
     workSlots,
     hasTrailingEndEvent: boundaryGlobalSlots.has(slots.length),
     usedApproxTail,
+    activeSlideWindows,
+    skippedShortSlides,
   };
+}
+
+interface AqEmitChannelState {
+  isConst: boolean;
+  expr: string;
+  endVal: number;
+  wasTypedOverride: boolean;
+}
+
+interface AqEmitState {
+  svIsBase: boolean;
+  fixedSlideModeState: 'unset' | 'normal' | 'base' | 'pulsed';
+  lastEmittedDiv: number | null;
+  lastEmittedFixed: number | null;
+  maxUsedPulseDiv: number;
+  maxSvVal: number;
+  minSvVal: number;
+  pulseCount: number;
+  exceededMaxDivWarning: boolean;
+  /** Used ONLY when `sourceSvTimeline.hasAnySv === true` to avoid redundant multiplied SV tags */
+  channelState: Map<string, AqEmitChannelState>;
 }
 
 /**
  * Emit a sequence of Simai `{div}` comma items totaling exact rational duration `wNum / wDen`
- * (or fixed seconds), optionally placing an ultra-brief leading SV pulse (`frontJump`)
- * and/or trailing SV pulse (`backJump`) with `<SV*0>` freeze in between.
+ * (or fixed seconds), optionally placing leading/trailing constant SV pulses or smooth
+ * two-slot Alpha SV transition pairs, plus optional global base SV offset and multiplicative
+ * source-chart SV superposition.
  */
 function emitAqWorkSlotItems(params: {
   slot: AqWorkSlot;
@@ -1089,20 +1415,21 @@ function emitAqWorkSlotItems(params: {
   maxDiv: number;
   vEff: number;
   precision: number;
+  globalBaseSv: number;
+  useSvFuncTransition: boolean;
+  svFuncRiseEase: string;
+  svFuncFallEase: string;
   targets: QuickNoteTarget[];
-  svZeroTag: string;
   slideAdvanceNoFunc: boolean;
-  slideFuncTag: string;
-  state: {
-    svIsZero: boolean;
-    lastEmittedDiv: number | null;
-    lastEmittedFixed: number | null;
-    maxUsedPulseDiv: number;
-    maxSvVal: number;
-    minSvVal: number;
-    pulseCount: number;
-    exceededMaxDivWarning: boolean;
-  };
+  slideFuncDurStr: string;
+  fixedSlideCtx?: {
+    windows: FixedSlideWindow[];
+    prevPulseTime: number;
+    intervalGapSec: number;
+  } | null;
+  sourceSvTimeline: SourceSvTimeline;
+  sourceSvCombineMode: SourceSvCombineMode;
+  state: AqEmitState;
 }): string[] {
   const {
     slot,
@@ -1112,17 +1439,26 @@ function emitAqWorkSlotItems(params: {
     maxDiv,
     vEff,
     precision,
+    globalBaseSv,
+    useSvFuncTransition,
+    svFuncRiseEase,
+    svFuncFallEase,
     targets,
-    svZeroTag,
     slideAdvanceNoFunc,
-    slideFuncTag,
+    slideFuncDurStr,
+    fixedSlideCtx,
+    sourceSvTimeline,
+    sourceSvCombineMode,
     state,
   } = params;
+
   const hasFront = Math.abs(frontJump) > 1e-7;
   const hasBack = Math.abs(backJump) > 1e-7;
-  const hasSlideFunc = slot.hasSlidePulse && !slideAdvanceNoFunc;
+  const hasSlidePairFunc = slot.hasSlidePulse && !slideAdvanceNoFunc && useSvFuncTransition;
+  const hasSlideSingleFunc = slot.hasSlidePulse && !slideAdvanceNoFunc && !useSvFuncTransition;
   const hasSlideNoFunc = slot.hasSlidePulse && slideAdvanceNoFunc;
-  const leadSlideTag = hasSlideFunc ? slideFuncTag : '';
+  const hasSourceSv = sourceSvTimeline.hasAnySv;
+  const baseSvStr = formatCleanNum(globalBaseSv);
   const items: string[] = [];
 
   const emitDivPrefix = (divVal: number): string => {
@@ -1143,29 +1479,284 @@ function emitAqWorkSlotItems(params: {
     return '';
   };
 
-  const recordSv = (rawSv: number): string => {
-    const svStr = formatNumericValue(rawSv, precision);
-    const svNum = Number(svStr);
-    if (Number.isFinite(svNum)) {
-      state.maxSvVal = Math.max(state.maxSvVal, svNum);
-      state.minSvVal = Math.min(state.minSvVal, svNum);
+  const recordPulseMetric = (val: number) => {
+    if (Number.isFinite(val)) {
+      state.maxSvVal = Math.max(state.maxSvVal, val);
+      state.minSvVal = Math.min(state.minSvVal, val);
     }
-    return svStr;
   };
 
-  // Case 1: Pure freeze slot (no front, back, or constant-SV slide pulse)
-  if (!hasFront && !hasBack && !hasSlideNoFunc) {
+  const formatAqConstVal = (v: number): string => {
+    if (Math.abs(v - globalBaseSv) < 1e-7) return baseSvStr;
+    return formatNumericValue(v, precision);
+  };
+
+  /**
+   * Build SV tag(s) for a single emitted sub-slot `[t0, t1]` with duration token `slotDurStr`,
+   * applying fast-path when `!hasSourceSv` and full multiplicative superposition when `hasSourceSv`.
+   */
+  const buildSubslotSvTags = (
+    mainPreset: AqPresetSubslotSv,
+    t0: number,
+    t1: number,
+    slotDurStr: string,
+    slidePreset: AqPresetSubslotSv | null
+  ): string => {
+    // ── Fast path: input chart has NO `<SV*...>` tags (100% zero-impact) ──
+    if (!hasSourceSv) {
+      const targetsIncludeSlide = targets.includes('slide');
+      let mainStr = '';
+      let needMain = false;
+
+      if (mainPreset.kind === 'const') {
+        const isBase = Math.abs(mainPreset.value - globalBaseSv) < 1e-7;
+        if (!(isBase && state.svIsBase)) {
+          mainStr = formatAqConstVal(mainPreset.value);
+          needMain = true;
+          state.svIsBase = isBase;
+        }
+      } else {
+        mainStr = formatSvTransitionExpr(
+          mainPreset.v0,
+          mainPreset.v1,
+          mainPreset.durStr,
+          mainPreset.easing,
+          precision,
+          mainPreset.power ?? 2
+        );
+        needMain = true;
+        state.svIsBase = Math.abs(mainPreset.v1 - globalBaseSv) < 1e-7;
+      }
+
+      let slideStr = '';
+      if (slidePreset) {
+        slideStr =
+          slidePreset.kind === 'const'
+            ? formatCleanNum(slidePreset.value)
+            : formatSvTransitionExpr(
+                slidePreset.v0,
+                slidePreset.v1,
+                slidePreset.durStr,
+                slidePreset.easing,
+                precision,
+                slidePreset.power ?? 2
+              );
+      }
+
+      // Avoid duplicate `slide=` key if both `targets` includes `slide` and `slidePreset` is active
+      if (needMain && slidePreset && targetsIncludeSlide) {
+        const entries = targets.map((tg) => `${tg}=${tg === 'slide' ? slideStr : mainStr}`);
+        return `<SV*${entries.join(',')}>`;
+      }
+
+      let out = '';
+      if (needMain) {
+        out += buildSvTag(targets, mainStr);
+      }
+      if (slidePreset) {
+        out += `<SV*slide=${slideStr}>`;
+      }
+      return out;
+    }
+
+    // ── Superposition path: multiply AQ preset SV × source stream SV ──
+    const emitChannelIfChanged = (
+      chanKey: string,
+      preset: AqPresetSubslotSv,
+      sourceTarget: string
+    ): string | null => {
+      const res = multiplyAqSubslotSv({
+        preset,
+        sourceTimeline: sourceSvTimeline,
+        target: sourceTarget,
+        t0,
+        t1,
+        bpm: slot.bpm,
+        slotDurStr,
+        precision,
+        combineMode: sourceSvCombineMode,
+      });
+      const prev = state.channelState.get(chanKey);
+      const unchangedConst =
+        res.isConst &&
+        prev !== undefined &&
+        Math.abs(prev.endVal - res.constVal) < 1e-6 &&
+        (!prev.isConst || prev.expr === res.expr);
+      state.channelState.set(chanKey, {
+        isConst: res.isConst,
+        expr: res.expr,
+        endVal: res.endVal,
+        wasTypedOverride: true,
+      });
+      return unchangedConst ? null : res.expr;
+    };
+
+    const outTags: string[] = [];
+    const typedEntries: string[] = [];
+
+    if (targets.length === 0) {
+      // Global AQ: multiply global channel `''` + every active explicit target in source chart
+      const gExpr = emitChannelIfChanged('', mainPreset, '');
+      if (gExpr !== null) {
+        outTags.push(`<SV*${gExpr}>`);
+      }
+
+      for (const tg of sourceSvTimeline.explicitTargets) {
+        if (tg === 'slide' && slidePreset) continue;
+        const activeNow = hasActiveTypedSourceSvAt(sourceSvTimeline, tg, t0);
+        const prev = state.channelState.get(tg);
+        if (activeNow) {
+          const tExpr = emitChannelIfChanged(tg, mainPreset, tg);
+          if (tExpr !== null) {
+            typedEntries.push(`${tg}=${tExpr}`);
+          }
+        } else if (prev && prev.wasTypedOverride) {
+          // Source chart reset `<SV*tg=NULL>` -> reset so tg falls back to multiplied global AQ SV
+          state.channelState.delete(tg);
+          typedEntries.push(`${tg}=NULL`);
+        }
+      }
+
+      if (slidePreset) {
+        const sExpr = emitChannelIfChanged('slide', slidePreset, 'slide');
+        if (sExpr !== null) {
+          typedEntries.push(`slide=${sExpr}`);
+        }
+      }
+    } else {
+      // Targeted AQ: multiply each selected AQ target against its effective source SV
+      for (const tg of targets) {
+        const effPreset = tg === 'slide' && slidePreset ? slidePreset : mainPreset;
+        const tExpr = emitChannelIfChanged(tg, effPreset, tg);
+        if (tExpr !== null) {
+          typedEntries.push(`${tg}=${tExpr}`);
+        }
+      }
+      if (slidePreset && !targets.includes('slide')) {
+        const sExpr = emitChannelIfChanged('slide', slidePreset, 'slide');
+        if (sExpr !== null) {
+          typedEntries.push(`slide=${sExpr}`);
+        }
+      }
+    }
+
+    if (typedEntries.length > 0) {
+      outTags.push(`<SV*${typedEntries.join(',')}>`);
+    }
+    return outTags.join('');
+  };
+
+  const singleSlideFuncPreset: AqPresetSubslotSv | null = hasSlideSingleFunc
+    ? {
+        kind: 'transition',
+        v0: globalBaseSv + 1,
+        v1: globalBaseSv,
+        durStr: slideFuncDurStr,
+        easing: 'linear',
+      }
+    : null;
+
+  const baseConstPreset: AqPresetSubslotSv = { kind: 'const', value: globalBaseSv };
+  const slideConstOnPreset: AqPresetSubslotSv = { kind: 'const', value: globalBaseSv + 1 };
+  const slideConstOffPreset: AqPresetSubslotSv = { kind: 'const', value: globalBaseSv };
+  const slideNormalOnePreset: AqPresetSubslotSv = { kind: 'const', value: 1 };
+
+  const SLIDE_EPS = 1e-5;
+  const getFixedFreezeSlidePreset = (t0: number, t1: number): AqPresetSubslotSv | null => {
+    if (!fixedSlideCtx) return null;
+    const mid = 0.5 * (t0 + t1);
+    const inActive = fixedSlideCtx.windows.some(
+      (w) => mid >= w.tLaunch - SLIDE_EPS && mid <= w.lastFittedPulseT + SLIDE_EPS
+    );
+    if (inActive) {
+      if (state.fixedSlideModeState !== 'base') {
+        state.fixedSlideModeState = 'base';
+        return baseConstPreset;
+      }
+      return null;
+    }
+    if (state.fixedSlideModeState === 'base' || state.fixedSlideModeState === 'pulsed') {
+      state.fixedSlideModeState = 'normal';
+      return slideNormalOnePreset;
+    }
+    return null;
+  };
+
+  const getFixedBackPulseSlidePresets = (
+    pulseStart: number,
+    pulseEnd: number,
+    pulseDt: number,
+    durStr: string
+  ): AqPresetSubslotSv[] | null => {
+    if (!fixedSlideCtx || fixedSlideCtx.windows.length === 0) return null;
+    // Any slide active at pulseStart must NOT be overflowed by [pulseStart, pulseEnd]
+    const activeAtStart = fixedSlideCtx.windows.filter(
+      (w) => pulseStart >= w.tLaunch - SLIDE_EPS && pulseStart < w.tEnd - SLIDE_EPS
+    );
+    if (activeAtStart.length === 0) return null;
+    const anyOverflows = activeAtStart.some((w) => pulseEnd > w.tEnd + SLIDE_EPS);
+    if (anyOverflows) return null;
+
+    // Pick earliest-started active slide to compute exact elapsed slide time since last pulse or launch
+    const refWin = activeAtStart.reduce((a, b) => (a.tLaunch <= b.tLaunch ? a : b));
+    const elapsedSlideSec = Math.max(
+      1e-6,
+      Math.min(fixedSlideCtx.intervalGapSec, pulseEnd - Math.max(refWin.tLaunch, fixedSlideCtx.prevPulseTime))
+    );
+    const slideJumpSvSec = (1 - globalBaseSv) * elapsedSlideSec;
+
+    if (!useSvFuncTransition) {
+      const svVal = globalBaseSv + slideJumpSvSec / Math.max(1e-9, pulseDt);
+      state.fixedSlideModeState = 'pulsed';
+      return [{ kind: 'const', value: svVal }];
+    }
+    const peakDelta = computeAqFuncPairPeak(
+      slideJumpSvSec,
+      pulseDt,
+      pulseDt,
+      svFuncRiseEase,
+      svFuncFallEase
+    );
+    const peakSv = globalBaseSv + peakDelta;
+    state.fixedSlideModeState = 'base';
+    return [
+      {
+        kind: 'transition',
+        v0: globalBaseSv,
+        v1: peakSv,
+        durStr,
+        easing: svFuncRiseEase,
+      },
+      {
+        kind: 'transition',
+        v0: peakSv,
+        v1: globalBaseSv,
+        durStr,
+        easing: svFuncFallEase,
+      },
+    ];
+  };
+
+  // Case 1: Pure freeze/base slot (no front, back, constant-SV slide pulse, or pair-func slide pulse)
+  if (!hasFront && !hasBack && !hasSlideNoFunc && !hasSlidePairFunc) {
     if (slot.fixedSlotSec !== null || slot.wholeNum === null || slot.wholeDen === null) {
+      const slotDurStr =
+        slot.fixedSlotSec !== null
+          ? `#${formatCleanNum(slot.fixedSlotSec)}`
+          : `${formatCleanNum(slot.rawDiv)}:1`;
       let head = inlineBpmPrefix;
       head +=
         slot.fixedSlotSec !== null
           ? emitFixedPrefix(slot.fixedSlotSec)
           : emitDivPrefix(slot.rawDiv);
-      if (!state.svIsZero) {
-        head += svZeroTag;
-        state.svIsZero = true;
-      }
-      head += leadSlideTag;
+      const slideP = singleSlideFuncPreset ?? getFixedFreezeSlidePreset(slot.startTime, slot.endTime);
+      head += buildSubslotSvTags(
+        baseConstPreset,
+        slot.startTime,
+        slot.endTime,
+        slotDurStr,
+        slideP
+      );
       items.push(`${head}${slot.bodyContent},`);
       return items;
     }
@@ -1189,79 +1780,220 @@ function emitAqWorkSlotItems(params: {
         rem -= availUnits[u].unit;
       }
     }
+    let curT = slot.startTime;
     for (const d of pieces) {
+      const segDt = 240 / (slot.bpm * d);
+      const nextT = curT + segDt;
       let head = first ? inlineBpmPrefix : '';
       head += emitDivPrefix(d);
-      if (!state.svIsZero) {
-        head += svZeroTag;
-        state.svIsZero = true;
-      }
-      if (first && leadSlideTag) {
-        head += leadSlideTag;
-      }
+      const slideP = (first ? singleSlideFuncPreset : null) ?? getFixedFreezeSlidePreset(curT, nextT);
+      head += buildSubslotSvTags(
+        baseConstPreset,
+        curT,
+        nextT,
+        `${formatCleanNum(d)}:1`,
+        slideP
+      );
       items.push(`${head}${first ? slot.bodyContent : ''},`);
+      curT = nextT;
       first = false;
     }
     return items;
   }
 
-  // Case 2: Fixed-second or non-integer-div slot with front, back, or constant-SV slide pulse
+  // Helper to emit a 1-slot constant pulse OR 2-slot SV transition pair
+  const makeJumpPresets = (
+    jumpRadius: number,
+    pulseDt: number,
+    durStr: string
+  ): AqPresetSubslotSv[] => {
+    const jumpSvSec = jumpRadius / Math.max(1e-9, vEff);
+    if (!useSvFuncTransition) {
+      const svVal = globalBaseSv + jumpSvSec / Math.max(1e-9, pulseDt);
+      recordPulseMetric(svVal);
+      return [{ kind: 'const', value: svVal }];
+    }
+    const peakDelta = computeAqFuncPairPeak(
+      jumpSvSec,
+      pulseDt,
+      pulseDt,
+      svFuncRiseEase,
+      svFuncFallEase
+    );
+    const peakSv = globalBaseSv + peakDelta;
+    recordPulseMetric(peakSv);
+    return [
+      {
+        kind: 'transition',
+        v0: globalBaseSv,
+        v1: peakSv,
+        durStr,
+        easing: svFuncRiseEase,
+      },
+      {
+        kind: 'transition',
+        v0: peakSv,
+        v1: globalBaseSv,
+        durStr,
+        easing: svFuncFallEase,
+      },
+    ];
+  };
+
+  const makeSlidePairPresets = (pulseDt: number, durStr: string): [AqPresetSubslotSv, AqPresetSubslotSv] => {
+    const targetSlideSvSec = 240 / (slot.bpm * maxDiv);
+    const peakDelta = computeAqFuncPairPeak(
+      targetSlideSvSec,
+      pulseDt,
+      pulseDt,
+      svFuncRiseEase,
+      svFuncFallEase
+    );
+    const peakSv = globalBaseSv + peakDelta;
+    return [
+      {
+        kind: 'transition',
+        v0: globalBaseSv,
+        v1: peakSv,
+        durStr,
+        easing: svFuncRiseEase,
+      },
+      {
+        kind: 'transition',
+        v0: peakSv,
+        v1: globalBaseSv,
+        durStr,
+        easing: svFuncFallEase,
+      },
+    ];
+  };
+
+  // Case 2: Fixed-second or non-integer-div slot with pulses
   if (slot.fixedSlotSec !== null || slot.wholeNum === null || slot.wholeDen === null) {
     const totalSec = slot.slotDurationSec;
     const targetPulseSec = 240 / (slot.bpm * maxDiv);
-    const hasLead = hasFront || hasSlideNoFunc;
-    const maxSinglePulse = totalSec * (hasLead && hasBack ? 0.25 : 0.5);
+    const leadTicks = hasFront
+      ? useSvFuncTransition
+        ? 2
+        : 1
+      : hasSlidePairFunc
+      ? 2
+      : hasSlideNoFunc
+      ? 1
+      : 0;
+    const backTicks = hasBack ? (useSvFuncTransition ? 2 : 1) : 0;
+    const needSlots = Math.max(2, leadTicks + backTicks + (hasSlideNoFunc && !hasFront && !hasBack ? 1 : 0));
+    const maxSinglePulse = totalSec / needSlots;
     const pulseSec = Math.min(maxSinglePulse, targetPulseSec);
-    const freezeSec = Math.max(1e-6, totalSec - (hasLead ? pulseSec : 0) - (hasBack ? pulseSec : 0));
+    const freezeSec = Math.max(0, totalSec - (leadTicks + backTicks) * pulseSec);
+    const pulseDurStr = `#${formatCleanNum(pulseSec)}`;
 
+    let curT = slot.startTime;
     let bodyPlaced = false;
     let slideOffPending = hasSlideNoFunc;
-    if (hasLead) {
-      let svTag = '';
-      if (hasFront) {
-        const svStr = recordSv(frontJump / Math.max(1e-9, vEff * pulseSec));
-        svTag = buildSvTag(targets, svStr);
-        state.svIsZero = false;
-        state.pulseCount++;
-      } else if (!state.svIsZero) {
-        svTag = svZeroTag;
-        state.svIsZero = true;
+    const slidePair = hasSlidePairFunc ? makeSlidePairPresets(pulseSec, pulseDurStr) : null;
+
+    if (leadTicks > 0) {
+      const frontPresets: AqPresetSubslotSv[] = hasFront
+        ? makeJumpPresets(frontJump, pulseSec, pulseDurStr)
+        : Array.from({ length: leadTicks }, () => baseConstPreset);
+      if (hasFront) state.pulseCount++;
+      for (let k = 0; k < leadTicks; k++) {
+        const nextT = curT + pulseSec;
+        const slideP: AqPresetSubslotSv | null = slidePair
+          ? slidePair[k]
+          : hasSlideNoFunc && k === 0
+          ? slideConstOnPreset
+          : hasSlideNoFunc && k === 1 && slideOffPending
+          ? ((slideOffPending = false), slideConstOffPreset)
+          : !bodyPlaced
+          ? singleSlideFuncPreset
+          : null;
+        const head = `${bodyPlaced ? '' : inlineBpmPrefix}${emitFixedPrefix(pulseSec)}${buildSubslotSvTags(
+          frontPresets[k],
+          curT,
+          nextT,
+          pulseDurStr,
+          slideP
+        )}`;
+        items.push(`${head}${bodyPlaced ? '' : slot.bodyContent},`);
+        bodyPlaced = true;
+        curT = nextT;
       }
-      const slideOn = hasSlideNoFunc ? '<SV*slide=1>' : leadSlideTag;
-      items.push(`${inlineBpmPrefix}${emitFixedPrefix(pulseSec)}${svTag}${slideOn}${slot.bodyContent},`);
-      bodyPlaced = true;
     }
+
     if (freezeSec > 1e-6) {
-      const slideTag = slideOffPending
-        ? '<SV*slide=0>'
-        : !bodyPlaced
-        ? leadSlideTag
-        : '';
-      slideOffPending = false;
-      const head = `${bodyPlaced ? '' : inlineBpmPrefix}${emitFixedPrefix(freezeSec)}${state.svIsZero ? '' : svZeroTag}${slideTag}`;
+      const nextT = curT + freezeSec;
+      const freezeDurStr = `#${formatCleanNum(freezeSec)}`;
+      const slideP: AqPresetSubslotSv | null = slideOffPending
+        ? ((slideOffPending = false), slideConstOffPreset)
+        : !bodyPlaced && singleSlideFuncPreset
+        ? singleSlideFuncPreset
+        : getFixedFreezeSlidePreset(curT, nextT);
+      const head = `${bodyPlaced ? '' : inlineBpmPrefix}${emitFixedPrefix(freezeSec)}${buildSubslotSvTags(
+        baseConstPreset,
+        curT,
+        nextT,
+        freezeDurStr,
+        slideP
+      )}`;
       items.push(`${head}${bodyPlaced ? '' : slot.bodyContent},`);
       bodyPlaced = true;
-      state.svIsZero = true;
+      curT = nextT;
     }
-    if (hasBack) {
-      const svStr = recordSv(backJump / Math.max(1e-9, vEff * pulseSec));
-      const slideTag = slideOffPending
-        ? '<SV*slide=0>'
-        : !bodyPlaced
-        ? leadSlideTag
-        : '';
-      items.push(`${bodyPlaced ? '' : inlineBpmPrefix}${emitFixedPrefix(pulseSec)}${buildSvTag(targets, svStr)}${slideTag}${bodyPlaced ? '' : slot.bodyContent},`);
-      state.svIsZero = false;
+
+    if (backTicks > 0) {
+      const backPresets = makeJumpPresets(backJump, pulseSec, pulseDurStr);
+      const fixedBackSlidePresets = getFixedBackPulseSlidePresets(
+        curT,
+        curT + backTicks * pulseSec,
+        pulseSec,
+        pulseDurStr
+      );
       state.pulseCount++;
+      for (let k = 0; k < backTicks; k++) {
+        const nextT = curT + pulseSec;
+        const slideP: AqPresetSubslotSv | null = fixedBackSlidePresets
+          ? fixedBackSlidePresets[k]
+          : slideOffPending
+          ? ((slideOffPending = false), slideConstOffPreset)
+          : !bodyPlaced && singleSlideFuncPreset
+          ? singleSlideFuncPreset
+          : getFixedFreezeSlidePreset(curT, nextT);
+        const head = `${bodyPlaced ? '' : inlineBpmPrefix}${emitFixedPrefix(pulseSec)}${buildSubslotSvTags(
+          backPresets[k],
+          curT,
+          nextT,
+          pulseDurStr,
+          slideP
+        )}`;
+        items.push(`${head}${bodyPlaced ? '' : slot.bodyContent},`);
+        bodyPlaced = true;
+        curT = nextT;
+      }
     }
     return items;
   }
 
-  // Case 3: Exact rational `wNum / wDen` with leading, trailing, and/or constant-SV slide pulse
+  // Case 3: Exact rational `wNum / wDen` with leading, trailing, and/or slide pulses
   const wNum = slot.wholeNum;
   const wDen = slot.wholeDen;
-  const hasLeadTick = hasFront || hasSlideNoFunc;
-  const minTicksNeeded = hasLeadTick && hasBack ? 3 : 2;
+  const leadTicks = hasFront
+    ? useSvFuncTransition
+      ? 2
+      : 1
+    : hasSlidePairFunc
+    ? 2
+    : hasSlideNoFunc
+    ? 1
+    : 0;
+  const backTicks = hasBack ? (useSvFuncTransition ? 2 : 1) : 0;
+  const minTicksNeeded = Math.max(
+    2,
+    leadTicks + backTicks + (hasSlideNoFunc && !hasFront && !hasBack ? 1 : 0),
+    leadTicks > 0 && backTicks > 0 && !useSvFuncTransition ? 3 : 0
+  );
+
   let steps = 0;
   let pow2 = 1;
   while (wDen * pow2 * 2 <= maxDiv && steps < 14) {
@@ -1278,10 +2010,9 @@ function emitAqWorkSlotItems(params: {
   const pulseDiv = wDen * pow2;
   state.maxUsedPulseDiv = Math.max(state.maxUsedPulseDiv, pulseDiv);
   const pulseDt = 240 / (slot.bpm * pulseDiv);
+  const pulseDurStr = `${formatCleanNum(pulseDiv)}:1`;
 
   const totalTicks = wNum * pow2;
-  const leadTicks = hasLeadTick ? 1 : 0;
-  const backTicks = hasBack ? 1 : 0;
   const midTicks = totalTicks - leadTicks - backTicks;
 
   const midDivs: number[] = [];
@@ -1302,56 +2033,96 @@ function emitAqWorkSlotItems(params: {
         rem -= unitList[idx].unit;
       }
     }
-    // Front-only or constant-SV slide-only (no back pulse): ascending duration ({1024},{512},...{8})
-    if (hasLeadTick && !hasBack) {
+    // Front-only or slide-only lead pulse (no back pulse): ascending duration ({64},{32},...{8})
+    if (leadTicks > 0 && backTicks === 0) {
       midDivs.reverse();
     }
   }
 
+  let curT = slot.startTime;
   let bodyPlaced = false;
   let slideOffPending = hasSlideNoFunc;
-  if (hasLeadTick) {
-    let svTag = '';
-    if (hasFront) {
-      const svStr = recordSv(frontJump / Math.max(1e-9, vEff * pulseDt));
-      svTag = buildSvTag(targets, svStr);
-      state.svIsZero = false;
-      state.pulseCount++;
-    } else if (!state.svIsZero) {
-      svTag = svZeroTag;
-      state.svIsZero = true;
+  const slidePair = hasSlidePairFunc ? makeSlidePairPresets(pulseDt, pulseDurStr) : null;
+
+  if (leadTicks > 0) {
+    const frontPresets: AqPresetSubslotSv[] = hasFront
+      ? makeJumpPresets(frontJump, pulseDt, pulseDurStr)
+      : Array.from({ length: leadTicks }, () => baseConstPreset);
+    if (hasFront) state.pulseCount++;
+    for (let k = 0; k < leadTicks; k++) {
+      const nextT = curT + pulseDt;
+      const slideP: AqPresetSubslotSv | null = slidePair
+        ? slidePair[k]
+        : hasSlideNoFunc && k === 0
+        ? slideConstOnPreset
+        : hasSlideNoFunc && k === 1 && slideOffPending
+        ? ((slideOffPending = false), slideConstOffPreset)
+        : !bodyPlaced
+        ? singleSlideFuncPreset
+        : null;
+      const head = `${bodyPlaced ? '' : inlineBpmPrefix}${emitDivPrefix(pulseDiv)}${buildSubslotSvTags(
+        frontPresets[k],
+        curT,
+        nextT,
+        pulseDurStr,
+        slideP
+      )}`;
+      items.push(`${head}${bodyPlaced ? '' : slot.bodyContent},`);
+      bodyPlaced = true;
+      curT = nextT;
     }
-    const slideOn = hasSlideNoFunc ? '<SV*slide=1>' : leadSlideTag;
-    const head = `${inlineBpmPrefix}${emitDivPrefix(pulseDiv)}${svTag}${slideOn}`;
-    items.push(`${head}${slot.bodyContent},`);
-    bodyPlaced = true;
   }
 
   for (let m = 0; m < midDivs.length; m++) {
     const d = midDivs[m];
-    const slideTag = slideOffPending
-      ? '<SV*slide=0>'
-      : !bodyPlaced
-      ? leadSlideTag
-      : '';
-    slideOffPending = false;
-    const head = `${bodyPlaced ? '' : inlineBpmPrefix}${emitDivPrefix(d)}${state.svIsZero ? '' : svZeroTag}${slideTag}`;
+    const segDt = 240 / (slot.bpm * d);
+    const nextT = curT + segDt;
+    const slideP: AqPresetSubslotSv | null = slideOffPending
+      ? ((slideOffPending = false), slideConstOffPreset)
+      : !bodyPlaced && singleSlideFuncPreset
+      ? singleSlideFuncPreset
+      : getFixedFreezeSlidePreset(curT, nextT);
+    const head = `${bodyPlaced ? '' : inlineBpmPrefix}${emitDivPrefix(d)}${buildSubslotSvTags(
+      baseConstPreset,
+      curT,
+      nextT,
+      `${formatCleanNum(d)}:1`,
+      slideP
+    )}`;
     items.push(`${head}${bodyPlaced ? '' : slot.bodyContent},`);
     bodyPlaced = true;
-    state.svIsZero = true;
+    curT = nextT;
   }
 
-  if (hasBack) {
-    const svStr = recordSv(backJump / Math.max(1e-9, vEff * pulseDt));
-    const slideTag = slideOffPending
-      ? '<SV*slide=0>'
-      : !bodyPlaced
-      ? leadSlideTag
-      : '';
-    const head = `${bodyPlaced ? '' : inlineBpmPrefix}${emitDivPrefix(pulseDiv)}${buildSvTag(targets, svStr)}${slideTag}`;
-    items.push(`${head}${bodyPlaced ? '' : slot.bodyContent},`);
-    state.svIsZero = false;
+  if (backTicks > 0) {
+    const backPresets = makeJumpPresets(backJump, pulseDt, pulseDurStr);
+    const fixedBackSlidePresets = getFixedBackPulseSlidePresets(
+      curT,
+      curT + backTicks * pulseDt,
+      pulseDt,
+      pulseDurStr
+    );
     state.pulseCount++;
+    for (let k = 0; k < backTicks; k++) {
+      const nextT = curT + pulseDt;
+      const slideP: AqPresetSubslotSv | null = fixedBackSlidePresets
+        ? fixedBackSlidePresets[k]
+        : slideOffPending
+        ? ((slideOffPending = false), slideConstOffPreset)
+        : !bodyPlaced && singleSlideFuncPreset
+        ? singleSlideFuncPreset
+        : getFixedFreezeSlidePreset(curT, nextT);
+      const head = `${bodyPlaced ? '' : inlineBpmPrefix}${emitDivPrefix(pulseDiv)}${buildSubslotSvTags(
+        backPresets[k],
+        curT,
+        nextT,
+        pulseDurStr,
+        slideP
+      )}`;
+      items.push(`${head}${bodyPlaced ? '' : slot.bodyContent},`);
+      bodyPlaced = true;
+      curT = nextT;
+    }
   }
 
   return items;
@@ -1500,7 +2271,7 @@ export function convertChartToAqSv(
     const fallbackBpm = Math.max(1, Number(cfg.fallbackBpm) || 120);
     const fallbackDiv = Math.max(1, Math.round(Number(cfg.fallbackDiv) || 8));
     const precision = Math.max(0, Math.min(6, Math.round(cfg.precision)));
-    const sourceReport = analyzeAlphaOutput(cfg.sourceChart);
+    const sourceReport = getCachedAqSourceReport(cfg.sourceChart);
     if (sourceReport.hasErrors) {
       const firstErr = sourceReport.issues.find((it) => it.severity === 'error')?.message;
       return {
@@ -1526,10 +2297,12 @@ export function convertChartToAqSv(
 
     let runningBpm = fallbackBpm;
     let runningDiv = fallbackDiv;
+    let runningMainSvEvents: SourceSvEvent[] = [];
     const outBlocks: string[] = [];
     let totalSamples = 0;
     let firstBpm: number | null = null;
     let firstDiv: number | null = null;
+    let anySourceSvMultiplied = false;
 
     for (const seg of streamSegments) {
       if (seg.kind === 'literal') {
@@ -1537,10 +2310,14 @@ export function convertChartToAqSv(
         continue;
       }
       if (!seg.text.trim()) continue;
-      const subRes = convertSingleStreamToAqSv(
+      const isOverlay = seg.kind !== 'main';
+      const subOut = convertSingleStreamToAqSvInternal(
         { ...cfg, sourceChart: seg.text, fallbackBpm: runningBpm, fallbackDiv: runningDiv },
-        baseRingSpeed
+        baseRingSpeed,
+        isOverlay ? [] : runningMainSvEvents,
+        isOverlay
       );
+      const subRes = subOut.result;
       if (!subRes.ok) {
         if (seg.kind === 'main') {
           const next = trackLastBpmDiv(seg.text, runningBpm, runningDiv);
@@ -1557,6 +2334,7 @@ export function convertChartToAqSv(
         continue;
       }
       totalSamples += subRes.sampleCount;
+      if (subOut.usedSourceSv) anySourceSvMultiplied = true;
       if (firstBpm === null && subRes.hoistedBpm !== null) firstBpm = subRes.hoistedBpm;
       if (firstDiv === null && subRes.hoistedDiv !== null) firstDiv = subRes.hoistedDiv;
 
@@ -1564,6 +2342,7 @@ export function convertChartToAqSv(
         const next = trackLastBpmDiv(seg.text, runningBpm, runningDiv);
         runningBpm = next.bpm;
         runningDiv = next.div;
+        runningMainSvEvents = subOut.endingSvSnapshot;
         outBlocks.push(subRes.outputText);
       } else {
         const streamMaxChars = cfg.wrapMaxCharsPerLine > 0 ? cfg.wrapMaxCharsPerLine : 0;
@@ -1573,6 +2352,29 @@ export function convertChartToAqSv(
 
     const outputText = outBlocks.join('\n');
     const alphaOutputReport = analyzeAlphaOutput(outputText);
+    const multiValidations: Array<{ label: string; passed: boolean }> = [
+      { label: `音符流分段: ${streamSegments.length} 段`, passed: true },
+      {
+        label: `最大分音 ≤{${Math.max(8, Math.min(8192, Math.round(Number(cfg.maxDiv) || 512)))}}`,
+        passed: true,
+      },
+      {
+        label: `间距 ${formatCleanNum(Math.max(0.05, Math.min(8, Number(cfg.noteSpacing) || 0.9)))}`,
+        passed: true,
+      },
+    ];
+    if (cfg.useSvFuncTransition) {
+      multiValidations.push({
+        label: `SV函数过渡 (${cfg.svFuncRiseEase}/${cfg.svFuncFallEase})`,
+        passed: true,
+      });
+    }
+    if (anySourceSvMultiplied) {
+      multiValidations.push({
+        label: cfg.sourceSvCombineMode === 'add' ? '已加法叠加原谱 SV' : '已乘法叠加原谱 SV',
+        passed: true,
+      });
+    }
     return {
       ok: true,
       allValid: true,
@@ -1583,11 +2385,7 @@ export function convertChartToAqSv(
       sampleCount: totalSamples,
       precision,
       charCount: outputText.length,
-      validations: [
-        { label: `音符流分段: ${streamSegments.length} 段`, passed: true },
-        { label: `最大分音 ≤{${Math.max(8, Math.min(8192, Math.round(Number(cfg.maxDiv) || 512)))}}`, passed: true },
-        { label: `间距 ${formatCleanNum(Math.max(0.05, Math.min(8, Number(cfg.noteSpacing) || 0.9)))}`, passed: true },
-      ],
+      validations: multiValidations,
       hasOutOfBounds: false,
       oobSpans: [],
       alphaTemplateReport: sourceReport,
@@ -1597,77 +2395,186 @@ export function convertChartToAqSv(
     };
   }
 
-  return convertSingleStreamToAqSv(cfg, baseRingSpeed);
+  return convertSingleStreamToAqSvInternal(cfg, baseRingSpeed, [], false).result;
 }
 
-function convertSingleStreamToAqSv(
+function rewriteLastAqSvTagForRestore(
+  tag: string,
+  targets: QuickNoteTarget[],
+  sourceSvTimeline: SourceSvTimeline,
+  endTimeSec: number,
+  precision: number,
+  useSvFuncTransition: boolean
+): string {
+  const getRestoreValStr = (tg: string): string => {
+    const mult = sourceSvTimeline.hasAnySv
+      ? evaluateSourceSvScalar(sourceSvTimeline, tg, endTimeSec)
+      : 1;
+    return formatCleanNum(Number(formatNumericValue(mult, precision)));
+  };
+
+  if (!useSvFuncTransition) {
+    if (targets.length === 0) {
+      return `<SV*${getRestoreValStr('')}>`;
+    }
+    return `<SV*${targets.map((tg) => `${tg}=${getRestoreValStr(tg)}`).join(',')}>`;
+  }
+
+  // In SV function transition mode, smoothly land the final falling transition onto restoreVal
+  const rewriteExpr = (expr: string, restoreStr: string): string => {
+    const trimmed = expr.trim();
+    if (trimmed.startsWith('(') && trimmed.endsWith(')')) {
+      const inner = trimmed.slice(1, -1);
+      const parts = inner.split(',');
+      if (parts.length >= 4) {
+        if (Math.abs(Number(parts[0]) - Number(restoreStr)) < 1e-6) {
+          return restoreStr;
+        }
+        parts[1] = restoreStr;
+        return `(${parts.join(',')})`;
+      }
+    }
+    return restoreStr;
+  };
+
+  const inner = tag.slice(1, -1);
+  const starIdx = inner.indexOf('*');
+  if (starIdx <= 0) return buildSvTag(targets, getRestoreValStr(''));
+  const body = inner.slice(starIdx + 1).trim();
+
+  // Split top-level entries
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < body.length; i++) {
+    const c = body[i];
+    if (c === '(') depth++;
+    else if (c === ')' && depth > 0) depth--;
+    else if (c === ',' && depth === 0) {
+      parts.push(body.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  parts.push(body.slice(start).trim());
+
+  const rewritten = parts.map((p) => {
+    const eq = p.indexOf('=');
+    if (eq > 0 && !p.startsWith('(')) {
+      const tg = p.slice(0, eq).trim().toLowerCase();
+      const val = p.slice(eq + 1).trim();
+      return `${tg}=${rewriteExpr(val, getRestoreValStr(tg))}`;
+    }
+    return rewriteExpr(p, getRestoreValStr(''));
+  });
+  return `<SV*${rewritten.join(',')}>`;
+}
+
+function convertSingleStreamToAqSvInternal(
   cfg: AqConvertConfig,
-  baseRingSpeed = 7.5
-): GenerationResult {
+  baseRingSpeed = 7.5,
+  initialSvEvents: ReadonlyArray<SourceSvEvent> = [],
+  isOverlayStream = false
+): {
+  result: GenerationResult;
+  endingSvSnapshot: SourceSvEvent[];
+  usedSourceSv: boolean;
+} {
   const fallbackBpm = Math.max(1, Number(cfg.fallbackBpm) || 120);
   const fallbackDiv = Math.max(1, Math.round(Number(cfg.fallbackDiv) || 8));
   const maxDiv = Math.max(8, Math.min(8192, Math.round(Number(cfg.maxDiv) || 512)));
   const noteSpacing = Math.max(0.05, Math.min(8, Number(cfg.noteSpacing) || 0.9));
   const precision = Math.max(0, Math.min(6, Math.round(cfg.precision)));
+  const globalBaseSv = Number.isFinite(cfg.globalBaseSv) ? cfg.globalBaseSv : 0;
+  const useSvFuncTransition = Boolean(cfg.useSvFuncTransition);
+  const svFuncRiseEase = (cfg.svFuncRiseEase || 'linear').trim().toLowerCase();
+  const svFuncFallEase = (cfg.svFuncFallEase || 'linear').trim().toLowerCase();
   const vEff = toViewNoteSpeed(baseRingSpeed);
 
-  const distRatio =
-    cfg.nearestDistMode === 'zero'
-      ? 0
-      : cfg.nearestDistMode === 'custom'
-      ? Number.isFinite(cfg.nearestDistRatio)
-        ? cfg.nearestDistRatio
-        : 1
-      : 1;
+  const isFixedMode = Boolean(cfg.fixedIntervalEnabled);
+  const fixedIntervalParsed = isFixedMode
+    ? parseAqFixedIntervalExpr(cfg.fixedIntervalExpr)
+    : null;
+  const effectiveTargets: QuickNoteTarget[] = isFixedMode ? [] : cfg.targets;
 
-  const makeErr = (msg: string): GenerationResult => ({
-    ok: false,
-    allValid: false,
-    errorMessage: msg,
-    formulaErrors: {},
-    outputText: '',
-    renderedChunks: [],
-    samples: [],
-    sampleCount: 0,
-    precision,
-    charCount: 0,
-    validations: [],
-    hasOutOfBounds: false,
-    oobSpans: [],
-    alphaTemplateReport: null,
-    alphaOutputReport: null,
-    hoistedBpm: fallbackBpm,
-    hoistedDiv: fallbackDiv,
+  const distRatio = isFixedMode
+    ? 1
+    : cfg.nearestDistMode === 'zero'
+    ? 0
+    : cfg.nearestDistMode === 'custom'
+    ? Number.isFinite(cfg.nearestDistRatio)
+      ? cfg.nearestDistRatio
+      : 1
+    : 1;
+
+  const makeErr = (msg: string): {
+    result: GenerationResult;
+    endingSvSnapshot: SourceSvEvent[];
+    usedSourceSv: boolean;
+  } => ({
+    result: {
+      ok: false,
+      allValid: false,
+      errorMessage: msg,
+      formulaErrors: {},
+      outputText: '',
+      renderedChunks: [],
+      samples: [],
+      sampleCount: 0,
+      precision,
+      charCount: 0,
+      validations: [],
+      hasOutOfBounds: false,
+      oobSpans: [],
+      alphaTemplateReport: null,
+      alphaOutputReport: null,
+      hoistedBpm: fallbackBpm,
+      hoistedDiv: fallbackDiv,
+    },
+    endingSvSnapshot: [...initialSvEvents],
+    usedSourceSv: false,
   });
 
   if (!cfg.sourceChart.trim()) {
     return makeErr('请输入需要转换的谱面段落（例如 {8}1,2,3,4,）');
   }
 
-  const sourceReport = analyzeAlphaOutput(cfg.sourceChart);
-  if (sourceReport.hasErrors) {
-    const firstErr = sourceReport.issues.find((it) => it.severity === 'error')?.message;
-    return {
-      ...makeErr(firstErr ? `待转换谱面存在语法错误：${firstErr}` : '待转换谱面存在语法错误'),
-      alphaTemplateReport: sourceReport,
-    };
+  if (isFixedMode && !fixedIntervalParsed) {
+    return makeErr('请输入有效的固定间隔时长（例如 8:1、4:1 或秒数 0.5）');
   }
 
-  const { slots, firstExplicitBpm, firstExplicitDiv } = parseSourceSlotsForAq(
+  const sourceReport = getCachedAqSourceReport(cfg.sourceChart);
+  if (sourceReport.hasErrors) {
+    const firstErr = sourceReport.issues.find((it) => it.severity === 'error')?.message;
+    const err = makeErr(
+      firstErr ? `待转换谱面存在语法错误：${firstErr}` : '待转换谱面存在语法错误'
+    );
+    err.result.alphaTemplateReport = sourceReport;
+    return err;
+  }
+
+  const { slots, firstExplicitBpm, firstExplicitDiv, sourceSvTimeline } = parseSourceSlotsForAq(
     cfg.sourceChart,
     fallbackBpm,
     fallbackDiv,
-    cfg.targets.length === 0
+    effectiveTargets,
+    initialSvEvents
   );
 
   if (slots.length === 0) {
     return makeErr('未识别到带逗号 `,` 的有效谱面拍位，请确认输入段落以逗号分隔');
   }
 
-  const { workSlots, hasTrailingEndEvent, usedApproxTail } = buildAqWorkSlots(slots, cfg, maxDiv);
+  const {
+    workSlots,
+    hasTrailingEndEvent,
+    usedApproxTail,
+    activeSlideWindows,
+    skippedShortSlides,
+  } = buildAqWorkSlots(slots, cfg, maxDiv, fixedIntervalParsed);
   const noteCount = workSlots.filter((s) => s.hasNote).length;
+  const chartEndTime = workSlots.length > 0 ? workSlots[workSlots.length - 1].endTime : 0;
 
-  // Locate all SV event slot indices (real notes + deduplicated Hold tail / Hold beat events)
+  // Locate all SV event slot indices (real notes/group heads + Hold tail / Slide start, OR fixed-interval boundaries)
   const eventIndices: number[] = [];
   for (let i = 0; i < workSlots.length; i++) {
     if (workSlots[i].hasSvEvent) eventIndices.push(i);
@@ -1675,8 +2582,7 @@ function convertSingleStreamToAqSv(
   const lastEventSlotIdx = eventIndices.length > 0 ? eventIndices[eventIndices.length - 1] : -1;
   const includeFinalSlotPulse =
     eventIndices.length > 0 &&
-    (hasTrailingEndEvent ||
-      (lastEventSlotIdx === workSlots.length - 1 && workSlots[lastEventSlotIdx].hasNote));
+    (hasTrailingEndEvent || workSlots[workSlots.length - 1].hasNote);
 
   // Build ordered event intervals [startIdx, endIdx) for spacing & front/back jump allocation
   interface EventInterval {
@@ -1686,7 +2592,26 @@ function convertSingleStreamToAqSv(
     isLeadingRest: boolean;
   }
   const intervals: EventInterval[] = [];
-  if (eventIndices.length > 0) {
+  if (isFixedMode) {
+    const fixedBoundaries: number[] = [];
+    for (const idx of eventIndices) {
+      if (idx > 0) fixedBoundaries.push(idx);
+    }
+    if (hasTrailingEndEvent) fixedBoundaries.push(workSlots.length);
+    let prevIdx = 0;
+    for (const endIdx of fixedBoundaries) {
+      if (endIdx > prevIdx) {
+        const endTime = endIdx < workSlots.length ? workSlots[endIdx].startTime : chartEndTime;
+        intervals.push({
+          startIdx: prevIdx,
+          endIdx,
+          gapSec: Math.max(1e-6, endTime - workSlots[prevIdx].startTime),
+          isLeadingRest: false,
+        });
+        prevIdx = endIdx;
+      }
+    }
+  } else if (eventIndices.length > 0) {
     if (eventIndices[0] > 0) {
       intervals.push({
         startIdx: 0,
@@ -1729,45 +2654,61 @@ function convertSingleStreamToAqSv(
   // Assign per-slot frontJump (at slot start) and backJump (at slot end)
   const frontJumpBySlot = new Float64Array(workSlots.length);
   const backJumpBySlot = new Float64Array(workSlots.length);
+  const fixedIntervalMetaBySlot: Array<{ prevPulseTime: number; intervalGapSec: number } | null> =
+    new Array(workSlots.length).fill(null);
+
   for (const iv of intervals) {
     const jumpRadius =
       cfg.spacingMode === 'proportional'
         ? noteSpacing * (iv.gapSec / Math.max(1e-6, refGapSec))
         : noteSpacing;
     if (iv.isLeadingRest) {
-      // No preceding hit before the first event: only place trailing jump before first note
       backJumpBySlot[iv.endIdx - 1] += distRatio * jumpRadius;
     } else {
       frontJumpBySlot[iv.startIdx] += (1 - distRatio) * jumpRadius;
       backJumpBySlot[iv.endIdx - 1] += distRatio * jumpRadius;
     }
+    if (isFixedMode) {
+      const prevPulseTime = workSlots[iv.startIdx].startTime;
+      for (let sIdx = iv.startIdx; sIdx < iv.endIdx; sIdx++) {
+        fixedIntervalMetaBySlot[sIdx] = { prevPulseTime, intervalGapSec: iv.gapSec };
+      }
+    }
   }
 
-  const svZeroTag = buildSvTag(cfg.targets, '0');
   const slideFuncDurStr = maxDiv % 2 === 0 ? `${maxDiv / 2}:1` : `${maxDiv}:2`;
-  const slideFuncTag = `<SV*slide=(1,0,${slideFuncDurStr},linear)>`;
   const slotGroups: Array<{
     leadingBpmLine: string | null;
     breakBefore: boolean;
     items: string[];
   }> = [];
 
-  const emitState = {
-    svIsZero: false,
-    lastEmittedDiv: null as number | null,
-    lastEmittedFixed: null as number | null,
+  const emitState: AqEmitState = {
+    svIsBase: false,
+    fixedSlideModeState: 'unset',
+    lastEmittedDiv: null,
+    lastEmittedFixed: null,
     maxUsedPulseDiv: 0,
     maxSvVal: -Infinity,
     minSvVal: Infinity,
     pulseCount: 0,
     exceededMaxDivWarning: false,
+    channelState: new Map(),
   };
+
+  // Sort activeSlideWindows once by tLaunch so per-slot overlap lookup is O(1) amortized
+  const sortedSlideWindows =
+    isFixedMode && cfg.fixedIntervalApplyToSlide && activeSlideWindows.length > 0
+      ? [...activeSlideWindows].sort((a, b) => a.tLaunch - b.tLaunch)
+      : [];
+  const activeWinQueue: FixedSlideWindow[] = [];
+  let slideWinCursor = 0;
 
   for (let i = 0; i < workSlots.length; i++) {
     const slot = workSlots[i];
     let leadingBpmLine: string | null = null;
     let inlineBpmPrefix = '';
-    if (slot.bpmPrefix.length > 0) {
+    if (!isOverlayStream && slot.bpmPrefix.length > 0) {
       if (i === 0) {
         leadingBpmLine = slot.bpmPrefix.join('');
       } else {
@@ -1775,6 +2716,35 @@ function convertSingleStreamToAqSv(
       }
     }
     const breakBefore = i > 0 && (cfg.wrapPerNote ? slot.hasNote : slot.hadNewlineBefore);
+    const meta = fixedIntervalMetaBySlot[i];
+    let fixedSlideCtx: {
+      windows: FixedSlideWindow[];
+      prevPulseTime: number;
+      intervalGapSec: number;
+    } | null = null;
+    if (sortedSlideWindows.length > 0) {
+      while (
+        slideWinCursor < sortedSlideWindows.length &&
+        sortedSlideWindows[slideWinCursor].tLaunch <= slot.endTime + 1e-5
+      ) {
+        activeWinQueue.push(sortedSlideWindows[slideWinCursor++]);
+      }
+      // Evict windows that ended strictly before this slot starts
+      let writeIdx = 0;
+      for (let q = 0; q < activeWinQueue.length; q++) {
+        if (activeWinQueue[q].tEnd >= slot.startTime - 1e-5) {
+          activeWinQueue[writeIdx++] = activeWinQueue[q];
+        }
+      }
+      activeWinQueue.length = writeIdx;
+      if (activeWinQueue.length > 0 || emitState.fixedSlideModeState === 'base' || emitState.fixedSlideModeState === 'pulsed') {
+        fixedSlideCtx = {
+          windows: activeWinQueue,
+          prevPulseTime: meta ? meta.prevPulseTime : slot.startTime,
+          intervalGapSec: meta ? meta.intervalGapSec : slot.slotDurationSec,
+        };
+      }
+    }
 
     const items = emitAqWorkSlotItems({
       slot,
@@ -1784,21 +2754,27 @@ function convertSingleStreamToAqSv(
       maxDiv,
       vEff,
       precision,
-      targets: cfg.targets,
-      svZeroTag,
-      slideAdvanceNoFunc: cfg.slideAdvanceNoFunc,
-      slideFuncTag,
+      globalBaseSv,
+      useSvFuncTransition,
+      svFuncRiseEase,
+      svFuncFallEase,
+      targets: effectiveTargets,
+      slideAdvanceNoFunc: isFixedMode ? false : cfg.slideAdvanceNoFunc,
+      slideFuncDurStr,
+      fixedSlideCtx,
+      sourceSvTimeline,
+      sourceSvCombineMode: cfg.sourceSvCombineMode === 'add' ? 'add' : 'multiply',
       state: emitState,
     });
 
     slotGroups.push({ leadingBpmLine, breakBefore, items });
   }
 
-  // Replace the final global/target <SV*...> tag with <SV*1> when restoreSvAtEnd is enabled
-  // (skip slide-only `<SV*slide=...>` tags emitted by slide per-measure advance)
+  // Restore final SV (1 × sourceSv_end) when restoreSvAtEnd is enabled
   if (cfg.restoreSvAtEnd) {
-    const restoreTag = buildSvTag(cfg.targets, '1');
-    const skipSlideOnly = cfg.slideAdvanceBeatsPerMeasure > 0 || cfg.slideAdvanceOnOtherNotes;
+    const skipSlideOnly =
+      (isFixedMode && cfg.fixedIntervalApplyToSlide) ||
+      (!isFixedMode && (cfg.slideAdvanceBeatsPerMeasure > 0 || cfg.slideAdvanceOnOtherNotes));
     outer: for (let g = slotGroups.length - 1; g >= 0; g--) {
       const arr = slotGroups[g].items;
       for (let k = arr.length - 1; k >= 0; k--) {
@@ -1810,11 +2786,43 @@ function convertSingleStreamToAqSv(
           if (closeIdx !== -1) {
             const tag = arr[k].slice(idx, closeIdx + 1);
             if (!(skipSlideOnly && tag.startsWith('<SV*slide='))) {
-              arr[k] = arr[k].slice(0, idx) + restoreTag + arr[k].slice(closeIdx + 1);
+              const replacement = rewriteLastAqSvTagForRestore(
+                tag,
+                effectiveTargets,
+                sourceSvTimeline,
+                chartEndTime,
+                precision,
+                useSvFuncTransition
+              );
+              arr[k] = arr[k].slice(0, idx) + replacement + arr[k].slice(closeIdx + 1);
               break outer;
             }
           }
           searchFrom = idx;
+        }
+      }
+    }
+    // In fixed-interval + slide mode, also ensure the last slide SV tag lands cleanly on 1×sourceSv
+    if (isFixedMode && cfg.fixedIntervalApplyToSlide && emitState.fixedSlideModeState !== 'unset' && emitState.fixedSlideModeState !== 'normal') {
+      slideRestore: for (let g = slotGroups.length - 1; g >= 0; g--) {
+        const arr = slotGroups[g].items;
+        for (let k = arr.length - 1; k >= 0; k--) {
+          const idx = arr[k].lastIndexOf('<SV*slide=');
+          if (idx === -1) continue;
+          const closeIdx = arr[k].indexOf('>', idx);
+          if (closeIdx !== -1) {
+            const tag = arr[k].slice(idx, closeIdx + 1);
+            const replacement = rewriteLastAqSvTagForRestore(
+              tag,
+              ['slide'],
+              sourceSvTimeline,
+              chartEndTime,
+              precision,
+              useSvFuncTransition
+            );
+            arr[k] = arr[k].slice(0, idx) + replacement + arr[k].slice(closeIdx + 1);
+            break slideRestore;
+          }
         }
       }
     }
@@ -1884,11 +2892,13 @@ function convertSingleStreamToAqSv(
     alphaOutputReport.issues.unshift({
       severity: 'warning',
       code: 'syntax',
-      message: `部分 Hold 时长或星星启动拍无法在最大分音 (${maxDiv}) 内整除，已向下近似至对应时刻前最近拍位以保持音符时机准确`,
+      message: isFixedMode
+        ? `固定间隔无法在最大分音 (${maxDiv}) 内整除，已向下近似至最近拍位以保持音符时机准确`
+        : `部分 Hold 时长或星星启动拍无法在最大分音 (${maxDiv}) 内整除，已向下近似至对应时刻前最近拍位以保持音符时机准确`,
     });
     alphaOutputReport.hasWarnings = true;
   }
-  if (noteCount === 0) {
+  if (noteCount === 0 && !isFixedMode) {
     alphaOutputReport.issues.unshift({
       severity: 'warning',
       code: 'syntax',
@@ -1901,29 +2911,72 @@ function convertSingleStreamToAqSv(
     emitState.pulseCount === 0 || !Number.isFinite(emitState.maxSvVal)
       ? '无脉冲'
       : Math.abs(emitState.maxSvVal - emitState.minSvVal) < 1e-3
-      ? `SV ${formatNumericValue(emitState.maxSvVal, precision)}`
-      : `SV ${formatNumericValue(emitState.minSvVal, precision)}~${formatNumericValue(emitState.maxSvVal, precision)}`;
+      ? `${useSvFuncTransition ? '峰值' : ''}SV ${formatNumericValue(emitState.maxSvVal, precision)}`
+      : `${useSvFuncTransition ? '峰值' : ''}SV ${formatNumericValue(emitState.minSvVal, precision)}~${formatNumericValue(emitState.maxSvVal, precision)}`;
+
+  const validations: Array<{ label: string; passed: boolean }> = [
+    { label: `音符: ${noteCount} 个 · 脉冲: ${emitState.pulseCount} 次`, passed: true },
+    { label: `瞬移: ${svLabel} (≤{${emitState.maxUsedPulseDiv || maxDiv}})`, passed: true },
+    { label: `间距 ${formatCleanNum(noteSpacing)}`, passed: true },
+  ];
+  if (isFixedMode) {
+    validations.push({
+      label: `固定间隔 ${cfg.fixedIntervalExpr.trim()}${
+        cfg.fixedIntervalApplyToSlide
+          ? activeSlideWindows.length > 0
+            ? ` · Slide同步(${activeSlideWindows.length}条)`
+            : skippedShortSlides > 0
+            ? ` · 短Slide已自动跳过(${skippedShortSlides}条)`
+            : ' · 含Slide'
+          : ''
+      }`,
+      passed: true,
+    });
+  } else if (cfg.noteGroupSize > 1) {
+    validations.push({
+      label: `分组: 每 ${Math.round(cfg.noteGroupSize)} ${cfg.noteGroupIncludeEmptySlots ? '槽' : '音符'}`,
+      passed: true,
+    });
+  }
+  if (useSvFuncTransition) {
+    validations.push({
+      label: `SV函数 (${svFuncRiseEase}→${svFuncFallEase})`,
+      passed: true,
+    });
+  }
+  if (Math.abs(globalBaseSv) > 1e-6) {
+    validations.push({
+      label: `全局SV ${globalBaseSv > 0 ? '+' : ''}${formatCleanNum(globalBaseSv)}`,
+      passed: true,
+    });
+  }
+  if (sourceSvTimeline.hasAnySv) {
+    validations.push({
+      label: cfg.sourceSvCombineMode === 'add' ? '已加法叠加原谱 SV' : '已乘法叠加原谱 SV',
+      passed: true,
+    });
+  }
 
   return {
-    ok: true,
-    allValid: true,
-    formulaErrors: {},
-    outputText,
-    renderedChunks: outChunks,
-    samples: [],
-    sampleCount: workSlots.length,
-    precision,
-    charCount: outputText.length,
-    validations: [
-      { label: `音符: ${noteCount} 个 · 脉冲: ${emitState.pulseCount} 次`, passed: true },
-      { label: `瞬移: ${svLabel} (≤{${emitState.maxUsedPulseDiv || maxDiv}})`, passed: true },
-      { label: `间距 ${formatCleanNum(noteSpacing)}`, passed: true },
-    ],
-    hasOutOfBounds: false,
-    oobSpans: [],
-    alphaTemplateReport: sourceReport,
-    alphaOutputReport,
-    hoistedBpm: firstExplicitBpm ?? fallbackBpm,
-    hoistedDiv: firstExplicitDiv ?? fallbackDiv,
+    result: {
+      ok: true,
+      allValid: true,
+      formulaErrors: {},
+      outputText,
+      renderedChunks: outChunks,
+      samples: [],
+      sampleCount: workSlots.length,
+      precision,
+      charCount: outputText.length,
+      validations,
+      hasOutOfBounds: false,
+      oobSpans: [],
+      alphaTemplateReport: sourceReport,
+      alphaOutputReport,
+      hoistedBpm: firstExplicitBpm ?? fallbackBpm,
+      hoistedDiv: firstExplicitDiv ?? fallbackDiv,
+    },
+    endingSvSnapshot: snapshotSourceSvAtTime(sourceSvTimeline, chartEndTime),
+    usedSourceSv: sourceSvTimeline.hasAnySv,
   };
 }

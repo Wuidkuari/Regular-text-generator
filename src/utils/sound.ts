@@ -8,6 +8,7 @@
  */
 
 const STORAGE_KEY = 'rtg_sound_enabled';
+const VOLUME_STORAGE_KEY = 'rtg:sound-volume';
 
 let audioCtx: AudioContext | null = null;
 let soundEnabled = (() => {
@@ -19,8 +20,19 @@ let soundEnabled = (() => {
   }
 })();
 
+let soundVolume = (() => {
+  try {
+    const raw = localStorage.getItem(VOLUME_STORAGE_KEY);
+    if (raw === null) return 1;
+    const v = Number(raw);
+    return Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 1;
+  } catch {
+    return 1;
+  }
+})();
+
 function getContext(): AudioContext | null {
-  if (!soundEnabled) return null;
+  if (!soundEnabled || soundVolume <= 0.001) return null;
   if (typeof window === 'undefined') return null;
   const Ctor =
     window.AudioContext ||
@@ -41,8 +53,18 @@ function getContext(): AudioContext | null {
   return audioCtx;
 }
 
+const soundListeners = new Set<(enabled: boolean) => void>();
+const volumeListeners = new Set<(volume: number) => void>();
+
 export function isSoundEnabled(): boolean {
   return soundEnabled;
+}
+
+export function subscribeSoundEnabled(listener: (enabled: boolean) => void): () => void {
+  soundListeners.add(listener);
+  return () => {
+    soundListeners.delete(listener);
+  };
 }
 
 export function setSoundEnabled(next: boolean): void {
@@ -51,6 +73,33 @@ export function setSoundEnabled(next: boolean): void {
     localStorage.setItem(STORAGE_KEY, next ? '1' : '0');
   } catch {
     // Ignore storage quota / privacy restrictions
+  }
+  for (const fn of soundListeners) {
+    fn(next);
+  }
+}
+
+export function getSoundVolume(): number {
+  return soundVolume;
+}
+
+export function subscribeSoundVolume(listener: (volume: number) => void): () => void {
+  volumeListeners.add(listener);
+  return () => {
+    volumeListeners.delete(listener);
+  };
+}
+
+export function setSoundVolume(next: number): void {
+  const clamped = Number.isFinite(next) ? Math.max(0, Math.min(1, next)) : 1;
+  soundVolume = clamped;
+  try {
+    localStorage.setItem(VOLUME_STORAGE_KEY, String(Math.round(clamped * 100) / 100));
+  } catch {
+    // Ignore storage quota / privacy restrictions
+  }
+  for (const fn of volumeListeners) {
+    fn(clamped);
   }
 }
 
@@ -78,8 +127,9 @@ function playTone(
     );
   }
 
+  const scaledGain = Math.max(0.0002, opts.gain * soundVolume);
   amp.gain.setValueAtTime(0.0001, now);
-  amp.gain.linearRampToValueAtTime(opts.gain, now + Math.min(0.008, opts.duration * 0.22));
+  amp.gain.linearRampToValueAtTime(scaledGain, now + Math.min(0.008, opts.duration * 0.22));
   amp.gain.exponentialRampToValueAtTime(0.0001, now + opts.duration);
 
   osc.connect(amp);

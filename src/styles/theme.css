@@ -374,9 +374,10 @@ body::before {
 
 .field-label-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 5px 8px;
 }
 
 .field-label {
@@ -386,6 +387,7 @@ body::before {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  min-width: 0;
 }
 
 .dark-input,
@@ -703,6 +705,9 @@ body::before {
 /* Y Mode Compact Segment (独立曲线 / 函数 f(x)) */
 .mini-segment {
   display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  max-width: 100%;
   gap: 3px;
   padding: 2px;
   border-radius: 7px;
@@ -710,7 +715,15 @@ body::before {
   border: 1px solid rgba(148, 163, 184, 0.14);
 }
 
+.field-label-row > .mini-segment {
+  margin-left: auto;
+}
+
 .mini-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
   height: 22px;
   padding: 0 8px;
   border: none;
@@ -720,6 +733,8 @@ body::before {
   font-family: var(--font-sans);
   font-size: 11px;
   font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
   cursor: pointer;
   transition: all 0.15s ease;
 }
@@ -4913,6 +4928,10 @@ body::before {
   display: inline-flex;
   align-items: center;
   gap: 7px;
+}
+
+.sv-combine-mode-row {
+  margin-top: 6px;
 }
 
 .quick-params-grid {

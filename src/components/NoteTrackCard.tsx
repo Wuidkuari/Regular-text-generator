@@ -51,13 +51,13 @@ function formatRadius(v: number): string {
 }
 
 function getDefaultNoteColor(note: ParsedMonitorNote): string {
-  if (note.isMine) return '#94a3b8';
-  if (note.isBreak) return '#fb923c';
-  if (note.isEach) return '#facc15';
-  if (note.kind === 'star' || note.kind === 'slide') return '#38e8ff';
-  if (note.kind === 'touch' || note.kind === 'touchhold') return '#38bdf8';
-  if (note.kind === 'blockarea') return '#a78bfa';
-  return '#f472b6';
+  if (note.isMine) return 'var(--note-mine, #94a3b8)';
+  if (note.isBreak) return 'var(--note-break, #fb923c)';
+  if (note.isEach) return 'var(--note-each, #facc15)';
+  if (note.kind === 'star' || note.kind === 'slide') return 'var(--note-star, #38e8ff)';
+  if (note.kind === 'touch' || note.kind === 'touchhold') return 'var(--note-touch, #38bdf8)';
+  if (note.kind === 'blockarea') return 'var(--note-block, #a78bfa)';
+  return 'var(--note-tap, #f472b6)';
 }
 
 function buildStarPoints(cx: number, cy: number, outerR: number, innerR: number): string {
@@ -849,9 +849,9 @@ const NoteTrackCardInner: React.FC<NoteTrackCardProps> = ({
               <stop offset="100%" stopColor="var(--track-lane-stop-a, rgba(11, 17, 32, 0.74))" />
             </linearGradient>
             <linearGradient id="activeZoneGrad" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="rgba(52, 211, 153, 0.24)" />
-              <stop offset="48%" stopColor="rgba(56, 232, 255, 0.19)" />
-              <stop offset="100%" stopColor="rgba(244, 114, 182, 0.25)" />
+              <stop offset="0%" stopColor="var(--track-active-top, rgba(52, 211, 153, 0.24))" />
+              <stop offset="48%" stopColor="var(--track-active-mid, rgba(56, 232, 255, 0.19))" />
+              <stop offset="100%" stopColor="var(--track-active-bot, rgba(244, 114, 182, 0.25))" />
             </linearGradient>
             <linearGradient id="appearFadeGrad" x1="0" y1="0" x2="0" y2="1">
               <stop offset="0%" stopColor="rgba(129, 140, 248, 0.035)" />
@@ -1492,7 +1492,7 @@ const NoteTrackCardInner: React.FC<NoteTrackCardProps> = ({
                         <g transform={rotTransform}>
                           <polygon
                             points={outerPts}
-                            fill="rgba(11, 17, 32, 0.35)"
+                            fill="var(--note-core-dim, rgba(11, 17, 32, 0.35))"
                             stroke={noteColor}
                             strokeWidth="2.8"
                             strokeDasharray="3.8 3.6"
@@ -1501,7 +1501,7 @@ const NoteTrackCardInner: React.FC<NoteTrackCardProps> = ({
                           <polygon
                             points={innerPts}
                             fill="none"
-                            stroke="rgba(255, 255, 255, 0.65)"
+                            stroke="var(--note-inner-ring-dim, rgba(255, 255, 255, 0.65))"
                             strokeWidth="1.2"
                             strokeDasharray="3.2 3.2"
                             strokeLinejoin="round"
@@ -1517,7 +1517,7 @@ const NoteTrackCardInner: React.FC<NoteTrackCardProps> = ({
                         <g transform={rotTransform}>
                           <polygon
                             points={outerPts}
-                            fill="rgba(11, 17, 32, 0.86)"
+                            fill="var(--note-core-fill, rgba(11, 17, 32, 0.86))"
                             stroke={noteColor}
                             strokeWidth="3.2"
                             strokeDasharray={selectedNote.isFake ? '4 2.5' : undefined}
@@ -1526,7 +1526,7 @@ const NoteTrackCardInner: React.FC<NoteTrackCardProps> = ({
                           <polygon
                             points={innerPts}
                             fill="none"
-                            stroke="rgba(255, 255, 255, 0.88)"
+                            stroke="var(--note-inner-ring, rgba(255, 255, 255, 0.88))"
                             strokeWidth="1.35"
                             strokeLinejoin="round"
                           />
@@ -1565,13 +1565,17 @@ const NoteTrackCardInner: React.FC<NoteTrackCardProps> = ({
                     <>
                       <polygon
                         points={buildStarPoints(0, 0, baseNoteR + 2.5, baseNoteR * 0.48)}
-                        fill={frame.isSpawned ? 'rgba(11, 17, 32, 0.85)' : 'rgba(11, 17, 32, 0.42)'}
+                        fill={
+                          frame.isSpawned
+                            ? 'var(--note-core-fill, rgba(11, 17, 32, 0.85))'
+                            : 'var(--note-core-dim, rgba(11, 17, 32, 0.42))'
+                        }
                         stroke={noteColor}
                         strokeWidth="2.4"
                         strokeDasharray={ringStrokeDash}
                         strokeLinejoin="round"
                       />
-                      <circle cx={0} cy={0} r="2.6" fill="#ffffff" opacity={noteFadeFactor} />
+                      <circle cx={0} cy={0} r="2.6" fill={noteColor} opacity={noteFadeFactor} />
                     </>
                   ) : selectedNote.isMine ? (
                     <>
@@ -1579,7 +1583,11 @@ const NoteTrackCardInner: React.FC<NoteTrackCardProps> = ({
                         cx={0}
                         cy={0}
                         r={baseNoteR}
-                        fill={frame.isSpawned ? 'rgba(15, 23, 42, 0.92)' : 'rgba(15, 23, 42, 0.45)'}
+                        fill={
+                          frame.isSpawned
+                            ? 'var(--note-core-fill, rgba(15, 23, 42, 0.92))'
+                            : 'var(--note-core-dim, rgba(15, 23, 42, 0.45))'
+                        }
                         stroke={noteColor}
                         strokeWidth="2.4"
                         strokeDasharray={preSpawnDash ?? '3 2'}
@@ -1593,7 +1601,11 @@ const NoteTrackCardInner: React.FC<NoteTrackCardProps> = ({
                         cx={0}
                         cy={0}
                         r={baseNoteR}
-                        fill={frame.isSpawned ? 'rgba(11, 17, 32, 0.88)' : 'rgba(11, 17, 32, 0.35)'}
+                        fill={
+                          frame.isSpawned
+                            ? 'var(--note-core-fill, rgba(11, 17, 32, 0.88))'
+                            : 'var(--note-core-dim, rgba(11, 17, 32, 0.35))'
+                        }
                         stroke={noteColor}
                         strokeWidth="3.2"
                         strokeDasharray={ringStrokeDash}
@@ -1603,7 +1615,7 @@ const NoteTrackCardInner: React.FC<NoteTrackCardProps> = ({
                         cy={0}
                         r={baseNoteR * 0.56}
                         fill="none"
-                        stroke="rgba(255, 255, 255, 0.85)"
+                        stroke="var(--note-inner-ring, rgba(255, 255, 255, 0.85))"
                         strokeWidth="1.4"
                         strokeDasharray={preSpawnDash}
                         opacity={frame.isSpawned ? 0.9 : 0.25 + 0.65 * frame.spawnScale}
@@ -1660,7 +1672,7 @@ const NoteTrackCardInner: React.FC<NoteTrackCardProps> = ({
                       <g key={deg} transform={`rotate(${deg}) translate(0, ${-offset.toFixed(2)})`}>
                         <polygon
                           points="0,-9 7,3 -7,3"
-                          fill="rgba(11, 17, 32, 0.82)"
+                          fill="var(--note-core-fill, rgba(11, 17, 32, 0.82))"
                           stroke={noteColor}
                           strokeWidth="2.2"
                           strokeDasharray={preSpawnDash}

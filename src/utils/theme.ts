@@ -42,7 +42,7 @@ export const APP_THEMES: ReadonlyArray<AppThemeMeta> = [
     name: '浅色模式',
     shortName: '默认·浅色',
     description: '清透明亮浅色配色，保持原有圆角与流光风格',
-    swatches: ['#eef3f9', '#ffffff', '#0284c7'],
+    swatches: ['#e8edf5', '#ffffff', '#0284c7'],
   },
   {
     id: 'alpha-dark',
@@ -52,7 +52,7 @@ export const APP_THEMES: ReadonlyArray<AppThemeMeta> = [
     name: 'Alpha 深色',
     shortName: 'Alpha·深色',
     description: '复刻 MajdataAlpha Edit 暗色桌面配色与紧凑小圆角界面',
-    swatches: ['#23262C', '#2A2E35', '#8DBDEB'],
+    swatches: ['#1e2127', '#282c34', '#7db4e8'],
   },
   {
     id: 'alpha-light',
@@ -62,7 +62,7 @@ export const APP_THEMES: ReadonlyArray<AppThemeMeta> = [
     name: 'Alpha 浅色',
     shortName: 'Alpha·浅色',
     description: '复刻 MajdataAlpha Edit 亮色桌面配色与紧凑小圆角界面',
-    swatches: ['#ECEEF1', '#F3F4F6', '#356B9C'],
+    swatches: ['#e4e7ec', '#f4f5f7', '#2f6496'],
   },
 ];
 
@@ -117,11 +117,13 @@ export function saveDevModeUnlocked(unlocked: boolean): void {
 }
 
 export function loadSavedDevUiTextSelect(): boolean {
+  // Always default to OFF on page load; clean up any legacy persisted flag
   try {
-    return window.localStorage.getItem(DEV_UI_SELECT_STORAGE_KEY) === '1';
+    window.localStorage.removeItem(DEV_UI_SELECT_STORAGE_KEY);
   } catch {
-    return false;
+    // Ignore storage unavailability
   }
+  return false;
 }
 
 export function applyDevUiTextSelect(enabled: boolean): void {
@@ -132,9 +134,9 @@ export function applyDevUiTextSelect(enabled: boolean): void {
       document.documentElement.removeAttribute('data-dev-select');
     }
   }
+  // Session-only developer toggle: never persist ON across reloads
   try {
-    if (enabled) window.localStorage.setItem(DEV_UI_SELECT_STORAGE_KEY, '1');
-    else window.localStorage.removeItem(DEV_UI_SELECT_STORAGE_KEY);
+    window.localStorage.removeItem(DEV_UI_SELECT_STORAGE_KEY);
   } catch {
     // Ignore storage unavailability
   }

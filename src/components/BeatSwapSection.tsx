@@ -19,6 +19,8 @@ import {
   createDefaultBeatSwapConfig,
   parseHoldIndentExpr,
 } from '../core/beatSwap';
+import { UI_TEXT } from '../config/uiText';
+import { loadSavedEditorHeight, saveEditorHeightHabit } from '../utils/storageEngine';
 import {
   computeGutterWidthPx,
   countTextLines,
@@ -68,8 +70,8 @@ export const BeatSwapSection: React.FC<BeatSwapSectionProps> = ({
 }) => {
   const taRef = useRef<HTMLTextAreaElement>(null);
   const backdropRef = useRef<HTMLDivElement>(null);
-  const [editorHeight, setEditorHeight] = useState<number>(112);
-  const resizeDragRef = useRef<{ startY: number; startH: number } | null>(null);
+  const [editorHeight, setEditorHeight] = useState<number>(() => loadSavedEditorHeight('beat_swap', 112));
+  const resizeDragRef = useRef<{ startY: number; startH: number; lastH: number } | null>(null);
 
   const sourceMeta = useMemo(
     () => analyzeBeatSwapSourceMeta(beatSwapConfig.sourceChart),
@@ -114,19 +116,23 @@ export const BeatSwapSection: React.FC<BeatSwapSectionProps> = ({
     e.preventDefault();
     e.stopPropagation();
     e.currentTarget.setPointerCapture(e.pointerId);
-    resizeDragRef.current = { startY: e.clientY, startH: editorHeight };
+    resizeDragRef.current = { startY: e.clientY, startH: editorHeight, lastH: editorHeight };
   };
   const handleResizePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!resizeDragRef.current) return;
     const nextH = Math.max(
       76,
-      Math.min(360, resizeDragRef.current.startH + (e.clientY - resizeDragRef.current.startY))
+      Math.min(360, Math.round(resizeDragRef.current.startH + (e.clientY - resizeDragRef.current.startY)))
     );
+    resizeDragRef.current.lastH = nextH;
     setEditorHeight(nextH);
   };
   const handleResizePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    if (resizeDragRef.current) {
+      saveEditorHeightHabit('beat_swap', resizeDragRef.current.lastH);
     }
     resizeDragRef.current = null;
   };
@@ -709,7 +715,7 @@ export const BeatSwapSection: React.FC<BeatSwapSectionProps> = ({
               ? '生成预制特效谱面'
               : '生成互换 / 特效谱面'}
           </span>
-          <span className="kbd-badge">Ctrl+Enter</span>
+          <span className="kbd-badge">{UI_TEXT.config.generateShortcut}</span>
         </button>
       </div>
 

@@ -27,6 +27,7 @@ import {
 } from '../core/quickGen';
 import { AqConvertConfig } from '../core/aqConverter';
 import { ArgConvertConfig } from '../core/argConverter';
+import { SpacingConvertConfig } from '../core/spacingConverter';
 import { BEAT_SWAP_PATTERNS, BEAT_SWAP_SV_PRESETS, BeatSwapConfig } from '../core/beatSwap';
 import { FakeFixConfig } from '../core/fakeOverflowFix';
 import { ChartOrganizeConfig, describeOrganizeAction } from '../core/chartOrganizer';
@@ -50,6 +51,7 @@ export interface HistoryEntry {
   quickConfig?: QuickPositionConfig;
   aqConfig?: AqConvertConfig;
   argConfig?: ArgConvertConfig;
+  spacingConfig?: SpacingConvertConfig;
   spectrumConfig?: HoldSpectrumConfig;
   organizeConfig?: ChartOrganizeConfig;
   beatSwapConfig?: BeatSwapConfig;
@@ -450,6 +452,8 @@ const HistoryCardInner: React.FC<HistoryCardProps> = ({
                   const isQuick = item.workspaceMode === 'quick';
                   const isAq = isQuick && item.quickSubFeature === 'aq_sv' && Boolean(item.aqConfig);
                   const isArg = isQuick && item.quickSubFeature === 'arg_sv' && Boolean(item.argConfig);
+                  const isSpacing =
+                    isQuick && item.quickSubFeature === 'spacing_sv' && Boolean(item.spacingConfig);
                   const isSpectrum =
                     isQuick && item.quickSubFeature === 'hold_spectrum' && Boolean(item.spectrumConfig);
                   const isOrganize =
@@ -517,6 +521,26 @@ const HistoryCardInner: React.FC<HistoryCardProps> = ({
                           cls: 'chip-rgb',
                         },
                       ]
+                    : isSpacing && item.spacingConfig
+                    ? [
+                        {
+                          label: `变速 ${item.spacingConfig.leadDurationExpr} · 每${item.spacingConfig.groupSlotCount}槽`,
+                          cls: 'chip-x',
+                        },
+                        {
+                          label: item.spacingConfig.syncAfterFirstHit
+                            ? '击打后同步结束SV'
+                            : '击打后独立调控',
+                          cls: 'chip-y',
+                        },
+                        {
+                          label:
+                            item.spacingConfig.targets.length === 0
+                              ? '对象: 全部'
+                              : `对象: ${item.spacingConfig.targets.join('+')}`,
+                          cls: 'chip-rgb',
+                        },
+                      ]
                     : isArg && item.argConfig
                     ? [
                         {
@@ -542,13 +566,21 @@ const HistoryCardInner: React.FC<HistoryCardProps> = ({
                     ? [
                         { label: `最大分音 {${item.aqConfig.maxDiv}}`, cls: 'chip-x' },
                         { label: `间距 ${item.aqConfig.noteSpacing} (${item.aqConfig.spacingMode === 'proportional' ? '比例' : '等距'})`, cls: 'chip-y' },
+                        ...(item.aqConfig.useSvFuncTransition
+                          ? [{ label: `SV函数 ${item.aqConfig.svFuncRiseEase}→${item.aqConfig.svFuncFallEase}`, cls: 'chip-x' }]
+                          : []),
+                        ...(Math.abs(item.aqConfig.globalBaseSv || 0) > 1e-6
+                          ? [{ label: `全局SV ${item.aqConfig.globalBaseSv > 0 ? '+' : ''}${item.aqConfig.globalBaseSv}`, cls: 'chip-y' }]
+                          : []),
                         { label: item.aqConfig.targets.length === 0 ? '对象: 全局' : `对象: ${item.aqConfig.targets.join('+')}`, cls: 'chip-rgb' },
                       ]
                     : isQuick && item.quickConfig
                     ? describeQuickChips(item.quickConfig)
                     : describeVariables(item.config);
                   const seedNum =
-                    isArg && item.argConfig
+                    isSpacing && item.spacingConfig
+                      ? item.spacingConfig.randomSeed
+                      : isArg && item.argConfig
                       ? item.argConfig.randomSeed
                       : isQuick && item.quickConfig
                       ? item.quickConfig.randomSeed
@@ -623,6 +655,13 @@ const HistoryCardInner: React.FC<HistoryCardProps> = ({
                           <span>频谱模拟</span>
                           <span>流速 {item.baseRingSpeed ?? 7.5}</span>
                           <span>最大高度 {item.spectrumConfig.maxHeight}</span>
+                          <span>{item.charCount} 字</span>
+                        </div>
+                      ) : isSpacing && item.spacingConfig ? (
+                        <div className="history-detail-stats">
+                          <span>音符间距变速</span>
+                          <span>变速 {item.spacingConfig.leadDurationExpr}</span>
+                          <span>每 {item.spacingConfig.groupSlotCount} 槽</span>
                           <span>{item.charCount} 字</span>
                         </div>
                       ) : isArg && item.argConfig ? (

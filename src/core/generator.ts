@@ -181,6 +181,34 @@ export interface GenerationResult {
   argPreEndSv?: number;
   /** Optional Arg Pre-Advance actual duration in seconds */
   argPreDurSec?: number;
+  /** Optional Arg active migrated note group count (upper bound for pre-advance refNoteIndex) */
+  argActiveNoteCount?: number;
+  /** Optional Arg Pre-Advance computed target end radius when in `note_position` mode */
+  argPreTargetEndR?: number;
+  /** Optional Spacing SV Stage-1 overall curve preview samples */
+  spacingOverallSamples?: SamplePoint[];
+  /** Optional Spacing SV Stage-2 spacing ratio curve preview samples */
+  spacingStage2RatioSamples?: SamplePoint[];
+  /** Optional Spacing SV Stage-2 overall curve preview samples */
+  spacingStage2OverallSamples?: SamplePoint[];
+  /** Optional Spacing SV Stage-1 duration in seconds (to 1st note hit) */
+  spacingStage1DurSec?: number;
+  /** Optional Spacing SV Stage-2 duration in seconds (after 1st note hit) */
+  spacingStage2DurSec?: number;
+  /** Optional Spacing SV Stage-1 ending SV of the 1st note */
+  spacingStage1EndSv?: number;
+  /** Optional Spacing SV Stage-1 spacing ratio ending value s1(1) */
+  spacingStage1SpacingEnd?: number;
+  /** Optional Spacing SV synced Stage-2 constant SV = s1(1) * stage1EndSv */
+  spacingSyncedPostSv?: number;
+  /** Optional Spacing SV Stage-1 locked target end radius for refNote in note_position mode */
+  spacingStage1TargetEndR?: number;
+  /** Optional Spacing SV normalized hit time t in [0, 1] of Stage-2 chosen reference note */
+  spacingRefHitT?: number;
+  /** Optional Spacing SV active migrated note count */
+  spacingActiveNoteCount?: number;
+  /** Optional Spacing SV total timeline duration in seconds (lead + chart) */
+  spacingTotalDurSec?: number;
 }
 
 export function createChannelConfig(

@@ -40,6 +40,7 @@ export type QuickSubFeature =
   | 'note_position'
   | 'aq_sv'
   | 'arg_sv'
+  | 'spacing_sv'
   | 'hold_spectrum'
   | 'chart_organize'
   | 'beat_swap'

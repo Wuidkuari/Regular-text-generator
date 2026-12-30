@@ -33,6 +33,10 @@ import {
   ChartBpmTransformMode,
   transformChartBpm,
 } from './chartBpmConvert';
+import {
+  ChartSvSimplifyResult,
+  simplifyChartSv,
+} from './chartSvSimplify';
 
 export {
   ORGANIZE_NOTE_ATTR_OPTIONS,
@@ -103,6 +107,10 @@ export interface ChartOrganizeConfig {
   clearInheritance: boolean;
   /** Empty = all inheritance kinds; non-empty = strip ONLY selected kinds */
   clearInheritanceTypes: InheritanceClearKind[];
+  /** In 'format_chart' mode: simplify/approximate SV commands to minimize chars within position tolerance */
+  simplifySv: boolean;
+  /** Allowed note position deviation percentage in [0, 100] when simplifySv is true */
+  svSimplifyTolerancePct: number;
   /** In 'format_chart' mode: approximate subdivisions exceeding this value (0 = disabled) */
   maxApproxDiv: number;
   /** In 'format_chart' mode: BPM transform ('none' | 'double' | 'half' | 'custom') */
@@ -142,6 +150,8 @@ export function createDefaultChartOrganizeConfig(): ChartOrganizeConfig {
     stripComments: false,
     clearInheritance: false,
     clearInheritanceTypes: [],
+    simplifySv: false,
+    svSimplifyTolerancePct: 2,
     maxApproxDiv: 0,
     bpmTransformMode: 'none',
     bpmTargetValue: 120,
@@ -748,7 +758,10 @@ function formatMoveDivToLineStart(source: string): string {
   return merged.map((m) => m.text).join('\n');
 }
 
-export function runChartOrganize(cfg: ChartOrganizeConfig): GenerationResult {
+export function runChartOrganize(
+  cfg: ChartOrganizeConfig,
+  baseRingSpeed = 7.5
+): GenerationResult {
   const makeErr = (msg: string): GenerationResult => ({
     ok: false,
     allValid: false,
@@ -825,6 +838,7 @@ export function runChartOrganize(cfg: ChartOrganizeConfig): GenerationResult {
     let formatted = cfg.sourceChart;
     const parts: string[] = [];
     let approxInfo: { maxNoteOffsetMs: number; runsSimplified: number } | null = null;
+    let svSimplifyInfo: ChartSvSimplifyResult | null = null;
 
     if (cfg.stripComments) {
       formatted = stripChartComments(formatted);
@@ -878,6 +892,21 @@ export function runChartOrganize(cfg: ChartOrganizeConfig): GenerationResult {
       }
     }
 
+    if (cfg.simplifySv) {
+      const tolPct = Math.max(
+        0,
+        Math.min(100, Number.isFinite(cfg.svSimplifyTolerancePct) ? cfg.svSimplifyTolerancePct : 0)
+      );
+      svSimplifyInfo = simplifyChartSv(formatted, {
+        tolerancePct: tolPct,
+        baseRingSpeed,
+        maxDiv: cfg.maxApproxDiv > 0 ? Math.round(cfg.maxApproxDiv) : 0,
+      });
+      formatted = svSimplifyInfo.output;
+      const tolText = Number.isInteger(tolPct) ? `${tolPct}%` : `${Number(tolPct.toFixed(2))}%`;
+      parts.push(`SV近似(${tolText})`);
+    }
+
     if (cfg.maxApproxDiv > 0) {
       const approx = approximateHighDivisionsInChart(formatted, cfg.maxApproxDiv);
       formatted = approx.output;
@@ -901,6 +930,29 @@ export function runChartOrganize(cfg: ChartOrganizeConfig): GenerationResult {
       label: parts.length > 0 ? `整理: ${parts.join(' · ')}` : '整理: 未启用整理项',
       passed: true,
     });
+    if (svSimplifyInfo) {
+      if (!svSimplifyInfo.hadAnySv) {
+        validations.push({ label: '未检测到 SV 指令', passed: true });
+      } else if (svSimplifyInfo.charsSaved > 0) {
+        const pctSaved =
+          svSimplifyInfo.originalChars > 0
+            ? (svSimplifyInfo.charsSaved / svSimplifyInfo.originalChars) * 100
+            : 0;
+        validations.push({
+          label: `SV 精简 ${svSimplifyInfo.originalChars}→${svSimplifyInfo.finalChars} 字 (-${pctSaved.toFixed(1)}%)`,
+          passed: true,
+        });
+        validations.push({
+          label:
+            svSimplifyInfo.maxPosErrorPct < 0.005
+              ? '最大音符位置误差 0.00%（无损）'
+              : `最大音符位置误差 ${svSimplifyInfo.maxPosErrorPct.toFixed(2)}% (${svSimplifyInfo.maxPosErrorRadius.toFixed(3)} 轨距)`,
+          passed: true,
+        });
+      } else {
+        validations.push({ label: 'SV 已是最简（无更短方案）', passed: true });
+      }
+    }
     if (approxInfo) {
       const offsetLabel =
         approxInfo.runsSimplified === 0
@@ -961,6 +1013,7 @@ export function describeOrganizeAction(cfg: ChartOrganizeConfig): string {
   const parts: string[] = [];
   if (cfg.stripComments) parts.push('清除注释');
   if (cfg.clearInheritance) parts.push('清空继承');
+  if (cfg.simplifySv) parts.push(`SV近似(${cfg.svSimplifyTolerancePct}%)`);
   if (cfg.bpmTransformMode === 'double') parts.push('BPM×2');
   else if (cfg.bpmTransformMode === 'half') parts.push('BPM÷2');
   else if (cfg.bpmTransformMode === 'custom') parts.push(`BPM→${cfg.bpmTargetValue}`);
