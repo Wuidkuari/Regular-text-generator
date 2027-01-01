@@ -21,7 +21,7 @@ export interface ReleaseChangelogEntry {
   sections: ChangelogSection[];
 }
 
-export const APP_VERSION = 'v0.6.0';
+export const APP_VERSION = 'v0.7.0-pre.1';
 export const GITHUB_REPO_OWNER = 'Wuidkuari';
 export const GITHUB_REPO_NAME = 'Regular-text-generator';
 export const GITHUB_RELEASES_URL =
@@ -189,6 +189,58 @@ export async function fetchGitHubReleaseChangelog(
 }
 
 export const CHANGELOG_RELEASES: readonly ReleaseChangelogEntry[] = [
+  {
+    version: 'v0.6.0',
+    title: 'v0.6.0 更新说明',
+    date: '2026-12-30',
+    url: 'https://github.com/Wuidkuari/Regular-text-generator/releases/tag/v0.6.0',
+    sections: [
+      {
+        title: '新增功能',
+        items: [
+          {
+            text: '**音符间距变速**',
+            children: [
+              '将目标音符拆分至独立音符流，以 **首个音符击打时刻** 为分界线，分两段独立调控 **音符间距比例曲线**（支持负值）与 **整体变速曲线**（支持直接调控 SV 与指定参照音符的音符位置调控）。',
+              '支持「第一个音符被击打后变速与前一段变速结束时一致」锁速同步、**变速前操作**（音符流开头 / 音符流之前）与离散采样 / SV 函数拟合，完整联动全轨道音符流预览。',
+            ],
+          },
+          {
+            text: '**AQ 变速全面增强**',
+            children: [
+              '新增 **采用 SV 函数过渡**（可分别指定前段升速 / 后段降速 Alpha 内置函数，按积分自动换算峰值保持突进路程一致）与 **全局 SV**。',
+              '新增 **Note 分组**（位于「更多设置」中「应用音符类型」上方），支持勾选 **「空槽也计入分组」** 按纯槽位分组并在每组首个音符应用变速。',
+              '新增 **按固定间隔应用变速**（位于「更多设置」下方），勾选后「更多设置」失效并按指定拍数比值或秒数间隔统一触发变速；可选 **「对 slide 也应用变速」**，按 Slide 归一化时值自动校准同步顿挫并跳过会超界或过短的 Slide。',
+            ],
+          },
+          {
+            text: '**预制 SV 全面支持原谱 SV 复合叠加**：**AQ / Arg / 音符间距变速** 检测到输入谱面包含 `<SV*...>` 时，在输入框下方自动出现叠加方式开关（默认 **乘法**，可切换 **加法**），完整兼容多音符流且对无 SV 原谱零影响。',
+          },
+          {
+            text: '**一键整理谱面新增「整理（近似）SV」**：在「整理谱面」中可调节 `0%–100%` 允许音符位置误差，基于物理轨迹积分误差门控，以字数最少为目标自动执行短 SV 函数转定值、密集采样拟合 Alpha 过渡函数、冗余小数精度压缩、重复 SV 清理与空槽分音合并（`0%` 为纯无损精简，严格保持所有音符击打时机不变）。',
+          },
+          {
+            text: '**个人预设库与个性化设置**',
+            children: [
+              '左面板顶部新增 **「预设」** 入口（个人预设库），支持收藏当前完整配置、加载、覆盖、重命名与删除。',
+              '设置面板新增 **音效开关与 `0%–100%` 音量调节**、**用户名**、**状态保留模式**（关闭 / 仅刷新 `sessionStorage` / 持久保留 `IndexedDB`）、`Ctrl+S` 手动保存提示、可选 **定时自动保存**、未保存离开页面提醒、历史记录与界面习惯持久化、**一键清空本地缓存**，以及 **版本号与更新日志**。',
+            ],
+          },
+        ],
+      },
+      {
+        title: '优化与修复',
+        items: [
+          {
+            text: '**多主题视觉精修**：全面优化 **浅色模式**、**Alpha 深色** 与 **Alpha 浅色** 的对比度、开关滑块、输入容器与进度条样式。',
+          },
+          {
+            text: '**Arg 变速与界面细节修复**：Arg 预行进音符位置调控支持自由指定第 N 个音符作为参照；统一全模块 `Ctrl + Enter` 提示样式、修复选项框文字溢出，并更新 `RTG2:` V3 导入/导出覆盖全部新增参数。',
+          },
+        ],
+      },
+    ],
+  },
   {
     version: 'v0.5.2',
     title: 'v0.5.2 更新说明',

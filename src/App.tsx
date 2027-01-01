@@ -71,9 +71,11 @@ import {
   createDefaultAqConvertConfig,
 } from './core/aqConverter';
 import {
+  ARG_POST_VAR_ID,
   ARG_PRE_VAR_ID,
   ARG_VAR_ID,
   ArgConvertConfig,
+  ArgCurveTarget,
   ArgPreAdvanceConfig,
   areArgConvertConfigsEqualIgnoringSeed,
   cloneArgConvertConfig,
@@ -133,6 +135,7 @@ import {
 } from './core/configCodec';
 import { SettingsMenu } from './components/SettingsMenu';
 import { PresetLibraryModal } from './components/PresetLibraryModal';
+import { AriakeLauncher } from './plugins/ariake/AriakeLauncher';
 import { AppThemeId, applyAppTheme, loadSavedTheme } from './utils/theme';
 import {
   playGenerate,
@@ -426,7 +429,7 @@ export const App: React.FC = () => {
     []
   );
   const [organizePreviewMode, setOrganizePreviewMode] = useState<'single' | 'all_lanes'>('single');
-  const [argCurveTarget, setArgCurveTarget] = useState<'main' | 'pre'>('main');
+  const [argCurveTarget, setArgCurveTarget] = useState<ArgCurveTarget>('main');
   const [spacingCurveTarget, setSpacingCurveTarget] =
     useState<SpacingCurveTarget>('s1_overall');
 
@@ -1162,6 +1165,13 @@ export const App: React.FC = () => {
     }));
   }, []);
 
+  const handleArgPostChannelChange = useCallback((patch: Partial<CurveChannelConfig>) => {
+    setArgConfig((prev) => ({
+      ...prev,
+      postHitChannel: patchChannelWithReset(prev.postHitChannel, patch),
+    }));
+  }, []);
+
   const handleSpacingChange = useCallback((patch: Partial<SpacingConvertConfig>) => {
     setSpacingConfig((prev) => ({ ...prev, ...patch }));
   }, []);
@@ -1258,6 +1268,13 @@ export const App: React.FC = () => {
             ...prev.preAdvance,
             channel: { ...prev.preAdvance.channel, bezierAnchors: nextAnchors },
           },
+        }));
+        return;
+      }
+      if (varId === ARG_POST_VAR_ID) {
+        setArgConfig((prev) => ({
+          ...prev,
+          postHitChannel: { ...prev.postHitChannel, bezierAnchors: nextAnchors },
         }));
         return;
       }
@@ -1388,6 +1405,19 @@ export const App: React.FC = () => {
               ...prev.preAdvance.channel,
               bezierAnchors: createAnchorsFromEasing(easing, prev.preAdvance.channel.power),
             },
+          },
+        };
+      });
+      return;
+    }
+    if (varId === ARG_POST_VAR_ID) {
+      setArgConfig((prev) => {
+        const easing = EASING_MAP[prev.postHitChannel.easingId] ?? EASINGS[0];
+        return {
+          ...prev,
+          postHitChannel: {
+            ...prev.postHitChannel,
+            bezierAnchors: createAnchorsFromEasing(easing, prev.postHitChannel.power),
           },
         };
       });
@@ -2768,6 +2798,11 @@ export const App: React.FC = () => {
     !isZeroDurationExpr(argConfig.preAdvance.durationExpr) &&
     argCurveTarget === 'pre';
 
+  const isArgPostCurveActive =
+    isArgActive &&
+    argConfig.postHitEnabled &&
+    argCurveTarget === 'post';
+
   const argDurRes = useMemo(() => {
     const effBpm = argResult.hoistedBpm ?? argConfig.fallbackBpm;
     const gridDiv =
@@ -2796,7 +2831,11 @@ export const App: React.FC = () => {
 
       if (isOv) {
         const varId = isS1 ? SPACING_S1_OVERALL_VAR_ID : SPACING_S2_OVERALL_VAR_ID;
-        const isOvPos = st.overallControlMode === 'note_position';
+        const isOvPos = isS1 && st.overallControlMode === 'note_position';
+        const isS2Linked = !isS1 && Boolean(spacingConfig.stage2LinkPrev);
+        const linkedOvStart = Number.isFinite(spacingResult.spacingStage1EndSv)
+          ? spacingResult.spacingStage1EndSv!
+          : 1;
         const endTargetR = isS1
           ? spacingResult.spacingStage1TargetEndR !== undefined &&
             Number.isFinite(spacingResult.spacingStage1TargetEndR)
@@ -2808,35 +2847,30 @@ export const App: React.FC = () => {
           : spacingResult.spacingStage2OverallSamples;
         const derivedSamples = Math.max(17, Math.min(ovSamples?.length ?? 81, 129));
         let effectiveFormula = st.overallFormula;
-        if (isOvPos && st.overallMode === 'formula' && st.alignOverallFormulaToDestroy) {
-          if (isS1) {
-            const alignOffset = computeQuickFormulaAlignOffset(
-              st.overallFormula,
-              endTargetR,
-              spacingConfig.randomSeed
-            );
-            if (alignOffset !== null && Math.abs(alignOffset) >= 1e-6) {
-              const cleanAbs = Number(Math.abs(alignOffset).toFixed(6));
-              const signOp = alignOffset >= 0 ? '+' : '-';
-              effectiveFormula = `(${st.overallFormula}) ${signOp} ${cleanAbs}`;
-            }
-          } else {
-            const compiled = compileMathExpression(st.overallFormula, { allowedVars: ['t'] });
-            if (compiled.ok) {
-              try {
-                const fRef = compiled.evaluate(
-                  { t: spacingResult.spacingRefHitT ?? 0.5 },
-                  spacingConfig.randomSeed
-                );
-                const alignOffset = Number.isFinite(fRef) ? st.destroyRadius - fRef : null;
-                if (alignOffset !== null && Math.abs(alignOffset) >= 1e-6) {
-                  const cleanAbs = Number(Math.abs(alignOffset).toFixed(6));
-                  const signOp = alignOffset >= 0 ? '+' : '-';
-                  effectiveFormula = `(${st.overallFormula}) ${signOp} ${cleanAbs}`;
-                }
-              } catch {
-                // ignore
+        if (isS1 && isOvPos && st.overallMode === 'formula' && st.alignOverallFormulaToDestroy) {
+          const alignOffset = computeQuickFormulaAlignOffset(
+            st.overallFormula,
+            endTargetR,
+            spacingConfig.randomSeed
+          );
+          if (alignOffset !== null && Math.abs(alignOffset) >= 1e-6) {
+            const cleanAbs = Number(Math.abs(alignOffset).toFixed(6));
+            const signOp = alignOffset >= 0 ? '+' : '-';
+            effectiveFormula = `(${st.overallFormula}) ${signOp} ${cleanAbs}`;
+          }
+        } else if (isS2Linked && st.overallMode === 'formula') {
+          const compiled = compileMathExpression(st.overallFormula, { allowedVars: ['t'] });
+          if (compiled.ok) {
+            try {
+              const f0 = compiled.evaluate({ t: 0 }, spacingConfig.randomSeed);
+              const alignOffset = Number.isFinite(f0) ? linkedOvStart - f0 : null;
+              if (alignOffset !== null && Math.abs(alignOffset) >= 1e-6) {
+                const cleanAbs = Number(Math.abs(alignOffset).toFixed(6));
+                const signOp = alignOffset >= 0 ? '+' : '-';
+                effectiveFormula = `(${st.overallFormula}) ${signOp} ${cleanAbs}`;
               }
+            } catch {
+              // ignore
             }
           }
         }
@@ -2852,6 +2886,8 @@ export const App: React.FC = () => {
               channel:
                 isS1 && isOvPos
                   ? { ...st.overallChannel, rightValue: endTargetR }
+                  : isS2Linked
+                  ? { ...st.overallChannel, leftValue: linkedOvStart }
                   : st.overallChannel,
               formula: effectiveFormula,
             },
@@ -2864,8 +2900,29 @@ export const App: React.FC = () => {
       }
 
       const varId = isS1 ? SPACING_S1_RATIO_VAR_ID : SPACING_S2_RATIO_VAR_ID;
+      const isS2Linked = !isS1 && Boolean(spacingConfig.stage2LinkPrev);
+      const linkedSpStart = Number.isFinite(spacingResult.spacingStage1SpacingEnd)
+        ? spacingResult.spacingStage1SpacingEnd!
+        : spacingConfig.stage1.spacingChannel.rightValue;
       const spSamples = isS1 ? spacingResult.samples : spacingResult.spacingStage2RatioSamples;
       const derivedSamples = Math.max(17, Math.min(spSamples?.length ?? 81, 129));
+      let effectiveSpFormula = st.spacingFormula;
+      if (isS2Linked && st.spacingMode === 'formula') {
+        const compiled = compileMathExpression(st.spacingFormula, { allowedVars: ['t'] });
+        if (compiled.ok) {
+          try {
+            const f0 = compiled.evaluate({ t: 0 }, spacingConfig.randomSeed);
+            const alignOffset = Number.isFinite(f0) ? linkedSpStart - f0 : null;
+            if (alignOffset !== null && Math.abs(alignOffset) >= 1e-6) {
+              const cleanAbs = Number(Math.abs(alignOffset).toFixed(6));
+              const signOp = alignOffset >= 0 ? '+' : '-';
+              effectiveSpFormula = `(${st.spacingFormula}) ${signOp} ${cleanAbs}`;
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
       return {
         ...config,
         alphaMode: false,
@@ -2875,8 +2932,10 @@ export const App: React.FC = () => {
             name: 's',
             userNamed: true,
             mode: st.spacingMode,
-            channel: st.spacingChannel,
-            formula: st.spacingFormula,
+            channel: isS2Linked
+              ? { ...st.spacingChannel, leftValue: linkedSpStart }
+              : st.spacingChannel,
+            formula: effectiveSpFormula,
           },
         ],
         activeVarId: varId,
@@ -2924,6 +2983,28 @@ export const App: React.FC = () => {
             },
           ],
           activeVarId: ARG_PRE_VAR_ID,
+          sampleCount: derivedSamples,
+          precision: argConfig.precision,
+          randomSeed: argConfig.randomSeed,
+        };
+      }
+      if (isArgPostCurveActive) {
+        const postSamplesLen = argResult.argPostHitSamples?.length ?? 65;
+        const derivedSamples = Math.max(17, Math.min(postSamplesLen, 129));
+        return {
+          ...config,
+          alphaMode: false,
+          xVars: [
+            {
+              id: ARG_POST_VAR_ID,
+              name: 'post_sv',
+              userNamed: true,
+              mode: argConfig.postHitMode,
+              channel: argConfig.postHitChannel,
+              formula: argConfig.postHitFormula,
+            },
+          ],
+          activeVarId: ARG_POST_VAR_ID,
           sampleCount: derivedSamples,
           precision: argConfig.precision,
           randomSeed: argConfig.randomSeed,
@@ -3010,6 +3091,7 @@ export const App: React.FC = () => {
     isQuickActive,
     isArgActive,
     isArgPreCurveActive,
+    isArgPostCurveActive,
     isSpacingActive,
     spacingCurveTarget,
     config,
@@ -3018,8 +3100,11 @@ export const App: React.FC = () => {
     argConfig,
     argResult.samples.length,
     argResult.argPreSamples?.length,
+    argResult.argPostHitSamples?.length,
     argResult.argPreTargetEndR,
     spacingConfig,
+    spacingResult.spacingStage1EndSv,
+    spacingResult.spacingStage1SpacingEnd,
     spacingResult.samples.length,
     spacingResult.spacingOverallSamples?.length,
     spacingResult.spacingStage2RatioSamples?.length,
@@ -3037,10 +3122,7 @@ export const App: React.FC = () => {
     isSpacingActive &&
     effectiveSpacingTarget === 's1_overall' &&
     spacingConfig.stage1.overallControlMode === 'note_position';
-  const isSpacingS2OverallPos =
-    isSpacingActive &&
-    effectiveSpacingTarget === 's2_overall' &&
-    spacingConfig.stage2.overallControlMode === 'note_position';
+  const isSpacingS2OverallPos = false;
   const isSpacingOverallPosActive = isSpacingS1OverallPos || isSpacingS2OverallPos;
 
   const isAllLanesMonitor =
@@ -3105,6 +3187,7 @@ export const App: React.FC = () => {
       onDeletePreset={handleDeletePreset}
     />
     <main className={activeAlphaUi ? 'app-shell has-monitor' : 'app-shell'}>
+      <AriakeLauncher visible={config.alphaMode} />
       <div
         className={
           activeAlphaUi
@@ -3158,6 +3241,7 @@ export const App: React.FC = () => {
             onArgChannelChange={handleArgChannelChange}
             onArgPreChange={handleArgPreChange}
             onArgPreChannelChange={handleArgPreChannelChange}
+            onArgPostChannelChange={handleArgPostChannelChange}
             onArgCurveTargetChange={setArgCurveTarget}
             onSpacingChange={handleSpacingChange}
             onSpacingStageChange={handleSpacingStageChange}
@@ -3217,6 +3301,8 @@ export const App: React.FC = () => {
                   : spacingResult.samples
                 : isArgPreCurveActive && argResult.argPreSamples
                 ? argResult.argPreSamples
+                : isArgPostCurveActive && argResult.argPostHitSamples
+                ? argResult.argPostHitSamples
                 : result.samples
             }
             playbackBpm={effectiveBpm}
@@ -3231,6 +3317,7 @@ export const App: React.FC = () => {
                 argConfig.preAdvance.invertYAxis) ||
               (isArgActive &&
                 !isArgPreCurveActive &&
+                !isArgPostCurveActive &&
                 argConfig.controlMode === 'note_position' &&
                 argConfig.invertYAxis)
             }
@@ -3238,20 +3325,26 @@ export const App: React.FC = () => {
               isQuickPosActive ||
               isSpacingOverallPosActive ||
               (isArgPreCurveActive && argConfig.preAdvance.controlMode === 'note_position') ||
-              (isArgActive && !isArgPreCurveActive && argConfig.controlMode === 'note_position')
+              (isArgActive &&
+                !isArgPreCurveActive &&
+                !isArgPostCurveActive &&
+                argConfig.controlMode === 'note_position')
             }
             onInvertYAxisChange={(invertYAxis) => {
               if (isSpacingS1OverallPos) handleSpacingStageChange('stage1', { invertYAxis });
               else if (isSpacingS2OverallPos) handleSpacingStageChange('stage2', { invertYAxis });
               else if (isArgPreCurveActive) handleArgPreChange({ invertYAxis });
-              else if (isArgActive) handleArgChange({ invertYAxis });
+              else if (isArgActive && !isArgPostCurveActive) handleArgChange({ invertYAxis });
               else handleQuickChange({ invertYAxis });
             }}
             lockEndAnchor={
               (isQuickPosActive && quickConfig.positionMode !== 'slide') ||
               isSpacingS1OverallPos ||
               (isArgPreCurveActive && argConfig.preAdvance.controlMode === 'note_position') ||
-              (isArgActive && !isArgPreCurveActive && argConfig.controlMode === 'note_position')
+              (isArgActive &&
+                !isArgPreCurveActive &&
+                !isArgPostCurveActive &&
+                argConfig.controlMode === 'note_position')
             }
             activeHighlightRange={
               isQuickPosActive
@@ -3310,7 +3403,10 @@ export const App: React.FC = () => {
                     jlineNeg: -4.8,
                     jlinePos: 4.8,
                   }
-                : isArgActive && !isArgPreCurveActive && argConfig.controlMode === 'note_position'
+                : isArgActive &&
+                  !isArgPreCurveActive &&
+                  !isArgPostCurveActive &&
+                  argConfig.controlMode === 'note_position'
                 ? {
                     spawnVal: argConfig.spawnRadius,
                     destroyVal: argConfig.destroyRadius,
@@ -3374,7 +3470,10 @@ export const App: React.FC = () => {
               isQuickPosActive ||
               isSpacingActive ||
               (isArgPreCurveActive && argConfig.preAdvance.controlMode === 'note_position') ||
-              (isArgActive && !isArgPreCurveActive && argConfig.controlMode === 'note_position')
+              (isArgActive &&
+                !isArgPreCurveActive &&
+                !isArgPostCurveActive &&
+                argConfig.controlMode === 'note_position')
             }
             notePositionBpm={
               isSpacingActive
@@ -3417,6 +3516,8 @@ export const App: React.FC = () => {
                   ? argConfig.preAdvance.controlMode === 'note_position'
                     ? '预行进位置曲线'
                     : '预行进 SV 曲线'
+                  : isArgPostCurveActive
+                  ? '击打后 SV 曲线'
                   : argConfig.controlMode === 'note_position'
                   ? '变速位置曲线'
                   : '变速 SV 曲线'

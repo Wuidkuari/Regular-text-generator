@@ -57,7 +57,7 @@ import { NumericInput } from './NumericInput';
 import { QuickConfigSection } from './QuickConfigSection';
 import { AppWorkspaceMode, QuickPositionConfig, QuickSubFeature } from '../core/quickGen';
 import { AqConvertConfig } from '../core/aqConverter';
-import { ArgConvertConfig, ArgPreAdvanceConfig } from '../core/argConverter';
+import { ArgConvertConfig, ArgCurveTarget, ArgPreAdvanceConfig } from '../core/argConverter';
 import {
   SpacingConvertConfig,
   SpacingCurveTarget,
@@ -79,7 +79,7 @@ interface ConfigPanelProps {
   argPreEndSv: number;
   argActiveNoteCount: number;
   argPreTargetEndR?: number;
-  argCurveTarget: 'main' | 'pre';
+  argCurveTarget: ArgCurveTarget;
   spacingConfig: SpacingConvertConfig;
   spacingCurveTarget: SpacingCurveTarget;
   spacingActiveNoteCount: number;
@@ -108,7 +108,8 @@ interface ConfigPanelProps {
   onArgChannelChange: (patch: Partial<CurveChannelConfig>) => void;
   onArgPreChange: (patch: Partial<ArgPreAdvanceConfig>) => void;
   onArgPreChannelChange: (patch: Partial<CurveChannelConfig>) => void;
-  onArgCurveTargetChange: (target: 'main' | 'pre') => void;
+  onArgPostChannelChange: (patch: Partial<CurveChannelConfig>) => void;
+  onArgCurveTargetChange: (target: ArgCurveTarget) => void;
   onSpacingChange: (patch: Partial<SpacingConvertConfig>) => void;
   onSpacingStageChange: (stage: 'stage1' | 'stage2', patch: Partial<SpacingStageConfig>) => void;
   onSpacingStageChannelChange: (
@@ -303,6 +304,7 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
   onArgChannelChange,
   onArgPreChange,
   onArgPreChannelChange,
+  onArgPostChannelChange,
   onArgCurveTargetChange,
   onSpacingChange,
   onSpacingStageChange,
@@ -1089,6 +1091,7 @@ const ConfigPanelInner: React.FC<ConfigPanelProps> = ({
           onArgChannelChange={onArgChannelChange}
           onArgPreChange={onArgPreChange}
           onArgPreChannelChange={onArgPreChannelChange}
+          onArgPostChannelChange={onArgPostChannelChange}
           onArgCurveTargetChange={onArgCurveTargetChange}
           onSpacingChange={onSpacingChange}
           onSpacingStageChange={onSpacingStageChange}

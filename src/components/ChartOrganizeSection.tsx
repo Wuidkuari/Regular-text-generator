@@ -613,7 +613,7 @@ export const ChartOrganizeSection: React.FC<ChartOrganizeSectionProps> = ({
           {/* Clear Inheritance ("清空继承") */}
           <label
             className="preserve-check"
-            title={'清除谱面中的 ~[...] 与简写继承标记；\n勾选后可选择清空全部继承或分别清除贴图、星星轨迹、Touch 偏移等指定类型。'}
+            title={'清除谱面中的 ~[...] 继承标记；\n勾选后可选择清空全部继承或分别清除贴图、星星轨迹、Touch 偏移三种继承类型。'}
           >
             <input
               type="checkbox"

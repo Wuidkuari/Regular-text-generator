@@ -31,6 +31,7 @@ import {
   SourceSvTimeline,
   buildSourceSvTimeline,
   computeAqFuncPairPeak,
+  computeAqSingleFuncDelta,
   evaluateSourceSvScalar,
   formatSvTransitionExpr,
   hasActiveTypedSourceSvAt,
@@ -77,8 +78,12 @@ export interface AqConvertConfig {
   precision: number;
   /** Global additive base SV offset (default 0; e.g. 0.5 makes pause SV=0.5 and adds +0.5 to pulses) */
   globalBaseSv: number;
-  /** Use pairs of Alpha built-in SV transition functions across the 2 highest-div slots instead of constant pulses */
+  /** Use Alpha built-in SV transition functions across highest-div pulse slots instead of constant pulses */
   useSvFuncTransition: boolean;
+  /** Enable rising half (`B -> V_end`) when useSvFuncTransition is true (default true) */
+  svFuncEnableRise: boolean;
+  /** Enable falling half (`V_start -> B`) when useSvFuncTransition is true (default true) */
+  svFuncEnableFall: boolean;
   /** Alpha built-in easing function for rising half (`B -> B + V_peak`) */
   svFuncRiseEase: string;
   /** Alpha built-in easing function for falling half (`B + V_peak -> B`) */
@@ -130,6 +135,8 @@ export function createDefaultAqConvertConfig(): AqConvertConfig {
     precision: 2,
     globalBaseSv: 0,
     useSvFuncTransition: false,
+    svFuncEnableRise: true,
+    svFuncEnableFall: true,
     svFuncRiseEase: 'linear',
     svFuncFallEase: 'linear',
     sourceSvCombineMode: 'multiply',
@@ -1002,7 +1009,12 @@ function buildAqWorkSlots(
 
     // Optional synchronized Slide stop-motion windows (skipping slides too short or overflowing)
     if (cfg.fixedIntervalApplyToSlide && fixedPulseTimes.length > 0) {
-      const pulseSlotFactor = cfg.useSvFuncTransition ? 2 : 1;
+      const bothSides = Boolean(
+        cfg.useSvFuncTransition &&
+          (cfg.svFuncEnableRise !== false) &&
+          (cfg.svFuncEnableFall !== false)
+      );
+      const pulseSlotFactor = bothSides ? 2 : 1;
       for (let i = 0; i < slots.length; i++) {
         const slot = slots[i];
         if (slot.slideSpansSec.length === 0) continue;
@@ -1417,6 +1429,8 @@ function emitAqWorkSlotItems(params: {
   precision: number;
   globalBaseSv: number;
   useSvFuncTransition: boolean;
+  svFuncEnableRise: boolean;
+  svFuncEnableFall: boolean;
   svFuncRiseEase: string;
   svFuncFallEase: string;
   targets: QuickNoteTarget[];
@@ -1441,6 +1455,8 @@ function emitAqWorkSlotItems(params: {
     precision,
     globalBaseSv,
     useSvFuncTransition,
+    svFuncEnableRise,
+    svFuncEnableFall,
     svFuncRiseEase,
     svFuncFallEase,
     targets,
@@ -1454,7 +1470,11 @@ function emitAqWorkSlotItems(params: {
 
   const hasFront = Math.abs(frontJump) > 1e-7;
   const hasBack = Math.abs(backJump) > 1e-7;
+  const effEnableRise = svFuncEnableRise || !svFuncEnableFall;
+  const effEnableFall = svFuncEnableFall;
+  const funcPulseSlots = useSvFuncTransition ? (effEnableRise && effEnableFall ? 2 : 1) : 1;
   const hasSlidePairFunc = slot.hasSlidePulse && !slideAdvanceNoFunc && useSvFuncTransition;
+  const slideFuncNeedsTrailingOff = hasSlidePairFunc && effEnableRise && !effEnableFall;
   const hasSlideSingleFunc = slot.hasSlidePulse && !slideAdvanceNoFunc && !useSvFuncTransition;
   const hasSlideNoFunc = slot.hasSlidePulse && slideAdvanceNoFunc;
   const hasSourceSv = sourceSvTimeline.hasAnySv;
@@ -1710,6 +1730,34 @@ function emitAqWorkSlotItems(params: {
       state.fixedSlideModeState = 'pulsed';
       return [{ kind: 'const', value: svVal }];
     }
+    if (effEnableRise && !effEnableFall) {
+      const endSv =
+        globalBaseSv + computeAqSingleFuncDelta(slideJumpSvSec, pulseDt, svFuncRiseEase, 'rise');
+      state.fixedSlideModeState = 'pulsed';
+      return [
+        {
+          kind: 'transition',
+          v0: globalBaseSv,
+          v1: endSv,
+          durStr,
+          easing: svFuncRiseEase,
+        },
+      ];
+    }
+    if (!effEnableRise && effEnableFall) {
+      const startSv =
+        globalBaseSv + computeAqSingleFuncDelta(slideJumpSvSec, pulseDt, svFuncFallEase, 'fall');
+      state.fixedSlideModeState = 'base';
+      return [
+        {
+          kind: 'transition',
+          v0: startSv,
+          v1: globalBaseSv,
+          durStr,
+          easing: svFuncFallEase,
+        },
+      ];
+    }
     const peakDelta = computeAqFuncPairPeak(
       slideJumpSvSec,
       pulseDt,
@@ -1801,7 +1849,7 @@ function emitAqWorkSlotItems(params: {
     return items;
   }
 
-  // Helper to emit a 1-slot constant pulse OR 2-slot SV transition pair
+  // Helper to emit a 1-slot constant pulse, 1-slot single-side SV function, OR 2-slot SV transition pair
   const makeJumpPresets = (
     jumpRadius: number,
     pulseDt: number,
@@ -1812,6 +1860,34 @@ function emitAqWorkSlotItems(params: {
       const svVal = globalBaseSv + jumpSvSec / Math.max(1e-9, pulseDt);
       recordPulseMetric(svVal);
       return [{ kind: 'const', value: svVal }];
+    }
+    if (effEnableRise && !effEnableFall) {
+      const endSv =
+        globalBaseSv + computeAqSingleFuncDelta(jumpSvSec, pulseDt, svFuncRiseEase, 'rise');
+      recordPulseMetric(endSv);
+      return [
+        {
+          kind: 'transition',
+          v0: globalBaseSv,
+          v1: endSv,
+          durStr,
+          easing: svFuncRiseEase,
+        },
+      ];
+    }
+    if (!effEnableRise && effEnableFall) {
+      const startSv =
+        globalBaseSv + computeAqSingleFuncDelta(jumpSvSec, pulseDt, svFuncFallEase, 'fall');
+      recordPulseMetric(startSv);
+      return [
+        {
+          kind: 'transition',
+          v0: startSv,
+          v1: globalBaseSv,
+          durStr,
+          easing: svFuncFallEase,
+        },
+      ];
     }
     const peakDelta = computeAqFuncPairPeak(
       jumpSvSec,
@@ -1840,8 +1916,34 @@ function emitAqWorkSlotItems(params: {
     ];
   };
 
-  const makeSlidePairPresets = (pulseDt: number, durStr: string): [AqPresetSubslotSv, AqPresetSubslotSv] => {
+  const makeSlidePairPresets = (pulseDt: number, durStr: string): AqPresetSubslotSv[] => {
     const targetSlideSvSec = 240 / (slot.bpm * maxDiv);
+    if (effEnableRise && !effEnableFall) {
+      const endSv =
+        globalBaseSv + computeAqSingleFuncDelta(targetSlideSvSec, pulseDt, svFuncRiseEase, 'rise');
+      return [
+        {
+          kind: 'transition',
+          v0: globalBaseSv,
+          v1: endSv,
+          durStr,
+          easing: svFuncRiseEase,
+        },
+      ];
+    }
+    if (!effEnableRise && effEnableFall) {
+      const startSv =
+        globalBaseSv + computeAqSingleFuncDelta(targetSlideSvSec, pulseDt, svFuncFallEase, 'fall');
+      return [
+        {
+          kind: 'transition',
+          v0: startSv,
+          v1: globalBaseSv,
+          durStr,
+          easing: svFuncFallEase,
+        },
+      ];
+    }
     const peakDelta = computeAqFuncPairPeak(
       targetSlideSvSec,
       pulseDt,
@@ -1873,16 +1975,17 @@ function emitAqWorkSlotItems(params: {
     const totalSec = slot.slotDurationSec;
     const targetPulseSec = 240 / (slot.bpm * maxDiv);
     const leadTicks = hasFront
-      ? useSvFuncTransition
-        ? 2
-        : 1
+      ? funcPulseSlots
       : hasSlidePairFunc
-      ? 2
+      ? funcPulseSlots
       : hasSlideNoFunc
       ? 1
       : 0;
-    const backTicks = hasBack ? (useSvFuncTransition ? 2 : 1) : 0;
-    const needSlots = Math.max(2, leadTicks + backTicks + (hasSlideNoFunc && !hasFront && !hasBack ? 1 : 0));
+    const backTicks = hasBack ? funcPulseSlots : 0;
+    const needSlots = Math.max(
+      2,
+      leadTicks + backTicks + ((hasSlideNoFunc || slideFuncNeedsTrailingOff) && !hasFront && !hasBack ? 1 : 0)
+    );
     const maxSinglePulse = totalSec / needSlots;
     const pulseSec = Math.min(maxSinglePulse, targetPulseSec);
     const freezeSec = Math.max(0, totalSec - (leadTicks + backTicks) * pulseSec);
@@ -1890,7 +1993,7 @@ function emitAqWorkSlotItems(params: {
 
     let curT = slot.startTime;
     let bodyPlaced = false;
-    let slideOffPending = hasSlideNoFunc;
+    let slideOffPending = hasSlideNoFunc || slideFuncNeedsTrailingOff;
     const slidePair = hasSlidePairFunc ? makeSlidePairPresets(pulseSec, pulseDurStr) : null;
 
     if (leadTicks > 0) {
@@ -1900,15 +2003,16 @@ function emitAqWorkSlotItems(params: {
       if (hasFront) state.pulseCount++;
       for (let k = 0; k < leadTicks; k++) {
         const nextT = curT + pulseSec;
-        const slideP: AqPresetSubslotSv | null = slidePair
-          ? slidePair[k]
-          : hasSlideNoFunc && k === 0
-          ? slideConstOnPreset
-          : hasSlideNoFunc && k === 1 && slideOffPending
-          ? ((slideOffPending = false), slideConstOffPreset)
-          : !bodyPlaced
-          ? singleSlideFuncPreset
-          : null;
+        const slideP: AqPresetSubslotSv | null =
+          slidePair && k < slidePair.length
+            ? slidePair[k]
+            : hasSlideNoFunc && k === 0
+            ? slideConstOnPreset
+            : (hasSlideNoFunc || slideFuncNeedsTrailingOff) && k >= 1 && slideOffPending
+            ? ((slideOffPending = false), slideConstOffPreset)
+            : !bodyPlaced
+            ? singleSlideFuncPreset
+            : null;
         const head = `${bodyPlaced ? '' : inlineBpmPrefix}${emitFixedPrefix(pulseSec)}${buildSubslotSvTags(
           frontPresets[k],
           curT,
@@ -1979,19 +2083,17 @@ function emitAqWorkSlotItems(params: {
   const wNum = slot.wholeNum;
   const wDen = slot.wholeDen;
   const leadTicks = hasFront
-    ? useSvFuncTransition
-      ? 2
-      : 1
+    ? funcPulseSlots
     : hasSlidePairFunc
-    ? 2
+    ? funcPulseSlots
     : hasSlideNoFunc
     ? 1
     : 0;
-  const backTicks = hasBack ? (useSvFuncTransition ? 2 : 1) : 0;
+  const backTicks = hasBack ? funcPulseSlots : 0;
   const minTicksNeeded = Math.max(
     2,
-    leadTicks + backTicks + (hasSlideNoFunc && !hasFront && !hasBack ? 1 : 0),
-    leadTicks > 0 && backTicks > 0 && !useSvFuncTransition ? 3 : 0
+    leadTicks + backTicks + ((hasSlideNoFunc || slideFuncNeedsTrailingOff) && !hasFront && !hasBack ? 1 : 0),
+    leadTicks > 0 && backTicks > 0 && funcPulseSlots === 1 ? 3 : 0
   );
 
   let steps = 0;
@@ -2041,7 +2143,7 @@ function emitAqWorkSlotItems(params: {
 
   let curT = slot.startTime;
   let bodyPlaced = false;
-  let slideOffPending = hasSlideNoFunc;
+  let slideOffPending = hasSlideNoFunc || slideFuncNeedsTrailingOff;
   const slidePair = hasSlidePairFunc ? makeSlidePairPresets(pulseDt, pulseDurStr) : null;
 
   if (leadTicks > 0) {
@@ -2051,15 +2153,16 @@ function emitAqWorkSlotItems(params: {
     if (hasFront) state.pulseCount++;
     for (let k = 0; k < leadTicks; k++) {
       const nextT = curT + pulseDt;
-      const slideP: AqPresetSubslotSv | null = slidePair
-        ? slidePair[k]
-        : hasSlideNoFunc && k === 0
-        ? slideConstOnPreset
-        : hasSlideNoFunc && k === 1 && slideOffPending
-        ? ((slideOffPending = false), slideConstOffPreset)
-        : !bodyPlaced
-        ? singleSlideFuncPreset
-        : null;
+      const slideP: AqPresetSubslotSv | null =
+        slidePair && k < slidePair.length
+          ? slidePair[k]
+          : hasSlideNoFunc && k === 0
+          ? slideConstOnPreset
+          : (hasSlideNoFunc || slideFuncNeedsTrailingOff) && k >= 1 && slideOffPending
+          ? ((slideOffPending = false), slideConstOffPreset)
+          : !bodyPlaced
+          ? singleSlideFuncPreset
+          : null;
       const head = `${bodyPlaced ? '' : inlineBpmPrefix}${emitDivPrefix(pulseDiv)}${buildSubslotSvTags(
         frontPresets[k],
         curT,
@@ -2364,8 +2467,15 @@ export function convertChartToAqSv(
       },
     ];
     if (cfg.useSvFuncTransition) {
+      const enR = cfg.svFuncEnableRise !== false || cfg.svFuncEnableFall === false;
+      const enF = cfg.svFuncEnableFall !== false;
       multiValidations.push({
-        label: `SV函数过渡 (${cfg.svFuncRiseEase}/${cfg.svFuncFallEase})`,
+        label:
+          enR && enF
+            ? `SV函数过渡 (${cfg.svFuncRiseEase}/${cfg.svFuncFallEase})`
+            : enR
+            ? `SV函数过渡 (仅升速·${cfg.svFuncRiseEase})`
+            : `SV函数过渡 (仅降速·${cfg.svFuncFallEase})`,
         passed: true,
       });
     }
@@ -2486,6 +2596,8 @@ function convertSingleStreamToAqSvInternal(
   const precision = Math.max(0, Math.min(6, Math.round(cfg.precision)));
   const globalBaseSv = Number.isFinite(cfg.globalBaseSv) ? cfg.globalBaseSv : 0;
   const useSvFuncTransition = Boolean(cfg.useSvFuncTransition);
+  const svFuncEnableRise = cfg.svFuncEnableRise !== false || cfg.svFuncEnableFall === false;
+  const svFuncEnableFall = cfg.svFuncEnableFall !== false;
   const svFuncRiseEase = (cfg.svFuncRiseEase || 'linear').trim().toLowerCase();
   const svFuncFallEase = (cfg.svFuncFallEase || 'linear').trim().toLowerCase();
   const vEff = toViewNoteSpeed(baseRingSpeed);
@@ -2756,6 +2868,8 @@ function convertSingleStreamToAqSvInternal(
       precision,
       globalBaseSv,
       useSvFuncTransition,
+      svFuncEnableRise,
+      svFuncEnableFall,
       svFuncRiseEase,
       svFuncFallEase,
       targets: effectiveTargets,
@@ -2940,7 +3054,12 @@ function convertSingleStreamToAqSvInternal(
   }
   if (useSvFuncTransition) {
     validations.push({
-      label: `SV函数 (${svFuncRiseEase}→${svFuncFallEase})`,
+      label:
+        svFuncEnableRise && svFuncEnableFall
+          ? `SV函数 (${svFuncRiseEase}→${svFuncFallEase})`
+          : svFuncEnableRise
+          ? `SV函数 (仅升速·${svFuncRiseEase})`
+          : `SV函数 (仅降速·${svFuncFallEase})`,
       passed: true,
     });
   }

@@ -140,6 +140,7 @@ body::before {
 
 /* Main shell layout */
 .app-shell {
+  position: relative;
   width: 100%;
   max-width: 1240px;
   margin: 0 auto;
@@ -4487,6 +4488,13 @@ body::before {
   flex-wrap: wrap;
   gap: 8px 14px;
   padding-left: 4px;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.aq-slide-subchecks > .field-group {
+  width: 100%;
+  flex: 1 0 100%;
 }
 
 .workspace-top-row.alpha-only {
@@ -4546,7 +4554,7 @@ body::before {
   overflow-x: hidden;
   overflow-y: scroll;
   border: 1px solid transparent;
-  border-radius: 10px;
+  border-radius: var(--radius-input, 10px);
   background-color: rgba(11, 17, 32, 0.72);
   color: var(--text-main);
   z-index: 1;

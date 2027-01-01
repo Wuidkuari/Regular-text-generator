@@ -17,10 +17,12 @@ import {
 import { loadSavedEditorHeight, saveEditorHeightHabit } from '../utils/storageEngine';
 import {
   ARG_NOTE_TARGETS,
+  ARG_POST_VAR_ID,
   ARG_PRE_VAR_ID,
   ARG_VAR_ID,
   ArgControlMode,
   ArgConvertConfig,
+  ArgCurveTarget,
   ArgNoteTarget,
   ArgPreAdvanceConfig,
   analyzeArgSourceMeta,
@@ -58,14 +60,15 @@ interface ArgConfigSectionProps {
   argPreEndSv: number;
   argActiveNoteCount: number;
   argPreTargetEndR?: number;
-  activeCurveTarget: 'main' | 'pre';
+  activeCurveTarget: ArgCurveTarget;
   formulaErrors: Record<string, string>;
   pulseGenerate: boolean;
   onArgChange: (patch: Partial<ArgConvertConfig>) => void;
   onArgChannelChange: (patch: Partial<CurveChannelConfig>) => void;
   onArgPreChange: (patch: Partial<ArgPreAdvanceConfig>) => void;
   onArgPreChannelChange: (patch: Partial<CurveChannelConfig>) => void;
-  onActiveCurveTargetChange: (target: 'main' | 'pre') => void;
+  onArgPostChannelChange: (patch: Partial<CurveChannelConfig>) => void;
+  onActiveCurveTargetChange: (target: ArgCurveTarget) => void;
   onGenerate: () => void;
 }
 
@@ -90,6 +93,7 @@ export const ArgConfigSection: React.FC<ArgConfigSectionProps> = ({
   onArgChannelChange,
   onArgPreChange,
   onArgPreChannelChange,
+  onArgPostChannelChange,
   onActiveCurveTargetChange,
   onGenerate,
 }) => {
@@ -114,10 +118,14 @@ export const ArgConfigSection: React.FC<ArgConfigSectionProps> = ({
   const preCh = pre.channel;
   const preEasing = EASING_MAP[preCh.easingId] ?? EASINGS[0];
   const isPrePosMode = pre.controlMode === 'note_position';
-  const preUseSvFunc = pre.svSynthesisMode === 'sv_func';
+  const preUseSvFunc = useSvFunc;
   const isPreDirectNativeEasing =
     !isPrePosMode && preUseSvFunc && pre.mode === 'curve' && !preCh.useBezierEdit;
   const preFormulaErr = formulaErrors[ARG_PRE_VAR_ID];
+
+  const postCh = argConfig.postHitChannel;
+  const postEasing = EASING_MAP[postCh.easingId] ?? EASINGS[0];
+  const postFormulaErr = formulaErrors[ARG_POST_VAR_ID];
 
   const preOpRawText =
     argConfig.preOpMode === 'stream_start'
@@ -293,10 +301,10 @@ export const ArgConfigSection: React.FC<ArgConfigSectionProps> = ({
       resolveQuickDuration(
         pre.durationExpr,
         effectiveBpm,
-        preUseSvFunc ? pre.maxFuncDiv : pre.sampleDiv,
+        useSvFunc ? argConfig.maxFuncDiv : argConfig.sampleDiv,
         2048
       ),
-    [pre.durationExpr, effectiveBpm, preUseSvFunc, pre.maxFuncDiv, pre.sampleDiv]
+    [pre.durationExpr, effectiveBpm, useSvFunc, argConfig.maxFuncDiv, argConfig.sampleDiv]
   );
 
   const clampedPreRefNote =
@@ -749,6 +757,179 @@ export const ArgConfigSection: React.FC<ArgConfigSectionProps> = ({
         )}
       </div>
 
+      {/* Group Slot Count (moved up below pre-op, matching Spacing SV layout) */}
+      <div className="field-group">
+        <div className="field-label-row">
+          <label className="field-label" htmlFor="input-arg-group">
+            分组槽位数
+          </label>
+          <span className="meta-muted">空槽计入分组，全空组自动忽略</span>
+        </div>
+        <div className="divisions-row">
+          <NumericInput
+            id="input-arg-group"
+            className="dark-input"
+            value={argConfig.groupSlotCount}
+            mode="integer"
+            allowNegative={false}
+            min={1}
+            max={256}
+            fallback={1}
+            onCommit={(groupSlotCount) => onArgChange({ groupSlotCount })}
+          />
+          <div className="preset-group" role="group">
+            {GROUP_SLOT_PRESETS.map((n) => (
+              <button
+                key={n}
+                type="button"
+                className={`preset-btn preset-btn-sm ${argConfig.groupSlotCount === n ? 'active' : ''}`}
+                onClick={() => {
+                  playTap();
+                  onArgChange({ groupSlotCount: n });
+                }}
+              >
+                {n}槽
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {/* Target Note Type Filter (moved up below group slots) */}
+      <div className="field-group">
+        <div className="field-label-row">
+          <span className="field-label">应用音符类型</span>
+          <span className="meta-muted">未选中类型留在原流</span>
+        </div>
+        <div className="quick-target-grid" role="group" aria-label="应用音符类型">
+          <button
+            type="button"
+            className={`quick-target-btn global-btn ${isGlobalTarget ? 'active' : ''}`}
+            aria-pressed={isGlobalTarget}
+            onClick={() => handleTargetClick('global')}
+          >
+            全部
+          </button>
+          {ARG_NOTE_TARGETS.map((tg) => {
+            const active = argConfig.targets.includes(tg.id);
+            return (
+              <button
+                key={tg.id}
+                type="button"
+                className={`quick-target-btn ${active ? 'active' : ''}`}
+                aria-pressed={active}
+                onClick={() => handleTargetClick(tg.id)}
+              >
+                {tg.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Unified SV Output Mode shared by Pre-Advance, Main Arg, and Post-Hit SV */}
+      <div className="field-group">
+        <div className="field-label-row">
+          <span className="field-label">SV 输出方式</span>
+          <div className="mini-segment" role="group" aria-label="SV 输出方式">
+            <button
+              type="button"
+              className={`mini-seg-btn seg-cyan ${useSvFunc ? 'active' : ''}`}
+              onClick={() => {
+                if (!useSvFunc) playTap();
+                onArgChange({ svSynthesisMode: 'sv_func' });
+              }}
+            >
+              SV 函数
+            </button>
+            <button
+              type="button"
+              className={`mini-seg-btn seg-cyan ${!useSvFunc ? 'active' : ''}`}
+              onClick={() => {
+                if (useSvFunc) playTap();
+                onArgChange({ svSynthesisMode: 'sampled' });
+              }}
+            >
+              离散采样
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {useSvFunc ? (
+        <div className="field-group">
+          <div className="field-label-row">
+            <label className="field-label" htmlFor="input-arg-maxfuncdiv">
+              拟合最高分音
+            </label>
+          </div>
+          <div className="divisions-row">
+            <NumericInput
+              id="input-arg-maxfuncdiv"
+              className="dark-input"
+              value={argConfig.maxFuncDiv}
+              mode="integer"
+              allowNegative={false}
+              min={4}
+              max={4096}
+              fallback={64}
+              onCommit={(maxFuncDiv) => onArgChange({ maxFuncDiv })}
+            />
+            <div className="preset-group" role="group">
+              {MAX_FUNC_DIV_PRESETS.map((d) => (
+                <button
+                  key={d}
+                  type="button"
+                  className={`preset-btn preset-btn-sm ${argConfig.maxFuncDiv === d ? 'active' : ''}`}
+                  onClick={() => {
+                    playTap();
+                    onArgChange({ maxFuncDiv: d });
+                  }}
+                >
+                  {d}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div className="field-group">
+          <div className="field-label-row">
+            <label className="field-label" htmlFor="input-arg-samplediv">
+              采样分音
+            </label>
+          </div>
+          <div className="divisions-row">
+            <NumericInput
+              id="input-arg-samplediv"
+              className="dark-input"
+              value={argConfig.sampleDiv}
+              mode="integer"
+              allowNegative={false}
+              min={1}
+              max={4096}
+              fallback={64}
+              onCommit={(sampleDiv) => onArgChange({ sampleDiv })}
+            />
+            <div className="preset-group" role="group">
+              {SAMPLE_DIV_PRESETS.map((d) => (
+                <button
+                  key={d}
+                  type="button"
+                  className={`preset-btn preset-btn-sm ${argConfig.sampleDiv === d ? 'active' : ''}`}
+                  onClick={() => {
+                    playTap();
+                    onArgChange({ sampleDiv: d });
+                  }}
+                >
+                  {d}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Pre-Advance ("预行进") Duration — 0 means pure independent staggered approach */}
       <div className="field-group">
         <div className="field-label-row">
@@ -890,36 +1071,6 @@ export const ArgConfigSection: React.FC<ArgConfigSectionProps> = ({
 
                 <div className="field-group">
                   <div className="field-label-row">
-                    <span className="field-label">预行进 SV 输出方式</span>
-                    <div className="mini-segment" role="group" aria-label="预行进 SV 输出方式">
-                      <button
-                        type="button"
-                        className={`mini-seg-btn seg-cyan ${preUseSvFunc ? 'active' : ''}`}
-                        onClick={() => {
-                          if (!preUseSvFunc) playTap();
-                          onActiveCurveTargetChange('pre');
-                          onArgPreChange({ svSynthesisMode: 'sv_func' });
-                        }}
-                      >
-                        SV 函数
-                      </button>
-                      <button
-                        type="button"
-                        className={`mini-seg-btn seg-cyan ${!preUseSvFunc ? 'active' : ''}`}
-                        onClick={() => {
-                          if (preUseSvFunc) playTap();
-                          onActiveCurveTargetChange('pre');
-                          onArgPreChange({ svSynthesisMode: 'sampled' });
-                        }}
-                      >
-                        离散采样
-                      </button>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="field-group">
-                  <div className="field-label-row">
                     <span className="field-label">
                       {isPrePosMode ? '预行进运动曲线模式' : '预行进 SV 曲线模式'}
                     </span>
@@ -949,86 +1100,6 @@ export const ArgConfigSection: React.FC<ArgConfigSectionProps> = ({
                     </div>
                   </div>
                 </div>
-
-                {preUseSvFunc ? (
-                  !isPreDirectNativeEasing && (
-                    <div className="field-group">
-                      <div className="field-label-row">
-                        <label className="field-label" htmlFor="input-arg-pre-maxfuncdiv">
-                          拟合最高分音
-                        </label>
-                      </div>
-                      <div className="divisions-row">
-                        <NumericInput
-                          id="input-arg-pre-maxfuncdiv"
-                          className="dark-input"
-                          value={pre.maxFuncDiv}
-                          mode="integer"
-                          allowNegative={false}
-                          min={4}
-                          max={4096}
-                          fallback={64}
-                          onCommit={(maxFuncDiv) => onArgPreChange({ maxFuncDiv })}
-                        />
-                        <div className="preset-group" role="group">
-                          {MAX_FUNC_DIV_PRESETS.map((d) => (
-                            <button
-                              key={d}
-                              type="button"
-                              className={`preset-btn preset-btn-sm ${
-                                pre.maxFuncDiv === d ? 'active' : ''
-                              }`}
-                              onClick={() => {
-                                playTap();
-                                onArgPreChange({ maxFuncDiv: d });
-                              }}
-                            >
-                              {d}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    </div>
-                  )
-                ) : (
-                  <div className="field-group">
-                    <div className="field-label-row">
-                      <label className="field-label" htmlFor="input-arg-pre-samplediv">
-                        采样分音
-                      </label>
-                    </div>
-                    <div className="divisions-row">
-                      <NumericInput
-                        id="input-arg-pre-samplediv"
-                        className="dark-input"
-                        value={pre.sampleDiv}
-                        mode="integer"
-                        allowNegative={false}
-                        min={1}
-                        max={4096}
-                        fallback={64}
-                        onCommit={(sampleDiv) => onArgPreChange({ sampleDiv })}
-                      />
-                      <div className="preset-group" role="group">
-                        {SAMPLE_DIV_PRESETS.map((d) => (
-                          <button
-                            key={d}
-                            type="button"
-                            className={`preset-btn preset-btn-sm ${
-                              pre.sampleDiv === d ? 'active' : ''
-                            }`}
-                            onClick={() => {
-                              playTap();
-                              onArgPreChange({ sampleDiv: d });
-                            }}
-                          >
-                            {d}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-                )}
 
                 {isPrePosMode && (
                   <>
@@ -1442,77 +1513,7 @@ export const ArgConfigSection: React.FC<ArgConfigSectionProps> = ({
         )}
       </div>
 
-      {/* Group Slot Count */}
-      <div className="field-group">
-        <div className="field-label-row">
-          <label className="field-label" htmlFor="input-arg-group">
-            分组槽位数
-          </label>
-          <span className="meta-muted">空槽计入分组，全空组自动忽略</span>
-        </div>
-        <div className="divisions-row">
-          <NumericInput
-            id="input-arg-group"
-            className="dark-input"
-            value={argConfig.groupSlotCount}
-            mode="integer"
-            allowNegative={false}
-            min={1}
-            max={256}
-            fallback={1}
-            onCommit={(groupSlotCount) => onArgChange({ groupSlotCount })}
-          />
-          <div className="preset-group" role="group">
-            {GROUP_SLOT_PRESETS.map((n) => (
-              <button
-                key={n}
-                type="button"
-                className={`preset-btn preset-btn-sm ${argConfig.groupSlotCount === n ? 'active' : ''}`}
-                onClick={() => {
-                  playTap();
-                  onArgChange({ groupSlotCount: n });
-                }}
-              >
-                {n}槽
-              </button>
-            ))}
-          </div>
-        </div>
-      </div>
-
-      {/* Target Note Type Filter */}
-      <div className="field-group">
-        <div className="field-label-row">
-          <span className="field-label">应用音符类型</span>
-          <span className="meta-muted">未选中类型留在原流</span>
-        </div>
-        <div className="quick-target-grid" role="group" aria-label="应用音符类型">
-          <button
-            type="button"
-            className={`quick-target-btn global-btn ${isGlobalTarget ? 'active' : ''}`}
-            aria-pressed={isGlobalTarget}
-            onClick={() => handleTargetClick('global')}
-          >
-            全部
-          </button>
-          {ARG_NOTE_TARGETS.map((tg) => {
-            const active = argConfig.targets.includes(tg.id);
-            return (
-              <button
-                key={tg.id}
-                type="button"
-                className={`quick-target-btn ${active ? 'active' : ''}`}
-                aria-pressed={active}
-                onClick={() => handleTargetClick(tg.id)}
-              >
-                {tg.label}
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      {/* SV Control Mode & Synthesis Mode — keep all 3 mode toggles pinned at the top */}
+      {/* Main Arg SV Curve Panel (output mode is now unified at top) */}
       <div
         className={`curve-config-section ${
           activeCurveTarget === 'main' ? 'arg-curve-active' : ''
@@ -1547,35 +1548,7 @@ export const ArgConfigSection: React.FC<ArgConfigSectionProps> = ({
           </div>
         </div>
 
-        <div className="field-group">
-          <div className="field-label-row">
-            <span className="field-label">SV 输出方式</span>
-            <div className="mini-segment" role="group" aria-label="SV 输出方式">
-              <button
-                type="button"
-                className={`mini-seg-btn seg-cyan ${useSvFunc ? 'active' : ''}`}
-                onClick={() => {
-                  if (!useSvFunc) playTap();
-                  onArgChange({ svSynthesisMode: 'sv_func' });
-                }}
-              >
-                SV 函数
-              </button>
-              <button
-                type="button"
-                className={`mini-seg-btn seg-cyan ${!useSvFunc ? 'active' : ''}`}
-                onClick={() => {
-                  if (useSvFunc) playTap();
-                  onArgChange({ svSynthesisMode: 'sampled' });
-                }}
-              >
-                离散采样
-              </button>
-            </div>
-          </div>
-        </div>
-
-        {/* Curve vs Formula Switch (pinned as 3rd toggle row before conditional inputs) */}
+        {/* Curve vs Formula Switch */}
         <div className="field-group">
           <div className="field-label-row">
             <span className="field-label">{isPosMode ? '运动曲线模式' : 'SV 曲线模式'}</span>
@@ -1603,83 +1576,6 @@ export const ArgConfigSection: React.FC<ArgConfigSectionProps> = ({
             </div>
           </div>
         </div>
-
-        {/* Conditional numeric inputs placed BELOW the 3 toggle rows */}
-        {useSvFunc ? (
-          !isDirectNativeEasing && (
-            <div className="field-group">
-              <div className="field-label-row">
-                <label className="field-label" htmlFor="input-arg-maxfuncdiv">
-                  拟合最高分音
-                </label>
-              </div>
-              <div className="divisions-row">
-                <NumericInput
-                  id="input-arg-maxfuncdiv"
-                  className="dark-input"
-                  value={argConfig.maxFuncDiv}
-                  mode="integer"
-                  allowNegative={false}
-                  min={4}
-                  max={4096}
-                  fallback={64}
-                  onCommit={(maxFuncDiv) => onArgChange({ maxFuncDiv })}
-                />
-                <div className="preset-group" role="group">
-                  {MAX_FUNC_DIV_PRESETS.map((d) => (
-                    <button
-                      key={d}
-                      type="button"
-                      className={`preset-btn preset-btn-sm ${argConfig.maxFuncDiv === d ? 'active' : ''}`}
-                      onClick={() => {
-                        playTap();
-                        onArgChange({ maxFuncDiv: d });
-                      }}
-                    >
-                      {d}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            </div>
-          )
-        ) : (
-          <div className="field-group">
-            <div className="field-label-row">
-              <label className="field-label" htmlFor="input-arg-samplediv">
-                采样分音
-              </label>
-            </div>
-            <div className="divisions-row">
-              <NumericInput
-                id="input-arg-samplediv"
-                className="dark-input"
-                value={argConfig.sampleDiv}
-                mode="integer"
-                allowNegative={false}
-                min={1}
-                max={4096}
-                fallback={64}
-                onCommit={(sampleDiv) => onArgChange({ sampleDiv })}
-              />
-              <div className="preset-group" role="group">
-                {SAMPLE_DIV_PRESETS.map((d) => (
-                  <button
-                    key={d}
-                    type="button"
-                    className={`preset-btn preset-btn-sm ${argConfig.sampleDiv === d ? 'active' : ''}`}
-                    onClick={() => {
-                      playTap();
-                      onArgChange({ sampleDiv: d });
-                    }}
-                  >
-                    {d}
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-        )}
 
         {/* SPAWN & DESTROY when in note_position mode */}
         {isPosMode && (
@@ -1941,6 +1837,240 @@ export const ArgConfigSection: React.FC<ArgConfigSectionProps> = ({
           </div>
         )}
       </div>
+
+      {/* Optional Post-Hit SV ("击打后 SV", direct SV curve/formula only) */}
+      <div className="field-group">
+        <label
+          className="preserve-check"
+          title={'在每条音符流中，从该组首个槽位（即使首槽为空）被击打的时刻起，至该组最后一个音符持续时间结束之间应用额外的 SV 曲线（仅支持直接调控 SV）'}
+        >
+          <input
+            type="checkbox"
+            checked={argConfig.postHitEnabled}
+            onChange={(e) => {
+              const next = e.target.checked;
+              playToggle(next);
+              if (!next && activeCurveTarget === 'post') {
+                onActiveCurveTargetChange('main');
+              } else if (next) {
+                onActiveCurveTargetChange('post');
+              }
+              onArgChange({ postHitEnabled: next });
+            }}
+          />
+          <span className="preserve-check-box" aria-hidden="true">
+            {argConfig.postHitEnabled && <Check size={11} strokeWidth={3} />}
+          </span>
+          <span className="preserve-check-label">启用击打后 SV</span>
+        </label>
+      </div>
+
+      {argConfig.postHitEnabled && (
+        <div
+          className={`curve-config-section ${
+            activeCurveTarget === 'post' ? 'arg-curve-active' : ''
+          }`}
+          onMouseDown={() => {
+            if (activeCurveTarget !== 'post') onActiveCurveTargetChange('post');
+          }}
+        >
+          <div className="field-group">
+            <div className="field-label-row">
+              <span className="field-label">
+                <span>击打后 SV 曲线</span>
+                {activeCurveTarget === 'post' && (
+                  <span className="pill pill-cyan">当前预览</span>
+                )}
+              </span>
+              <div className="mini-segment" role="group" aria-label="击打后 SV 曲线模式">
+                <button
+                  type="button"
+                  className={`mini-seg-btn seg-cyan ${
+                    argConfig.postHitMode === 'curve' ? 'active' : ''
+                  }`}
+                  onClick={() => {
+                    if (argConfig.postHitMode !== 'curve') playTap();
+                    onActiveCurveTargetChange('post');
+                    onArgChange({ postHitMode: 'curve' });
+                  }}
+                >
+                  独立曲线
+                </button>
+                <button
+                  type="button"
+                  className={`mini-seg-btn seg-cyan ${
+                    argConfig.postHitMode === 'formula' ? 'active' : ''
+                  }`}
+                  onClick={() => {
+                    if (argConfig.postHitMode !== 'formula') playTap();
+                    onActiveCurveTargetChange('post');
+                    onArgChange({ postHitMode: 'formula' });
+                  }}
+                >
+                  函数
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {argConfig.postHitMode === 'curve' ? (
+            <>
+              <div className="field-group">
+                <label className="field-label" htmlFor="select-arg-post-easing">
+                  {UI_TEXT.config.easingLabel}
+                </label>
+                <div className="select-wrap">
+                  <select
+                    id="select-arg-post-easing"
+                    className="dark-select"
+                    value={postCh.easingId}
+                    onChange={(e) => {
+                      playTap();
+                      onActiveCurveTargetChange('post');
+                      onArgPostChannelChange({ easingId: e.target.value });
+                    }}
+                  >
+                    {EASING_GROUPS.map((group) => (
+                      <optgroup
+                        key={group.group}
+                        label={group.group}
+                        style={{ background: 'var(--bg-well)', color: 'var(--text-secondary)' }}
+                      >
+                        {group.items.map((item) => (
+                          <option
+                            key={item.id}
+                            value={item.id}
+                            style={{ background: 'var(--bg-card)', color: 'var(--text-primary)' }}
+                          >
+                            {item.selectLabel}
+                          </option>
+                        ))}
+                      </optgroup>
+                    ))}
+                  </select>
+                  <ChevronDown size={15} className="select-chevron" />
+                </div>
+                <div className="meta-line">
+                  <span className={`pill ${postCh.useBezierEdit ? 'pill-purple' : 'pill-cyan'}`}>
+                    {postCh.useBezierEdit ? UI_TEXT.curve.modeBezier : UI_TEXT.curve.modeMath}
+                  </span>
+                  <span className="meta-muted" title={postEasing.cssText ?? postEasing.subtitle}>
+                    {postCh.useBezierEdit
+                      ? formatPiecewiseBezierCss(postCh.bezierAnchors)
+                      : postEasing.cssText ?? UI_TEXT.curve.mathFormulaFallback}
+                  </span>
+                </div>
+                {postEasing.supportsPower && !postCh.useBezierEdit && (
+                  <div className="divisions-row">
+                    <NumericInput
+                      className="dark-input"
+                      value={postCh.power}
+                      mode="decimal"
+                      allowNegative={false}
+                      min={0.2}
+                      max={20}
+                      fallback={2}
+                      onCommit={(power) => onArgPostChannelChange({ power })}
+                    />
+                    <div className="preset-group">
+                      {POWER_PRESETS.map((p) => (
+                        <button
+                          key={p}
+                          type="button"
+                          className={`preset-btn preset-btn-sm ${
+                            Math.abs(postCh.power - p) < 0.01 ? 'active' : ''
+                          }`}
+                          onClick={() => {
+                            playTap();
+                            onArgPostChannelChange({ power: p });
+                          }}
+                        >
+                          {p}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="two-col">
+                <div className="field-group">
+                  <label className="field-label" htmlFor="input-arg-post-left">
+                    起始 SV
+                  </label>
+                  <NumericInput
+                    id="input-arg-post-left"
+                    className="dark-input"
+                    value={postCh.leftValue}
+                    mode="decimal"
+                    allowNegative
+                    fallback={1}
+                    onCommit={(leftValue) => onArgPostChannelChange({ leftValue })}
+                  />
+                </div>
+                <div className="field-group">
+                  <label className="field-label" htmlFor="input-arg-post-right">
+                    结束 SV
+                  </label>
+                  <NumericInput
+                    id="input-arg-post-right"
+                    className="dark-input"
+                    value={postCh.rightValue}
+                    mode="decimal"
+                    allowNegative
+                    fallback={1}
+                    onCommit={(rightValue) => onArgPostChannelChange({ rightValue })}
+                  />
+                </div>
+              </div>
+
+              <div
+                className="toggle-card compact"
+                role="switch"
+                aria-checked={postCh.useBezierEdit}
+                tabIndex={0}
+                onClick={() => {
+                  const next = !postCh.useBezierEdit;
+                  playToggle(next);
+                  onActiveCurveTargetChange('post');
+                  onArgPostChannelChange({ useBezierEdit: next });
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    const next = !postCh.useBezierEdit;
+                    playToggle(next);
+                    onActiveCurveTargetChange('post');
+                    onArgPostChannelChange({ useBezierEdit: next });
+                  }
+                }}
+              >
+                <div className={`switch-track ${postCh.useBezierEdit ? 'checked' : ''}`}>
+                  <div className="switch-thumb" />
+                </div>
+                <div className="toggle-title">{UI_TEXT.config.bezierToggleTitle}</div>
+              </div>
+            </>
+          ) : (
+            <div className="field-group">
+              <div className="field-label-row">
+                <span className="field-label">击打后 SV 函数 sv(t)</span>
+              </div>
+              <FormulaEditor
+                value={argConfig.postHitFormula}
+                prefixName="sv"
+                prefixColorClass="var-x"
+                availableVars={['t']}
+                error={postFormulaErr}
+                onChange={(postHitFormula) => {
+                  onActiveCurveTargetChange('post');
+                  onArgChange({ postHitFormula });
+                }}
+              />
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Line Wrap (for split note streams; separator comment line is NEVER wrapped) */}
       <div className="field-group">

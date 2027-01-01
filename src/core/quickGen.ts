@@ -25,7 +25,7 @@ import {
   DEFAULT_SPAWN_RADIUS,
   toViewNoteSpeed,
 } from './noteMonitorSim';
-import { analyzeAlphaOutput } from './alphaSyntax';
+import { analyzeAlphaOutput, findKnownAlphaTagEnd } from './alphaSyntax';
 import { compileMathExpression, generateRandomSeed } from './mathExpr';
 import {
   SvFuncSegment,
@@ -76,6 +76,14 @@ export interface QuickPositionConfig {
   flipAnglevOnNegSv: boolean;
   /** Slide mode: base angle (deg) used when SV is positive */
   flipAnglevBaseDeg: number;
+  /** Slide mode: apply extra effects/notes synchronously when switching to positive SV */
+  flipAnglevPosFxEnabled: boolean;
+  /** Slide mode: extra single-slot effects/notes emitted on positive SV switch */
+  flipAnglevPosFxText: string;
+  /** Slide mode: apply extra effects/notes synchronously when switching to negative SV */
+  flipAnglevNegFxEnabled: boolean;
+  /** Slide mode: extra single-slot effects/notes emitted on negative SV switch */
+  flipAnglevNegFxText: string;
   /** Duration expression: beat fraction like "1:1" / "2:1" or positive seconds like "1.5" */
   durationExpr: string;
   spawnRadius: number;
@@ -193,16 +201,133 @@ export function resolveQuickDuration(
   };
 }
 
+/** Format half-division beat duration: even div D -> (D/2):1 (e.g. 64 -> 32:1), odd D -> D:2 */
+export function formatQuickHalfDivDur(rawDiv: number): string {
+  const d = Math.max(2, Math.round(Number(rawDiv) || 64));
+  return d % 2 === 0 ? `${d / 2}:1` : `${d}:2`;
+}
+
+/** Build the default synchronized flip effect `<ALPHA*(0,1,halfDiv,linear)>` */
+export function buildDefaultSlideFlipFxText(rawDiv: number): string {
+  return `<ALPHA*(0,1,${formatQuickHalfDivDur(rawDiv)},linear)>`;
+}
+
+export interface SlideFlipFxValidation {
+  ok: boolean;
+  error?: string;
+  warning?: string;
+}
+
+/**
+ * Validate single-slot synchronized effect/note input for Slide positive/negative SV switches.
+ * Allows any valid Alpha `<CMD*...>` effects and/or Simai/Alpha notes,
+ * but strictly forbids slot commas `,`, newlines, `{div}`, `(bpm)`, `@` stream markers, and `||` comments.
+ */
+export function validateSlideFlipSyncEffectText(rawText: string): SlideFlipFxValidation {
+  const trimmed = rawText.trim();
+  if (!trimmed) return { ok: true };
+  if (/[\r\n]/.test(rawText)) {
+    return { ok: false, error: '不支持换行符，请保持单行输入' };
+  }
+
+  // Scan outside `<CMD*...>`, `[...]`, and `|*...*|` to ensure:
+  // 1) No slot delimiters (`,`), timing/stream directives (`{...}`, `(...)`, `@`), or `||` comments
+  // 2) Notes appear ONLY at the end (no `<CMD*...>` tag may appear after a note token)
+  const len = trimmed.length;
+  let i = 0;
+  let seenNoteContent = false;
+  while (i < len) {
+    const ch = trimmed[i];
+    if (ch === ' ' || ch === '\t') {
+      i++;
+      continue;
+    }
+    if (ch === '|' && trimmed[i + 1] === '*') {
+      const end = trimmed.indexOf('*|', i + 2);
+      if (end === -1) {
+        return { ok: false, error: '块注释 "|*" 未闭合' };
+      }
+      i = end + 2;
+      continue;
+    }
+    if (ch === '|' && trimmed[i + 1] === '|') {
+      return { ok: false, error: '不允许包含行注释 “||”，以免注释掉同槽后续内容' };
+    }
+    if (ch === '<') {
+      const close = findKnownAlphaTagEnd(trimmed, i);
+      if (close !== -1) {
+        if (seenNoteContent) {
+          return {
+            ok: false,
+            error: '音符必须位于效果指令末尾，不允许在音符后继续写效果指令',
+          };
+        }
+        i = close + 1;
+        continue;
+      }
+    }
+    if (ch === '[') {
+      let depth = 0;
+      let close = -1;
+      for (let k = i; k < len; k++) {
+        if (trimmed[k] === '[') depth++;
+        else if (trimmed[k] === ']') {
+          depth--;
+          if (depth === 0) {
+            close = k;
+            break;
+          }
+        }
+      }
+      if (close !== -1) {
+        seenNoteContent = true;
+        i = close + 1;
+        continue;
+      }
+    }
+    if (ch === ',') {
+      return { ok: false, error: '不允许包含槽位逗号 “,”，请仅填写单槽内的效果指令或音符' };
+    }
+    if (ch === '{' || ch === '}') {
+      return { ok: false, error: '不允许包含分音记号 “{...}”，请仅填写单槽内的效果指令或音符' };
+    }
+    if (ch === '(' || ch === ')') {
+      return { ok: false, error: '不允许包含 BPM 记号 “(...)”，请仅填写单槽内的效果指令或音符' };
+    }
+    if (ch === '@') {
+      return { ok: false, error: '不允许包含音符流或段落标记 “@”' };
+    }
+    seenNoteContent = true;
+    i++;
+  }
+
+  const rep = analyzeAlphaOutput(`${trimmed},`);
+  const firstErr = rep.issues.find((x) => x.severity === 'error');
+  if (firstErr) {
+    return { ok: false, error: `语法错误：${firstErr.message}` };
+  }
+  const firstWarn = rep.issues.find((x) => x.severity === 'warning');
+  if (firstWarn) {
+    return { ok: true, warning: firstWarn.message };
+  }
+  return { ok: true };
+}
+
 export function createDefaultQuickPositionConfig(): QuickPositionConfig {
   const defaultEasing = EASING_MAP['linear'] ?? EASINGS[0];
+  const defaultFlipFx = buildDefaultSlideFlipFxText(512);
   return {
     positionMode: 'tap',
     bpm: 120,
     div: 64,
-    useSvFunction: false,
+    useSvFunction: true,
     maxFuncDiv: 512,
     flipAnglevOnNegSv: false,
     flipAnglevBaseDeg: 0,
+    flipAnglevPosFxEnabled: false,
+    flipAnglevPosFxText: defaultFlipFx,
+    flipAnglevNegFxEnabled: false,
+    flipAnglevNegFxText: defaultFlipFx,
     durationExpr: '1:1',
     spawnRadius: DEFAULT_SPAWN_RADIUS,
     destroyRadius: DEFAULT_DESTROY_RADIUS,
@@ -244,16 +369,26 @@ export function areQuickPositionConfigsEqualIgnoringSeed(
 }
 
 export function cloneQuickPositionConfig(cfg: QuickPositionConfig): QuickPositionConfig {
+  const base = createDefaultQuickPositionConfig();
+  const ch = cfg.channel ?? base.channel;
   return {
+    ...base,
     ...cfg,
-    targets: [...cfg.targets],
+    targets: Array.isArray(cfg.targets) ? [...cfg.targets] : [...base.targets],
     channel: {
-      ...cfg.channel,
-      bezierAnchors: cfg.channel.bezierAnchors.map((a) => ({
-        ...a,
-        inHandle: { ...a.inHandle },
-        outHandle: { ...a.outHandle },
-      })),
+      ...base.channel,
+      ...ch,
+      bezierAnchors: Array.isArray(ch.bezierAnchors)
+        ? ch.bezierAnchors.map((a) => ({
+            ...a,
+            inHandle: { ...a.inHandle },
+            outHandle: { ...a.outHandle },
+          }))
+        : base.channel.bezierAnchors.map((a) => ({
+            ...a,
+            inHandle: { ...a.inHandle },
+            outHandle: { ...a.outHandle },
+          })),
     },
   };
 }
@@ -586,6 +721,23 @@ export function generateQuickPositionResult(
     const slideHeaderNote = formatSlideHeaderNote(durRes, qcfg.durationExpr, bpm);
     const flipEnabled = Boolean(qcfg.flipAnglevOnNegSv);
     const baseAngleDeg = Number.isFinite(qcfg.flipAnglevBaseDeg) ? qcfg.flipAnglevBaseDeg : 0;
+    const posFxEnabled = flipEnabled && Boolean(qcfg.flipAnglevPosFxEnabled);
+    const negFxEnabled = flipEnabled && Boolean(qcfg.flipAnglevNegFxEnabled);
+    const posFxText = posFxEnabled ? (qcfg.flipAnglevPosFxText ?? '').trim() : '';
+    const negFxText = negFxEnabled ? (qcfg.flipAnglevNegFxText ?? '').trim() : '';
+
+    if (posFxEnabled && posFxText) {
+      const posCheck = validateSlideFlipSyncEffectText(posFxText);
+      if (!posCheck.ok) {
+        return makeErrorResult(`切换为正流速同步效果有误：${posCheck.error}`, sampleSteps + 1);
+      }
+    }
+    if (negFxEnabled && negFxText) {
+      const negCheck = validateSlideFlipSyncEffectText(negFxText);
+      if (!negCheck.ok) {
+        return makeErrorResult(`切换为负流速同步效果有误：${negCheck.error}`, sampleSteps + 1);
+      }
+    }
 
     if (useSvFunc) {
       const p0 = samples[0]?.valMap[QUICK_POS_VAR_ID] ?? 0;
@@ -650,7 +802,13 @@ export function generateQuickPositionResult(
       }
 
       const extraTagsAtTick = flipEnabled
-        ? buildAnglevFlipEventsForSegments(allSegments, baseAngleDeg, precision)
+        ? buildAnglevFlipEventsForSegments(
+            allSegments,
+            baseAngleDeg,
+            precision,
+            posFxText,
+            negFxText
+          )
         : undefined;
 
       items = emitSvFuncSegmentItems({
@@ -718,17 +876,17 @@ export function generateQuickPositionResult(
 
       items = [];
       for (let k = 0; k < K; k++) {
-        let anglevStr = '';
+        let flipSuffix = '';
         if (flipEnabled) {
           if (svNums[k] > 1e-7 && lastSign !== 1) {
-            anglevStr = posAnglev;
+            flipSuffix = `${posAnglev}${posFxText}`;
             lastSign = 1;
           } else if (svNums[k] < -1e-7 && lastSign !== -1) {
-            anglevStr = negAnglev;
+            flipSuffix = `${negAnglev}${negFxText}`;
             lastSign = -1;
           }
         }
-        items.push(`${anglevStr}${emitCmd('SV', svStrs[k])},`);
+        items.push(`${emitCmd('SV', svStrs[k])}${flipSuffix},`);
       }
       svCountLabel = `${K}项SV`;
 

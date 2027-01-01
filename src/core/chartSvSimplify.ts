@@ -513,6 +513,14 @@ interface RefChannelTrajectory {
   ts: Float64Array;
   /** Exact cumulative SV integral `I_orig(t) = ∫_0^t SV_orig(τ) dτ` */
   cumI: Float64Array;
+  /** Exact mean original SV on each grid cell `[ts[m], ts[m+1]]` */
+  segAvgSv: Float64Array;
+  /** 1 if cell `[ts[m], ts[m+1]]` belongs to a contiguous static freeze (`|SV_orig| < 1e-4`, dur >= 25ms) */
+  freezeCellMask: Uint8Array;
+  /** 1 if cell lies inside a short (< 45ms) original transition (exempt from instantaneous velocity RMS penalty) */
+  shortTransCellMask: Uint8Array;
+  /** Time-weighted RMS of original SV over the run (floored at 1.0) */
+  rmsOrigSv: number;
   /** Reference steady-state SV at stream end `T_end` */
   endSv: number;
   /** Reference maximum |SV| encountered in the original channel */
@@ -525,6 +533,22 @@ interface RefChannelTrajectory {
   errorScaleSpan: number;
   /** Whether this channel is `slide` (normalized progress scale) */
   isSlideChannel: boolean;
+}
+
+/**
+ * Perceptually calibrated radial error budget for `tolerancePct` in `[0, 100]`:
+ * - 0%   -> 0.000 r (strictly lossless)
+ * - 2%   -> 0.010 r (~0.27% of track, visually imperceptible)
+ * - 5%   -> 0.029 r (~0.82% of track, very faithful)
+ * - 10%  -> 0.074 r (~2.08% of track)
+ * - 25%  -> 0.304 r (~8.50% of track)
+ * - 50%  -> 1.001 r (~28.0% of track)
+ * - 100% -> 3.575 r (100% of track)
+ */
+function computePerceptualAllowedRadius(tolerancePct: number, errorScaleSpan: number): number {
+  const p = Math.max(0, Math.min(100, tolerancePct)) / 100;
+  if (p <= 0) return 0;
+  return errorScaleSpan * (0.2 * p + 0.8 * p * p);
 }
 
 /**
@@ -698,6 +722,67 @@ function buildRefTrajectoryForRun(
   const cumI = new Float64Array(ts.length);
   const endSv = evaluateEventListIntegralOnGrid(runEvents, initVal, ts, cumI);
 
+  // Precompute per-cell average original SV, freeze spans, short-transition spans, and RMS velocity
+  const cellCount = Math.max(1, ts.length - 1);
+  const segAvgSv = new Float64Array(cellCount);
+  const freezeCellMask = new Uint8Array(cellCount);
+  const shortTransCellMask = new Uint8Array(cellCount);
+
+  const shortTransSpans: Array<{ a: number; b: number }> = [];
+  for (let i = 0; i < runEvents.length; i++) {
+    const ev = runEvents[i];
+    if (ev.value.kind === 'transition') {
+      const nextEvT = i + 1 < runEvents.length ? runEvents[i + 1].timeSec : runEndSec;
+      const effDur = Math.min(ev.value.trans.durSec, Math.max(0, nextEvT - ev.timeSec));
+      if (effDur > 1e-7 && effDur <= 0.048) {
+        shortTransSpans.push({ a: ev.timeSec, b: ev.timeSec + effDur });
+      }
+    }
+  }
+
+  let totalDur = 0;
+  let sumSqWeighted = 0;
+  let freezeRunStart = -1;
+  let freezeRunDur = 0;
+  const markFreezeRun = (startIdx: number, endIdx: number, dur: number) => {
+    if (startIdx >= 0 && dur >= 0.025) {
+      for (let k = startIdx; k < endIdx; k++) freezeCellMask[k] = 1;
+    }
+  };
+
+  for (let m = 0; m < cellCount; m++) {
+    const dt = ts[m + 1] - ts[m];
+    const avg = dt > 1e-11 ? (cumI[m + 1] - cumI[m]) / dt : 0;
+    segAvgSv[m] = avg;
+    if (dt > 0) {
+      totalDur += dt;
+      sumSqWeighted += avg * avg * dt;
+    }
+    if (Math.abs(avg) < 1e-4) {
+      if (freezeRunStart < 0) {
+        freezeRunStart = m;
+        freezeRunDur = dt;
+      } else {
+        freezeRunDur += dt;
+      }
+    } else {
+      markFreezeRun(freezeRunStart, m, freezeRunDur);
+      freezeRunStart = -1;
+      freezeRunDur = 0;
+    }
+    if (shortTransSpans.length > 0) {
+      const mid = 0.5 * (ts[m] + ts[m + 1]);
+      for (let s = 0; s < shortTransSpans.length; s++) {
+        if (mid >= shortTransSpans[s].a - 1e-7 && mid <= shortTransSpans[s].b + 1e-7) {
+          shortTransCellMask[m] = 1;
+          break;
+        }
+      }
+    }
+  }
+  markFreezeRun(freezeRunStart, cellCount, freezeRunDur);
+  const rmsOrigSv = Math.max(1, totalDur > 1e-9 ? Math.sqrt(sumSqWeighted / totalDur) : 1);
+
   // Locate note checkpoints in this run
   const isSlideChannel = target === 'slide' || target === 'slidestar';
   const noteChecks: Array<{ gridIdx: number; vEff: number }> = [];
@@ -731,6 +816,10 @@ function buildRefTrajectoryForRun(
   return {
     ts,
     cumI,
+    segAvgSv,
+    freezeCellMask,
+    shortTransCellMask,
+    rmsOrigSv,
     endSv,
     maxAbsSv: Math.max(1, maxAbsSv),
     noteChecks,
@@ -741,8 +830,11 @@ function buildRefTrajectoryForRun(
 }
 
 /**
- * Exact O(M) worst-case note radial position deviation for a candidate event list against `ref`.
- * Returns `{ maxErrR, maxErrPct, endSvOk }`.
+ * Exact O(M) multi-criteria fidelity check for a candidate event list against `ref`:
+ * 1) Perceptually calibrated note radial position deviation (`maxErrR <= allowedR`)
+ * 2) Ending steady-state SV continuity (`endSvOk`)
+ * 3) Static freeze (`SV=0`) & sign-reversal protection at low/medium tolerances
+ * 4) Time-weighted velocity shape RMS fidelity (prevents flattening AQ pulses / stutters / Expo ramps)
  */
 function evaluateCandidateExactError(
   candEvents: ReadonlyArray<ChannelSvEvent>,
@@ -750,26 +842,27 @@ function evaluateCandidateExactError(
   ref: RefChannelTrajectory,
   tolerancePct: number,
   scratchCumI: Float64Array
-): { maxErrR: number; maxErrPct: number; endSvOk: boolean } {
+): { maxErrR: number; maxErrPct: number; endSvOk: boolean; shapeOk: boolean; accepted: boolean } {
   const candEndSv = evaluateEventListIntegralOnGrid(candEvents, initVal, ref.ts, scratchCumI);
   const M = ref.ts.length;
-  const maxAllowedR = (tolerancePct / 100) * ref.errorScaleSpan;
+  const p = Math.max(0, Math.min(100, tolerancePct)) / 100;
+  const maxAllowedR = computePerceptualAllowedRadius(tolerancePct, ref.errorScaleSpan);
 
-  // Check ending steady-state SV continuity so snippet remains safe when spliced into a chart
+  // 1. Check ending steady-state SV continuity so snippet remains safe when spliced into a chart
   let endSvOk = true;
   if (tolerancePct <= 0) {
     endSvOk = Math.abs(candEndSv - ref.endSv) <= 1e-6;
   } else {
-    // Allow small ending SV difference proportional to tolerance (scaled over ~0.35s lookahead)
-    const endDriftR = Math.abs(candEndSv - ref.endSv) * 0.35 * ref.defaultVEff;
-    endSvOk = endDriftR <= maxAllowedR + 1e-9;
+    const endDriftR = Math.abs(candEndSv - ref.endSv) * 0.4 * ref.defaultVEff;
+    const endRelDiff = Math.abs(candEndSv - ref.endSv) / Math.max(1, Math.abs(ref.endSv));
+    const maxEndRel = 0.45 * p + 1.5 * p * p;
+    endSvOk = endDriftR <= maxAllowedR + 1e-9 && endRelDiff <= maxEndRel + 1e-6;
   }
 
+  // 2. Exact O(M) worst-case note radial position deviation
   let maxErrR = 0;
 
   if (ref.noteChecks.length > 0) {
-    // Linear prefix pass: for each note at `gIdx`, error over [runStart, t_note] is
-    // `vEff * max(ΔI[gIdx] - prefixMin, prefixMax - ΔI[gIdx])`.
     let prefMin = Infinity;
     let prefMax = -Infinity;
     let checkPtr = 0;
@@ -785,12 +878,10 @@ function evaluateCandidateExactError(
         checkPtr++;
       }
     }
-    // Also bound total swing at end of run so trailing SV after the last note cannot drift wildly
     const endDI = scratchCumI[M - 1] - ref.cumI[M - 1];
     const endSwingR = ref.defaultVEff * Math.max(endDI - prefMin, prefMax - endDI);
     if (endSwingR > maxErrR) maxErrR = endSwingR;
   } else {
-    // Pure-SV snippet (no notes in stream): worst-case error for a hypothetical note at ANY time
     let minDI = Infinity;
     let maxDI = -Infinity;
     for (let m = 0; m < M; m++) {
@@ -801,8 +892,61 @@ function evaluateCandidateExactError(
     maxErrR = ref.defaultVEff * (maxDI - minDI);
   }
 
+  // 3. Motion-shape, static-freeze, and sign-reversal fidelity guard
+  let shapeOk = true;
+  if (tolerancePct > 0 && tolerancePct < 99.5) {
+    const protectFreeze = tolerancePct < 40;
+    const protectSign = tolerancePct < 35;
+    const maxFreezeCreepSv = 0.08 * p;
+    const velRmsAllowed = (1.5 * p + 2.0 * p * p) * ref.rmsOrigSv;
+
+    let velErrSqDur = 0;
+    let velTotalDur = 0;
+
+    for (let m = 0; m < M - 1; m++) {
+      const dt = ref.ts[m + 1] - ref.ts[m];
+      if (dt <= 1e-10) continue;
+      const svOrig = ref.segAvgSv[m];
+      const svCand = (scratchCumI[m + 1] - scratchCumI[m]) / dt;
+
+      if (protectFreeze && ref.freezeCellMask[m] === 1) {
+        if (Math.abs(svCand) > maxFreezeCreepSv + 1e-6) {
+          shapeOk = false;
+          break;
+        }
+      }
+
+      if (
+        protectSign &&
+        ref.shortTransCellMask[m] === 0 &&
+        dt >= 0.02 &&
+        Math.abs(svOrig) >= 0.08 &&
+        svOrig * svCand < -1e-4
+      ) {
+        shapeOk = false;
+        break;
+      }
+
+      // Accumulate velocity RMS on sustained cells (excluding short <45ms original transitions
+      // so short transitions can still collapse to exact-integral constants cleanly)
+      if (ref.shortTransCellMask[m] === 0) {
+        const diff = svCand - svOrig;
+        velErrSqDur += diff * diff * dt;
+        velTotalDur += dt;
+      }
+    }
+
+    if (shapeOk && velTotalDur > 1e-9) {
+      const velRms = Math.sqrt(velErrSqDur / velTotalDur);
+      if (velRms > velRmsAllowed + 1e-6) {
+        shapeOk = false;
+      }
+    }
+  }
+
   const maxErrPct = (maxErrR / ref.errorScaleSpan) * 100;
-  return { maxErrR, maxErrPct, endSvOk };
+  const accepted = endSvOk && shapeOk && maxErrR <= maxAllowedR + 1e-9;
+  return { maxErrR, maxErrPct, endSvOk, shapeOk, accepted };
 }
 
 // =========================================================================
@@ -836,14 +980,27 @@ function measureLocalSpanError(
   tB: number,
   ref: RefChannelTrajectory,
   refIA: number,
-  refIB: number
-): { maxLocalSwingSvSec: number; endResidSvSec: number } {
+  refIB: number,
+  tolerancePct: number
+): { maxLocalSwingSvSec: number; endResidSvSec: number; localShapeOk: boolean } {
   const dt = tB - tA;
-  if (dt <= 1e-9) return { maxLocalSwingSvSec: 0, endResidSvSec: 0 };
+  if (dt <= 1e-9) return { maxLocalSwingSvSec: 0, endResidSvSec: 0, localShapeOk: true };
   const samples = 16;
+  const subDt = dt / samples;
   let minD = 0;
   let maxD = 0;
   let endD = 0;
+  let prevCandI = 0;
+  let prevOrigI = 0;
+  let velSqSum = 0;
+  let origSqSum = 0;
+
+  const p = Math.max(0, Math.min(100, tolerancePct)) / 100;
+  const protectFreeze = tolerancePct > 0 && tolerancePct < 40 && dt >= 0.048;
+  const protectSign = tolerancePct > 0 && tolerancePct < 35 && dt >= 0.048;
+  const maxFreezeCreepSv = 0.08 * p;
+  let localShapeOk = true;
+
   for (let k = 1; k <= samples; k++) {
     const t = tA + (dt * k) / samples;
     const candI = integrateChannelValueOver(val, tA, tA, t);
@@ -852,10 +1009,55 @@ function measureLocalSpanError(
     if (d < minD) minD = d;
     if (d > maxD) maxD = d;
     if (k === samples) endD = d;
+
+    const svCand = (candI - prevCandI) / subDt;
+    const svOrig = (origI - prevOrigI) / subDt;
+    prevCandI = candI;
+    prevOrigI = origI;
+
+    // Check whether this sample midpoint sits inside a short (<48ms) original transition
+    const sampleMid = t - 0.5 * subDt;
+    let inShortTrans = false;
+    let lo = 0;
+    let hi = ref.ts.length - 2;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (sampleMid < ref.ts[mid]) hi = mid - 1;
+      else if (sampleMid > ref.ts[mid + 1]) lo = mid + 1;
+      else {
+        inShortTrans = ref.shortTransCellMask[mid] === 1;
+        break;
+      }
+    }
+
+    if (!inShortTrans) {
+      if (protectFreeze && Math.abs(svOrig) < 1e-4 && Math.abs(svCand) > maxFreezeCreepSv + 1e-6) {
+        localShapeOk = false;
+      }
+      if (protectSign && Math.abs(svOrig) >= 0.08 && svOrig * svCand < -1e-4) {
+        localShapeOk = false;
+      }
+      const diff = svCand - svOrig;
+      velSqSum += diff * diff;
+      origSqSum += svOrig * svOrig;
+    }
   }
+
+  // Enforce local velocity RMS on sustained spans (>= 48ms) so DP never merges across sharp
+  // AQ pulses / stutters / Expo knees, while still allowing short transitions (< 48ms) to collapse to const
+  if (localShapeOk && dt >= 0.048 && tolerancePct > 0 && tolerancePct < 99.5) {
+    const localVelRms = Math.sqrt(velSqSum / samples);
+    const localRefScale = Math.max(1, ref.rmsOrigSv, Math.sqrt(origSqSum / samples));
+    const localVelAllowed = (1.6 * p + 2.2 * p * p) * localRefScale;
+    if (localVelRms > localVelAllowed + 1e-6) {
+      localShapeOk = false;
+    }
+  }
+
   return {
     maxLocalSwingSvSec: maxD - minD,
     endResidSvSec: Math.abs(endD),
+    localShapeOk,
   };
 }
 
@@ -909,16 +1111,22 @@ function fitBestCandidateForSpan(
   // Option 0: Omit SV tag completely (keep `prevConstSv`)
   if (prevConstSv !== null) {
     const val: SvChannelValue = { kind: 'const', value: prevConstSv };
-    const { maxLocalSwingSvSec, endResidSvSec } = measureLocalSpanError(
+    const { maxLocalSwingSvSec, endResidSvSec, localShapeOk } = measureLocalSpanError(
       val,
       tA,
       tB,
       ref,
       refIA,
-      refIB
+      refIB,
+      tolerancePct
     );
     const endOk = !isLastSegment || Math.abs(prevConstSv - ref.endSv) <= endSvAllowedDiff;
-    if (endOk && maxLocalSwingSvSec <= localErrBudgetSvSec + 1e-9 && endResidSvSec <= maxEndResid + 1e-9) {
+    if (
+      localShapeOk &&
+      endOk &&
+      maxLocalSwingSvSec <= localErrBudgetSvSec + 1e-9 &&
+      endResidSvSec <= maxEndResid + 1e-9
+    ) {
       consider({ value: val, charCost: 0, omitted: true });
       return best; // 0 chars is unbeatable!
     }
@@ -930,15 +1138,20 @@ function fitBestCandidateForSpan(
     const endOk = !isLastSegment || Math.abs(vRounded - ref.endSv) <= endSvAllowedDiff;
     if (!endOk) continue;
     const val: SvChannelValue = { kind: 'const', value: vRounded };
-    const { maxLocalSwingSvSec, endResidSvSec } = measureLocalSpanError(
+    const { maxLocalSwingSvSec, endResidSvSec, localShapeOk } = measureLocalSpanError(
       val,
       tA,
       tB,
       ref,
       refIA,
-      refIB
+      refIB,
+      tolerancePct
     );
-    if (maxLocalSwingSvSec <= localErrBudgetSvSec + 1e-9 && endResidSvSec <= maxEndResid + 1e-9) {
+    if (
+      localShapeOk &&
+      maxLocalSwingSvSec <= localErrBudgetSvSec + 1e-9 &&
+      endResidSvSec <= maxEndResid + 1e-9
+    ) {
       const charCost = formatSvEntryBody(target, val, dec).length;
       consider({ value: val, charCost });
       break; // Higher decimals won't be shorter
@@ -993,9 +1206,10 @@ function fitBestCandidateForSpan(
         tB,
         ref,
         refIA,
-        refIB
+        refIB,
+        tolerancePct
       );
-      if (rawCheck.maxLocalSwingSvSec > localErrBudgetSvSec * 1.05 + 1e-9) continue;
+      if (!rawCheck.localShapeOk || rawCheck.maxLocalSwingSvSec > localErrBudgetSvSec * 1.05 + 1e-9) continue;
 
       // Try decimal precisions 0..3 from shortest to longest
       for (const dec of [0, 1, 2, 3]) {
@@ -1018,8 +1232,12 @@ function fitBestCandidateForSpan(
         };
         const charCost = formatSvEntryBody(target, val, dec).length;
         if (charCost >= bestCharCost) break;
-        const chk = measureLocalSpanError(val, tA, tB, ref, refIA, refIB);
-        if (chk.maxLocalSwingSvSec <= localErrBudgetSvSec + 1e-9 && chk.endResidSvSec <= maxEndResid + 1e-9) {
+        const chk = measureLocalSpanError(val, tA, tB, ref, refIA, refIB, tolerancePct);
+        if (
+          chk.localShapeOk &&
+          chk.maxLocalSwingSvSec <= localErrBudgetSvSec + 1e-9 &&
+          chk.endResidSvSec <= maxEndResid + 1e-9
+        ) {
           consider({ value: val, charCost });
           break;
         }
@@ -1136,9 +1354,8 @@ function optimizeChannelRun(
     return { events: losslessEvents, maxErrR: err.maxErrR, maxErrPct: err.maxErrPct };
   }
 
-  // Local budget per DP segment: slightly conservative (85% of total) so multi-segment DP
-  // stays safely within exact global budget; greedy polish then uses full 100% of budget!
-  const maxAllowedR = (tol / 100) * ref.errorScaleSpan;
+  // Local budget per DP segment using perceptually calibrated radial error scale
+  const maxAllowedR = computePerceptualAllowedRadius(tol, ref.errorScaleSpan);
   const maxVEff = Math.max(
     ref.defaultVEff,
     ...ref.noteChecks.map((c) => c.vEff)
@@ -1248,11 +1465,9 @@ function optimizeChannelRun(
     bestEvents = [...losslessEvents];
   }
 
-  // Safety gate: verify DP result against EXACT global error metric.
-  // If accumulated tiny rounding drift pushed it over `tol`, fall back to `losslessEvents`
-  // before running global exact-error greedy optimization.
+  // Safety gate: verify DP result against EXACT global multi-criteria fidelity guard.
   let curEval = evaluateCandidateExactError(bestEvents, initVal, ref, tol, scratchCumI);
-  if (!curEval.endSvOk || curEval.maxErrPct > tol + 1e-6) {
+  if (!curEval.accepted) {
     bestEvents = [...losslessEvents];
     curEval = evaluateCandidateExactError(bestEvents, initVal, ref, tol, scratchCumI);
   }
@@ -1267,7 +1482,7 @@ function optimizeChannelRun(
     for (const item of order) {
       const trial = bestEvents.filter((_, i) => i !== item.idx && !removed.has(i));
       const evRes = evaluateCandidateExactError(trial, initVal, ref, tol, scratchCumI);
-      if (evRes.endSvOk && evRes.maxErrPct <= tol + 1e-6) {
+      if (evRes.accepted) {
         removed.add(item.idx);
         curEval = evRes;
       }
@@ -1292,7 +1507,7 @@ function optimizeChannelRun(
       const trial = bestEvents.slice();
       trial[i] = { ...ev, value: candVal };
       const evRes = evaluateCandidateExactError(trial, initVal, ref, tol, scratchCumI);
-      if (evRes.endSvOk && evRes.maxErrPct <= tol + 1e-6) {
+      if (evRes.accepted) {
         bestEvents = trial;
         curEval = evRes;
         break;
@@ -1325,7 +1540,7 @@ function optimizeChannelRun(
         bpmAtStart,
         target,
         ref,
-        (maxAllowedR) / Math.max(1e-6, maxVEff),
+        maxAllowedR / Math.max(1e-6, maxVEff),
         tol,
         null,
         i + 2 === bestEvents.length
@@ -1334,7 +1549,7 @@ function optimizeChannelRun(
         const trial = bestEvents.slice();
         trial.splice(i, 2, { ...evA, value: fitted.value });
         const evRes = evaluateCandidateExactError(trial, initVal, ref, tol, scratchCumI);
-        if (evRes.endSvOk && evRes.maxErrPct <= tol + 1e-6) {
+        if (evRes.accepted) {
           bestEvents = trial;
           curEval = evRes;
           mergedAny = true;
@@ -1357,7 +1572,7 @@ function optimizeChannelRun(
         const trial = bestEvents.slice();
         trial[i] = { ...ev, value: { kind: 'const', value: candV } };
         const evRes = evaluateCandidateExactError(trial, initVal, ref, tol, scratchCumI);
-        if (evRes.endSvOk && evRes.maxErrPct <= tol + 1e-6) {
+        if (evRes.accepted) {
           bestEvents = trial;
           curEval = evRes;
           break;
@@ -1378,7 +1593,7 @@ function optimizeChannelRun(
           value: { kind: 'transition', trans: { ...tr, v0: candV0, v1: curV1 } },
         };
         const evRes = evaluateCandidateExactError(trial, initVal, ref, tol, scratchCumI);
-        if (evRes.endSvOk && evRes.maxErrPct <= tol + 1e-6) {
+        if (evRes.accepted) {
           bestEvents = trial;
           curEval = evRes;
           curV0 = candV0;
@@ -1396,7 +1611,7 @@ function optimizeChannelRun(
           value: { kind: 'transition', trans: { ...tr, v0: curV0, v1: candV1 } },
         };
         const evRes = evaluateCandidateExactError(trial, initVal, ref, tol, scratchCumI);
-        if (evRes.endSvOk && evRes.maxErrPct <= tol + 1e-6) {
+        if (evRes.accepted) {
           bestEvents = trial;
           curEval = evRes;
           curV1 = candV1;
@@ -1417,7 +1632,7 @@ function optimizeChannelRun(
     prevC = ev.value.kind === 'const' ? ev.value.value : ev.value.kind === 'transition' ? null : 1;
   }
   const finalEval = evaluateCandidateExactError(finalClean, initVal, ref, tol, scratchCumI);
-  if (finalEval.endSvOk && finalEval.maxErrPct <= tol + 1e-6) {
+  if (finalEval.accepted) {
     return { events: finalClean, maxErrR: finalEval.maxErrR, maxErrPct: finalEval.maxErrPct };
   }
   return { events: bestEvents, maxErrR: curEval.maxErrR, maxErrPct: curEval.maxErrPct };

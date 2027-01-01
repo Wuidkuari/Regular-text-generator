@@ -145,6 +145,8 @@ export interface SpacingConvertConfig {
   stage1: SpacingStageConfig;
   /** When true (default), Stage 2 is hidden and all streams switch to constant SV = s1(1) at T_split */
   syncAfterFirstHit: boolean;
+  /** When syncAfterFirstHit === false and true, lock Stage 2 start values (spacing & overall SV) to Stage 1's ending values */
+  stage2LinkPrev: boolean;
   /** Tracks whether the user has manually edited Stage 2 curves (prevents auto-overwrite on uncheck) */
   stage2UserEdited: boolean;
   /** Stage 2 (after 1st migrated note hit, editable when syncAfterFirstHit === false): spacing + overall */
@@ -157,9 +159,9 @@ export interface SpacingConvertConfig {
 }
 
 /**
- * Default Stage-1 Overall Position Bezier preset (`cubic-bezier(0, 1, 0.5, 0.2)`):
+ * Default Stage-1 Overall Position Bezier preset (`cubic-bezier(0, 1.4, 0.75, 0.6)`):
  * - 2-node Bezier (`t = 0`: `r = -1.275` APPEAR -> `t = 1`: `r = 4.8` DESTROY)
- * - `P1 = (0, 1)`, `P2 = (0.5, 0.2)`
+ * - `P1 = (0, 1.4)`, `P2 = (0.75, 0.6)`
  */
 export function createDefaultStage1OverallChannel(_baseRingSpeed = 7.5): CurveChannelConfig {
   const rStart = -1.275;
@@ -172,14 +174,14 @@ export function createDefaultStage1OverallChannel(_baseRingSpeed = 7.5): CurveCh
       y: 0,
       handleMode: 'aligned',
       inHandle: { dx: 0, dy: 0 },
-      outHandle: { dx: 0, dy: 1 },
+      outHandle: { dx: 0, dy: 1.4 },
     },
     {
       id: 'spc_s1_ov_1',
       x: 1,
       y: 1,
       handleMode: 'aligned',
-      inHandle: { dx: -0.5, dy: -0.8 },
+      inHandle: { dx: -0.25, dy: -0.4 },
       outHandle: { dx: 0, dy: 0 },
     },
   ];
@@ -271,6 +273,7 @@ export function createDefaultSpacingConvertConfig(baseRingSpeed = 7.5): SpacingC
     precision: 3,
     stage1: createDefaultStage1Config(baseRingSpeed),
     syncAfterFirstHit: true,
+    stage2LinkPrev: true,
     stage2UserEdited: false,
     stage2: createDefaultStage2Config(),
     wrapMode: 'items',
@@ -292,21 +295,29 @@ function cloneChannel(ch: CurveChannelConfig): CurveChannelConfig {
   };
 }
 
-export function cloneSpacingStageConfig(st: SpacingStageConfig): SpacingStageConfig {
+export function cloneSpacingStageConfig(
+  st?: SpacingStageConfig,
+  fallbackStage: 1 | 2 = 1
+): SpacingStageConfig {
+  const base = fallbackStage === 2 ? createDefaultStage2Config() : createDefaultStage1Config();
+  if (!st) return base;
   return {
+    ...base,
     ...st,
-    spacingChannel: cloneChannel(st.spacingChannel),
-    overallChannel: cloneChannel(st.overallChannel),
+    spacingChannel: st.spacingChannel ? cloneChannel(st.spacingChannel) : base.spacingChannel,
+    overallChannel: st.overallChannel ? cloneChannel(st.overallChannel) : base.overallChannel,
   };
 }
 
 export function cloneSpacingConvertConfig(cfg: SpacingConvertConfig): SpacingConvertConfig {
+  const base = createDefaultSpacingConvertConfig();
   return {
+    ...base,
     ...cfg,
     sourceSvCombineMode: cfg.sourceSvCombineMode === 'add' ? 'add' : 'multiply',
-    targets: [...cfg.targets],
-    stage1: cloneSpacingStageConfig(cfg.stage1),
-    stage2: cloneSpacingStageConfig(cfg.stage2),
+    targets: Array.isArray(cfg.targets) ? [...cfg.targets] : [...base.targets],
+    stage1: cloneSpacingStageConfig(cfg.stage1, 1),
+    stage2: cloneSpacingStageConfig(cfg.stage2, 2),
   };
 }
 
@@ -622,6 +633,7 @@ function compileCurveOrFormula(params: {
   mode: 'curve' | 'formula';
   channel: CurveChannelConfig;
   formula: string;
+  overrideLeftValue?: number;
   overrideRightValue?: number;
   alignAtT?: number;
   alignTargetVal?: number;
@@ -630,8 +642,17 @@ function compileCurveOrFormula(params: {
 }):
   | { ok: true; evalRaw: (t: number) => { val: number; raw: number } }
   | { ok: false; error: string } {
-  const { mode, channel, formula, overrideRightValue, alignAtT, alignTargetVal, randomSeed, label } =
-    params;
+  const {
+    mode,
+    channel,
+    formula,
+    overrideLeftValue,
+    overrideRightValue,
+    alignAtT,
+    alignTargetVal,
+    randomSeed,
+    label,
+  } = params;
   if (mode === 'formula') {
     const compiled = compileMathExpression(formula, { allowedVars: ['t'] });
     if (!compiled.ok) {
@@ -656,7 +677,10 @@ function compileCurveOrFormula(params: {
     };
   }
   const easing = EASING_MAP[channel.easingId] ?? EASINGS[0];
-  const leftVal = channel.leftValue;
+  const leftVal =
+    overrideLeftValue !== undefined && Number.isFinite(overrideLeftValue)
+      ? overrideLeftValue
+      : channel.leftValue;
   const rightVal =
     overrideRightValue !== undefined && Number.isFinite(overrideRightValue)
       ? overrideRightValue
@@ -979,28 +1003,11 @@ export function generateSpacingConvertResult(
     : DEFAULT_DESTROY_RADIUS;
   const s1PosDir = s1DestroyR >= s1SpawnR ? 1 : -1;
 
-  const s2SpawnR = Number.isFinite(s2Cfg.spawnRadius)
-    ? Math.max(-4.8, Math.min(4.8, s2Cfg.spawnRadius))
-    : DEFAULT_SPAWN_RADIUS;
-  const s2DestroyR = Number.isFinite(s2Cfg.destroyRadius)
-    ? Math.max(-4.8, Math.min(4.8, s2Cfg.destroyRadius))
-    : DEFAULT_DESTROY_RADIUS;
-  const s2PosDir = s2DestroyR >= s2SpawnR ? 1 : -1;
-
-  // Use consistent radial bounds across both stages (prefer Stage 1 bounds if in note_position)
+  // Stage 2 overall is strictly `sv_direct` (note_position removed for Stage 2)
   const useStage1Bounds = s1Cfg.overallControlMode === 'note_position';
-  const useStage2Bounds = !cfg.syncAfterFirstHit && s2Cfg.overallControlMode === 'note_position';
-  const destroyR = useStage1Bounds
-    ? s1DestroyR
-    : useStage2Bounds
-    ? s2DestroyR
-    : DEFAULT_DESTROY_RADIUS;
-  const spawnR = useStage1Bounds
-    ? s1SpawnR
-    : useStage2Bounds
-    ? s2SpawnR
-    : DEFAULT_SPAWN_RADIUS;
-  const posDir = useStage1Bounds ? s1PosDir : useStage2Bounds ? s2PosDir : 1;
+  const destroyR = useStage1Bounds ? s1DestroyR : DEFAULT_DESTROY_RADIUS;
+  const spawnR = useStage1Bounds ? s1SpawnR : DEFAULT_SPAWN_RADIUS;
+  const posDir = useStage1Bounds ? s1PosDir : 1;
 
   // 3. Compile Stage-1 Spacing Ratio s1(t)
   const s1SpacingCompiled = compileCurveOrFormula({
@@ -1023,126 +1030,7 @@ export function generateSpacingConvertResult(
     return makeError(err instanceof Error ? err.message : '击打前间距曲线计算失败');
   }
 
-  // 4. Solve Stage 2 FIRST when `syncAfterFirstHit === false` so we know exact `R_k^split`
-  //    AND exact base stream separation `baseDeltaSecByGroup[g]` (so `s1 = 1, s2 = 1` reduces
-  //    identically to a single normal stream with `SV_ov1` followed by `SV_ov2`!).
-  const stage2EventsByGroup: SynthesizedSvEventSpec[][] = activeGroups.map(() => []);
-  const splitEntryRByGroup: number[] = activeGroups.map(() => destroyR);
-  const baseDeltaSecByGroup: number[] = activeGroups.map((grp) =>
-    Math.max(0, grp.chartSec - firstChartSec)
-  );
-  let s2RatioSamples: SamplePoint[] | undefined;
-  let s2OverallSamples: SamplePoint[] | undefined;
-  let s2RefHitT = 0.5;
-  let totalSvSegs = 0;
-
-  if (!cfg.syncAfterFirstHit) {
-    const s2SpacingCompiled = compileCurveOrFormula({
-      mode: s2Cfg.spacingMode,
-      channel: s2Cfg.spacingChannel,
-      formula: s2Cfg.spacingFormula,
-      randomSeed: cfg.randomSeed,
-      label: '击打后间距',
-    });
-    if (!s2SpacingCompiled.ok) {
-      formulaErrors[SPACING_S2_RATIO_VAR_ID] = s2SpacingCompiled.error;
-      return makeError(s2SpacingCompiled.error);
-    }
-
-    // Reference note for Stage 2 (strictly after T_split if possible; 0 = end of chart virtual note)
-    const rawRef2 = Number.isFinite(s2Cfg.refNoteIndex) ? Math.round(s2Cfg.refNoteIndex) : 2;
-    const effRef2 =
-      migratedNoteChartSec.length <= 1
-        ? 0
-        : Math.max(0, Math.min(migratedNoteChartSec.length, rawRef2));
-    const ref2OffsetFromSplitSec =
-      effRef2 === 0
-        ? stage2DurSec
-        : Math.max(0, migratedNoteChartSec[effRef2 - 1] - firstChartSec);
-    s2RefHitT =
-      stage2DurSec > 1e-9
-        ? Math.max(0, Math.min(1, ref2OffsetFromSplitSec / stage2DurSec))
-        : 1;
-
-    const isS2OverallPos = s2Cfg.overallControlMode === 'note_position';
-    const s2OverallCompiled = compileCurveOrFormula({
-      mode: s2Cfg.overallMode,
-      channel: s2Cfg.overallChannel,
-      formula: s2Cfg.overallFormula,
-      alignAtT: isS2OverallPos && s2Cfg.alignOverallFormulaToDestroy ? s2RefHitT : undefined,
-      alignTargetVal: isS2OverallPos && s2Cfg.alignOverallFormulaToDestroy ? destroyR : undefined,
-      randomSeed: cfg.randomSeed,
-      label: '击打后整体曲线',
-    });
-    if (!s2OverallCompiled.ok) {
-      formulaErrors[SPACING_S2_OVERALL_VAR_ID] = s2OverallCompiled.error;
-      return makeError(s2OverallCompiled.error);
-    }
-
-    try {
-      s2RatioSamples = buildPreviewSamples(SPACING_S2_RATIO_VAR_ID, s2SpacingCompiled.evalRaw);
-      s2OverallSamples = buildPreviewSamples(SPACING_S2_OVERALL_VAR_ID, s2OverallCompiled.evalRaw);
-    } catch (err) {
-      return makeError(err instanceof Error ? err.message : '击打后曲线计算失败');
-    }
-
-    const integS2Sv = !isS2OverallPos
-      ? buildCumSvIntegralTable((u) => s2OverallCompiled.evalRaw(u).val, stage2DurSec)
-      : null;
-
-    for (let g = 0; g < activeGroups.length; g++) {
-      const grp = activeGroups[g];
-      const postSpanRat = ratSub(grp.hitPos, splitPos);
-      const postSpanSec = grp.hitSec - stage1DurSec;
-      if (postSpanRat.n <= 0 || postSpanSec <= 1e-9) {
-        splitEntryRByGroup[g] = destroyR;
-        baseDeltaSecByGroup[g] = 0;
-        continue;
-      }
-
-      if (!isS2OverallPos && integS2Sv) {
-        // Base separation in the superimposed Stage-2 SV stream = ∫_{T_split}^{T_hit_k} SV_ov2(u) du
-        baseDeltaSecByGroup[g] = integS2Sv(0, postSpanSec);
-      } else {
-        baseDeltaSecByGroup[g] = postSpanSec;
-      }
-
-      const evalS2Radius = (localSec: number): number => {
-        const u2 = stage2DurSec > 1e-9 ? Math.max(0, Math.min(1, localSec / stage2DurSec)) : 1;
-        const s2 = s2SpacingCompiled.evalRaw(u2).val;
-        if (isS2OverallPos) {
-          const rRef2 = s2OverallCompiled.evalRaw(u2).val;
-          if (localSec <= ref2OffsetFromSplitSec) {
-            return rRef2 - posDir * vEff * s2 * (postSpanSec - ref2OffsetFromSplitSec);
-          }
-          const deltaOv2 =
-            rRef2 - (destroyR + posDir * vEff * (localSec - ref2OffsetFromSplitSec));
-          return destroyR + deltaOv2 - posDir * vEff * s2 * (postSpanSec - localSec);
-        } else {
-          return destroyR - posDir * vEff * s2 * integS2Sv!(localSec, postSpanSec);
-        }
-      };
-
-      const synth2 = synthesizeRadiusTrackSegment({
-        evalR: evalS2Radius,
-        targetEndR: destroyR,
-        spanRat: postSpanRat,
-        wholeSec,
-        useSvFunc,
-        gridDiv,
-        dirVEff: posDir * vEff,
-        precision,
-      });
-      stage2EventsByGroup[g] = synth2.events;
-      totalSvSegs += synth2.segCount;
-
-      // Exact backward integral of emitted Stage-2 SV guarantees ZERO cumulative drift at T_split!
-      const s2IntSec = computeSvStageIntegralSec(synth2.events, postSpanRat, bpm);
-      splitEntryRByGroup[g] = destroyR - posDir * vEff * s2IntSec;
-    }
-  }
-
-  // 5. Solve Stage 1 (`[0, T_split]`)
+  // Stage-1 reference note setup (needed both for Stage-1 pre-solve and full solve)
   const isS1OverallPos = s1Cfg.overallControlMode === 'note_position';
   const rawRef1 = Number.isFinite(s1Cfg.refNoteIndex) ? Math.round(s1Cfg.refNoteIndex) : 1;
   const effRef1 =
@@ -1152,12 +1040,6 @@ export function generateSpacingConvertResult(
   const ref1GroupIdx = effRef1 === 0 ? 0 : migratedNoteGroupIdx[effRef1 - 1] ?? 0;
   const ref1DeltaAfterSplitSec =
     effRef1 === 0 ? 0 : Math.max(0, migratedNoteChartSec[effRef1 - 1] - firstChartSec);
-
-  let stage1EndSv = 1;
-  let stage1TargetEndR: number | undefined;
-  let s1OverallSamples: SamplePoint[] = [];
-  const stage1EventsByGroup: SynthesizedSvEventSpec[][] = activeGroups.map(() => []);
-  const stage1EndSvStrByGroup: string[] = activeGroups.map(() => formatCleanNum(1, precision));
 
   const solveStage1GivenRef = (
     targetEndRForRef1: number | undefined,
@@ -1186,7 +1068,6 @@ export function generateSpacingConvertResult(
     if (!ovCompiled.ok) return ovCompiled;
 
     if (isS1OverallPos) {
-      // Note #1 trajectory in Stage 1: `r_0(tau) = r_ref1(tau) + posDir * vEff * s1(tau) * ref1BaseDeltaSec`
       const evalNote0R = (localSec: number): number => {
         const u1 = Math.max(0, Math.min(1, localSec / stage1DurSec));
         const rRef1 = ovCompiled.evalRaw(u1).val;
@@ -1214,7 +1095,6 @@ export function generateSpacingConvertResult(
       };
     }
 
-    // Stage 1 `sv_direct`: Note #1 directly uses the Stage-1 overall SV curve!
     const synth0 = synthesizeDirectSvTrackSegment({
       evalSv: (u) => ovCompiled.evalRaw(u).val,
       channel: s1Cfg.overallMode === 'curve' ? s1Cfg.overallChannel : null,
@@ -1233,39 +1113,190 @@ export function generateSpacingConvertResult(
     };
   };
 
-  let solvedS1: Extract<ReturnType<typeof solveStage1GivenRef>, { ok: true }>;
+  // 4. Solve Stage 2 (always `sv_direct` for overall) when `syncAfterFirstHit === false`.
+  //    When `stage2LinkPrev === true`, lock Stage 2 spacing start to `s1(1)` and overall SV start to `v1(1)`.
+  const stage2EventsByGroup: SynthesizedSvEventSpec[][] = activeGroups.map(() => []);
+  const splitEntryRByGroup: number[] = activeGroups.map(() => destroyR);
+  const baseDeltaSecByGroup: number[] = activeGroups.map((grp) =>
+    Math.max(0, grp.chartSec - firstChartSec)
+  );
+  let s2RatioSamples: SamplePoint[] | undefined;
+  let s2OverallSamples: SamplePoint[] | undefined;
+  const s2RefHitT = 0.5;
+  let totalSvSegs = 0;
 
-  if (cfg.syncAfterFirstHit && isS1OverallPos && ref1DeltaAfterSplitSec > 1e-9) {
-    // Fixed-point solve when synced AND Stage-1 ref note is note #2..N:
-    // base overall SV after T_split equals Note #1's ending SV (`svOv1End`), so effective post-SV is `s1(1) * svOv1End`!
-    let svOvEst = 1;
-    let lastSolved: Extract<ReturnType<typeof solveStage1GivenRef>, { ok: true }> | null = null;
-    for (let iter = 0; iter < 6; iter++) {
-      const refBaseD = svOvEst * ref1DeltaAfterSplitSec;
-      stage1TargetEndR = destroyR - posDir * vEff * s1SpacingEndVal * refBaseD;
+  let stage1EndSv = 1;
+  let stage1TargetEndR: number | undefined;
+  let s1OverallSamples: SamplePoint[] = [];
+  const stage1EventsByGroup: SynthesizedSvEventSpec[][] = activeGroups.map(() => []);
+  const stage1EndSvStrByGroup: string[] = activeGroups.map(() => formatCleanNum(1, precision));
+  let solvedS1: Extract<ReturnType<typeof solveStage1GivenRef>, { ok: true }> | null = null;
+
+  const linkPrevS2 = !cfg.syncAfterFirstHit && Boolean(cfg.stage2LinkPrev);
+
+  const solveStage2WithLinkedStart = (
+    linkedOverallStartSv: number | undefined
+  ): { ok: true; segs: number } | { ok: false; error: string } => {
+    const s2SpacingCompiled = compileCurveOrFormula({
+      mode: s2Cfg.spacingMode,
+      channel: s2Cfg.spacingChannel,
+      formula: s2Cfg.spacingFormula,
+      overrideLeftValue: linkPrevS2 ? s1SpacingEndVal : undefined,
+      alignAtT: linkPrevS2 && s2Cfg.spacingMode === 'formula' ? 0 : undefined,
+      alignTargetVal: linkPrevS2 && s2Cfg.spacingMode === 'formula' ? s1SpacingEndVal : undefined,
+      randomSeed: cfg.randomSeed,
+      label: '击打后间距',
+    });
+    if (!s2SpacingCompiled.ok) {
+      formulaErrors[SPACING_S2_RATIO_VAR_ID] = s2SpacingCompiled.error;
+      return { ok: false, error: s2SpacingCompiled.error };
+    }
+
+    const s2OverallCompiled = compileCurveOrFormula({
+      mode: s2Cfg.overallMode,
+      channel: s2Cfg.overallChannel,
+      formula: s2Cfg.overallFormula,
+      overrideLeftValue:
+        linkPrevS2 && linkedOverallStartSv !== undefined ? linkedOverallStartSv : undefined,
+      alignAtT:
+        linkPrevS2 && s2Cfg.overallMode === 'formula' && linkedOverallStartSv !== undefined
+          ? 0
+          : undefined,
+      alignTargetVal:
+        linkPrevS2 && s2Cfg.overallMode === 'formula' && linkedOverallStartSv !== undefined
+          ? linkedOverallStartSv
+          : undefined,
+      randomSeed: cfg.randomSeed,
+      label: '击打后整体曲线',
+    });
+    if (!s2OverallCompiled.ok) {
+      formulaErrors[SPACING_S2_OVERALL_VAR_ID] = s2OverallCompiled.error;
+      return { ok: false, error: s2OverallCompiled.error };
+    }
+
+    try {
+      s2RatioSamples = buildPreviewSamples(SPACING_S2_RATIO_VAR_ID, s2SpacingCompiled.evalRaw);
+      s2OverallSamples = buildPreviewSamples(SPACING_S2_OVERALL_VAR_ID, s2OverallCompiled.evalRaw);
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : '击打后曲线计算失败' };
+    }
+
+    const integS2Sv = buildCumSvIntegralTable((u) => s2OverallCompiled.evalRaw(u).val, stage2DurSec);
+    let segsHere = 0;
+
+    for (let g = 0; g < activeGroups.length; g++) {
+      const grp = activeGroups[g];
+      const postSpanRat = ratSub(grp.hitPos, splitPos);
+      const postSpanSec = grp.hitSec - stage1DurSec;
+      if (postSpanRat.n <= 0 || postSpanSec <= 1e-9) {
+        stage2EventsByGroup[g] = [];
+        splitEntryRByGroup[g] = destroyR;
+        baseDeltaSecByGroup[g] = 0;
+        continue;
+      }
+
+      baseDeltaSecByGroup[g] = integS2Sv(0, postSpanSec);
+
+      const evalS2Radius = (localSec: number): number => {
+        const u2 = stage2DurSec > 1e-9 ? Math.max(0, Math.min(1, localSec / stage2DurSec)) : 1;
+        const s2 = s2SpacingCompiled.evalRaw(u2).val;
+        return destroyR - posDir * vEff * s2 * integS2Sv(localSec, postSpanSec);
+      };
+
+      const synth2 = synthesizeRadiusTrackSegment({
+        evalR: evalS2Radius,
+        targetEndR: destroyR,
+        spanRat: postSpanRat,
+        wholeSec,
+        useSvFunc,
+        gridDiv,
+        dirVEff: posDir * vEff,
+        precision,
+      });
+      stage2EventsByGroup[g] = synth2.events;
+      segsHere += synth2.segCount;
+
+      const s2IntSec = computeSvStageIntegralSec(synth2.events, postSpanRat, bpm);
+      splitEntryRByGroup[g] = destroyR - posDir * vEff * s2IntSec;
+    }
+
+    return { ok: true, segs: segsHere };
+  };
+
+  if (!cfg.syncAfterFirstHit) {
+    if (linkPrevS2) {
+      if (!isS1OverallPos || ref1DeltaAfterSplitSec <= 1e-9) {
+        // Stage 1 end SV is independent of Stage 2 -> solve Note 0 first, then Stage 2 seamlessly!
+        stage1TargetEndR = isS1OverallPos ? destroyR : undefined;
+        const preAttempt = solveStage1GivenRef(stage1TargetEndR, 0);
+        if (!preAttempt.ok) {
+          formulaErrors[SPACING_S1_OVERALL_VAR_ID] = preAttempt.error;
+          return makeError(preAttempt.error);
+        }
+        solvedS1 = preAttempt;
+        const s2Res = solveStage2WithLinkedStart(preAttempt.note0EndSv);
+        if (!s2Res.ok) return makeError(s2Res.error);
+        totalSvSegs += s2Res.segs;
+      } else {
+        // Rare case: Stage 1 ref note is note #2..N + Stage 2 linked -> 3-pass fixed point
+        let svStartEst = 1;
+        let lastSegs = 0;
+        for (let iter = 0; iter < 4; iter++) {
+          const s2Res = solveStage2WithLinkedStart(svStartEst);
+          if (!s2Res.ok) return makeError(s2Res.error);
+          lastSegs = s2Res.segs;
+          const refBaseD = baseDeltaSecByGroup[ref1GroupIdx] ?? 0;
+          stage1TargetEndR = splitEntryRByGroup[ref1GroupIdx] ?? destroyR;
+          const attempt = solveStage1GivenRef(stage1TargetEndR, refBaseD);
+          if (!attempt.ok) {
+            formulaErrors[SPACING_S1_OVERALL_VAR_ID] = attempt.error;
+            return makeError(attempt.error);
+          }
+          solvedS1 = attempt;
+          if (Math.abs(attempt.note0EndSv - svStartEst) < 1e-3) break;
+          svStartEst = iter === 0 ? attempt.note0EndSv : 0.5 * svStartEst + 0.5 * attempt.note0EndSv;
+        }
+        totalSvSegs += lastSegs;
+      }
+    } else {
+      const s2Res = solveStage2WithLinkedStart(undefined);
+      if (!s2Res.ok) return makeError(s2Res.error);
+      totalSvSegs += s2Res.segs;
+    }
+  }
+
+  // 5. Solve Stage 1 (`[0, T_split]`) if not already solved above
+  if (!solvedS1) {
+    if (cfg.syncAfterFirstHit && isS1OverallPos && ref1DeltaAfterSplitSec > 1e-9) {
+      let svOvEst = 1;
+      let lastSolved: Extract<ReturnType<typeof solveStage1GivenRef>, { ok: true }> | null = null;
+      for (let iter = 0; iter < 6; iter++) {
+        const refBaseD = svOvEst * ref1DeltaAfterSplitSec;
+        stage1TargetEndR = destroyR - posDir * vEff * s1SpacingEndVal * refBaseD;
+        const attempt = solveStage1GivenRef(stage1TargetEndR, refBaseD);
+        if (!attempt.ok) {
+          formulaErrors[SPACING_S1_OVERALL_VAR_ID] = attempt.error;
+          return makeError(attempt.error);
+        }
+        lastSolved = attempt;
+        if (Math.abs(attempt.note0EndSv - svOvEst) < 1e-3) break;
+        svOvEst = iter === 0 ? attempt.note0EndSv : 0.5 * svOvEst + 0.5 * attempt.note0EndSv;
+      }
+      solvedS1 = lastSolved!;
+    } else {
+      const refBaseD = cfg.syncAfterFirstHit ? 0 : baseDeltaSecByGroup[ref1GroupIdx] ?? 0;
+      stage1TargetEndR = isS1OverallPos
+        ? cfg.syncAfterFirstHit
+          ? destroyR
+          : splitEntryRByGroup[ref1GroupIdx] ?? destroyR
+        : undefined;
       const attempt = solveStage1GivenRef(stage1TargetEndR, refBaseD);
       if (!attempt.ok) {
         formulaErrors[SPACING_S1_OVERALL_VAR_ID] = attempt.error;
         return makeError(attempt.error);
       }
-      lastSolved = attempt;
-      if (Math.abs(attempt.note0EndSv - svOvEst) < 1e-3) break;
-      svOvEst = iter === 0 ? attempt.note0EndSv : 0.5 * svOvEst + 0.5 * attempt.note0EndSv;
+      solvedS1 = attempt;
     }
-    solvedS1 = lastSolved!;
-  } else {
-    const refBaseD = cfg.syncAfterFirstHit ? 0 : baseDeltaSecByGroup[ref1GroupIdx] ?? 0;
-    stage1TargetEndR = isS1OverallPos
-      ? cfg.syncAfterFirstHit
-        ? destroyR
-        : splitEntryRByGroup[ref1GroupIdx] ?? destroyR
-      : undefined;
-    const attempt = solveStage1GivenRef(stage1TargetEndR, refBaseD);
-    if (!attempt.ok) {
-      formulaErrors[SPACING_S1_OVERALL_VAR_ID] = attempt.error;
-      return makeError(attempt.error);
-    }
-    solvedS1 = attempt;
   }
 
   stage1EndSv = solvedS1.note0EndSv;
@@ -1374,8 +1405,7 @@ export function generateSpacingConvertResult(
     cfg.wrapMode === 'chars' && cfg.wrapMaxCharsPerLine > 0 ? cfg.wrapMaxCharsPerLine : 0;
   const generatedStreams: string[] = [];
 
-  const posBoundsPrefix =
-    useStage1Bounds || useStage2Bounds
+  const posBoundsPrefix = useStage1Bounds
       ? `${
           Math.abs(spawnR - DEFAULT_SPAWN_RADIUS) > 1e-4
             ? `<SPAWN*${formatCleanNum(spawnR, 4)}>`

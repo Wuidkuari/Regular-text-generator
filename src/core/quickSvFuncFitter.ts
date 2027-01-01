@@ -118,18 +118,23 @@ function formatAngleToken(deg: number): string {
 }
 
 /**
- * Compute `<ANGLEV*...>` insertion map keyed by integer tick across SV-function segments.
- * Emits base angle on switch to positive SV (including initial positive SV) and min-abs
- * 180°-flipped angle on switch to negative SV (including interior zero-crossings).
+ * Compute `<ANGLEV*...>` (plus optional synchronized flip effects/notes) insertion map keyed by
+ * integer tick across SV-function segments.
+ * Emits base angle (+ optional `posExtraText`) on switch to positive SV (including initial positive SV)
+ * and min-abs 180°-flipped angle (+ optional `negExtraText`) on switch to negative SV (including interior zero-crossings).
  */
 export function buildAnglevFlipEventsForSegments(
   segments: SvFuncSegment[],
   baseDeg: number,
-  precision: number
+  precision: number,
+  posExtraText = '',
+  negExtraText = ''
 ): Map<number, string> {
   const out = new Map<number, string>();
-  const posTag = `<ANGLEV*${formatAngleToken(baseDeg)}>`;
-  const negTag = `<ANGLEV*${formatAngleToken(computeMinAbsFlippedAngle(baseDeg))}>`;
+  const posExtra = posExtraText.trim();
+  const negExtra = negExtraText.trim();
+  const posTag = `<ANGLEV*${formatAngleToken(baseDeg)}>${posExtra}`;
+  const negTag = `<ANGLEV*${formatAngleToken(computeMinAbsFlippedAngle(baseDeg))}>${negExtra}`;
   const eps = 1e-7;
   let lastSign: -1 | 0 | 1 = 0;
 
@@ -522,7 +527,7 @@ export function emitSvFuncSegmentItems(params: {
         const tagStr = c === 0 && p === 0 ? svTag : '';
         const extraStr = p === 0 ? extraTagHere : '';
         const noteStr = isFirstItem && leadingNoteOnSlot0 ? leadingNoteOnSlot0 : '';
-        items.push(`${divStr}${headPrefix}${extraStr}${tagStr}${noteStr},`);
+        items.push(`${divStr}${headPrefix}${tagStr}${extraStr}${noteStr},`);
         isFirstItem = false;
       }
     }

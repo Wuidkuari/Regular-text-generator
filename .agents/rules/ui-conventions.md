@@ -50,3 +50,7 @@ Always follow these non-negotiable conventions when adding or editing UI in `src
    - Multi-stream / full-chart Alpha tools (`aq_sv`, `hold_spectrum`, `beat_swap`, `fake_fix`, `arg_sv`, `spacing_sv`) ALWAYS render in full-lane (`AqStreamLaneCard`) preview mode with NO `单音符 | 全轨道` switcher (`previewModeToggle={undefined}`).
    - Single-note preview (`NoteTrackCard`) applies to template mode and `note_position`.
    - ONLY `chart_organize` (`一键整理谱面`) exposes the `单音符 | 全轨道` `previewModeToggle`.
+
+9. **Syntax-Highlighted Input Backdrop & Wrapper Corner Alignment**:
+   - Whenever an editable `<textarea>` uses an underlying syntax-highlight backdrop (`.aq-source-editor-wrap`, `.arg-preop-editor-wrap`, `.aq-source-backdrop`), BOTH the wrapper, the backdrop, and the foreground `<textarea>` MUST share the exact same `border-radius: var(--radius-input, 10px)` (never hardcode `10px` on the backdrop while `.dark-input` uses `var(--radius-input)` which varies across Neon `12px` vs. Alpha `4px`).
+   - Single-line highlighted inputs (`.arg-preop-editor-wrap` / `.arg-preop-input`) MUST match exact wrapper/input height (`36px`), stretch full panel width (`width: 100%`), and hide native horizontal scrollbar tracks (`scrollbar-width: none` / `::-webkit-scrollbar { display: none }`) so scrollbars never clip or deform the rounded bottom border.

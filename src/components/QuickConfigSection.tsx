@@ -1,11 +1,13 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  AlertCircle,
   AlertTriangle,
   AlignLeft,
   ArrowLeftRight,
   AudioWaveform,
   Check,
+  CheckCircle2,
   ChevronDown,
   EyeOff,
   GitBranch,
@@ -23,20 +25,23 @@ import {
   formatPiecewiseBezierCss,
 } from '../easings/easings';
 import { CurveChannelConfig } from '../core/generator';
+import { tokenizeAlphaChart } from '../core/alphaSyntax';
 import {
   QUICK_NOTE_TARGETS,
   QUICK_POS_VAR_ID,
   QuickNoteTarget,
   QuickPositionConfig,
   QuickSubFeature,
+  buildDefaultSlideFlipFxText,
   computeQuickFormulaAlignOffset,
   createDefaultQuickPositionConfig,
   formatAlignOffsetGhost,
   resolveQuickDuration,
   toggleQuickTarget,
+  validateSlideFlipSyncEffectText,
 } from '../core/quickGen';
 import { AqConvertConfig } from '../core/aqConverter';
-import { ArgConvertConfig, ArgPreAdvanceConfig } from '../core/argConverter';
+import { ArgConvertConfig, ArgCurveTarget, ArgPreAdvanceConfig } from '../core/argConverter';
 import {
   SpacingConvertConfig,
   SpacingCurveTarget,
@@ -55,8 +60,10 @@ import { BeatSwapSection } from './BeatSwapSection';
 import { ChartOrganizeSection } from './ChartOrganizeSection';
 import { FakeFixSection } from './FakeFixSection';
 import { HoldSpectrumSection, SpectrumAudioSyncEvent } from './HoldSpectrumSection';
+import { ExpandableDiagPill } from './ExpandableDiagPill';
 import { FormulaEditor } from './FormulaEditor';
 import { NumericInput } from './NumericInput';
+import { useAlphaTextareaAssist } from './useAlphaTextareaAssist';
 
 interface QuickConfigSectionProps {
   quickSubFeature: QuickSubFeature;
@@ -66,7 +73,7 @@ interface QuickConfigSectionProps {
   argPreEndSv: number;
   argActiveNoteCount: number;
   argPreTargetEndR?: number;
-  argCurveTarget: 'main' | 'pre';
+  argCurveTarget: ArgCurveTarget;
   spacingConfig: SpacingConvertConfig;
   spacingCurveTarget: SpacingCurveTarget;
   spacingActiveNoteCount: number;
@@ -93,7 +100,8 @@ interface QuickConfigSectionProps {
   onArgChannelChange: (patch: Partial<CurveChannelConfig>) => void;
   onArgPreChange: (patch: Partial<ArgPreAdvanceConfig>) => void;
   onArgPreChannelChange: (patch: Partial<CurveChannelConfig>) => void;
-  onArgCurveTargetChange: (target: 'main' | 'pre') => void;
+  onArgPostChannelChange: (patch: Partial<CurveChannelConfig>) => void;
+  onArgCurveTargetChange: (target: ArgCurveTarget) => void;
   onSpacingChange: (patch: Partial<SpacingConvertConfig>) => void;
   onSpacingStageChange: (stage: 'stage1' | 'stage2', patch: Partial<SpacingStageConfig>) => void;
   onSpacingStageChannelChange: (
@@ -151,6 +159,7 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
   onArgChannelChange,
   onArgPreChange,
   onArgPreChannelChange,
+  onArgPostChannelChange,
   onArgCurveTargetChange,
   onSpacingChange,
   onSpacingStageChange,
@@ -214,6 +223,128 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
   }, [moreToolsOpen]);
   const ch = quickConfig.channel;
   const isSlide = quickConfig.positionMode === 'slide';
+  const effDiv = quickConfig.useSvFunction ? quickConfig.maxFuncDiv : quickConfig.div;
+  const defaultFlipFxPlaceholder = useMemo(() => buildDefaultSlideFlipFxText(effDiv), [effDiv]);
+
+  const posFxTaRef = useRef<HTMLTextAreaElement>(null);
+  const posFxBackdropRef = useRef<HTMLDivElement>(null);
+  const negFxTaRef = useRef<HTMLTextAreaElement>(null);
+  const negFxBackdropRef = useRef<HTMLDivElement>(null);
+
+  const posFxText = quickConfig.flipAnglevPosFxText ?? defaultFlipFxPlaceholder;
+  const negFxText = quickConfig.flipAnglevNegFxText ?? defaultFlipFxPlaceholder;
+
+  const posFxValidation = useMemo(
+    () =>
+      isSlide && quickConfig.flipAnglevOnNegSv && quickConfig.flipAnglevPosFxEnabled
+        ? validateSlideFlipSyncEffectText(posFxText)
+        : { ok: true },
+    [isSlide, quickConfig.flipAnglevOnNegSv, quickConfig.flipAnglevPosFxEnabled, posFxText]
+  );
+
+  const negFxValidation = useMemo(
+    () =>
+      isSlide && quickConfig.flipAnglevOnNegSv && quickConfig.flipAnglevNegFxEnabled
+        ? validateSlideFlipSyncEffectText(negFxText)
+        : { ok: true },
+    [isSlide, quickConfig.flipAnglevOnNegSv, quickConfig.flipAnglevNegFxEnabled, negFxText]
+  );
+
+  const renderSingleLineAlphaBackdrop = useCallback((raw: string) => {
+    if (!raw) return null;
+    return tokenizeAlphaChart(raw).map((run, idx) => {
+      const slice = raw.slice(run.start, run.end);
+      return run.kind === 'plain' ? (
+        <React.Fragment key={idx}>{slice}</React.Fragment>
+      ) : (
+        <span key={idx} className={`alpha-syn-${run.kind}`}>
+          {slice}
+        </span>
+      );
+    });
+  }, []);
+
+  const posFxBackdropNodes = useMemo(
+    () => renderSingleLineAlphaBackdrop(posFxText),
+    [renderSingleLineAlphaBackdrop, posFxText]
+  );
+  const negFxBackdropNodes = useMemo(
+    () => renderSingleLineAlphaBackdrop(negFxText),
+    [renderSingleLineAlphaBackdrop, negFxText]
+  );
+
+  const handlePosFxTextChange = useCallback(
+    (nextRaw: string) => {
+      onQuickChange({ flipAnglevPosFxText: nextRaw.replace(/[\r\n]+/g, '') });
+    },
+    [onQuickChange]
+  );
+
+  const handleNegFxTextChange = useCallback(
+    (nextRaw: string) => {
+      onQuickChange({ flipAnglevNegFxText: nextRaw.replace(/[\r\n]+/g, '') });
+    },
+    [onQuickChange]
+  );
+
+  const posFxAssist = useAlphaTextareaAssist({
+    enabled: Boolean(
+      quickSubFeature === 'note_position' &&
+        isSlide &&
+        quickConfig.flipAnglevOnNegSv &&
+        quickConfig.flipAnglevPosFxEnabled
+    ),
+    value: posFxText,
+    onChange: handlePosFxTextChange,
+  });
+
+  const negFxAssist = useAlphaTextareaAssist({
+    enabled: Boolean(
+      quickSubFeature === 'note_position' &&
+        isSlide &&
+        quickConfig.flipAnglevOnNegSv &&
+        quickConfig.flipAnglevNegFxEnabled
+    ),
+    value: negFxText,
+    onChange: handleNegFxTextChange,
+  });
+
+  const syncPosFxScroll = useCallback(() => {
+    if (!posFxTaRef.current || !posFxBackdropRef.current) return;
+    posFxBackdropRef.current.scrollLeft = posFxTaRef.current.scrollLeft;
+    posFxBackdropRef.current.scrollTop = posFxTaRef.current.scrollTop;
+  }, []);
+
+  const syncNegFxScroll = useCallback(() => {
+    if (!negFxTaRef.current || !negFxBackdropRef.current) return;
+    negFxBackdropRef.current.scrollLeft = negFxTaRef.current.scrollLeft;
+    negFxBackdropRef.current.scrollTop = negFxTaRef.current.scrollTop;
+  }, []);
+
+  const patchQuickWithDivSync = useCallback(
+    (patch: Partial<QuickPositionConfig>) => {
+      const prevEffDiv = quickConfig.useSvFunction ? quickConfig.maxFuncDiv : quickConfig.div;
+      const nextUseSvFunc = patch.useSvFunction ?? quickConfig.useSvFunction;
+      const nextEffDiv = nextUseSvFunc
+        ? (patch.maxFuncDiv ?? quickConfig.maxFuncDiv)
+        : (patch.div ?? quickConfig.div);
+      if (nextEffDiv !== prevEffDiv) {
+        const prevDefault = buildDefaultSlideFlipFxText(prevEffDiv);
+        const nextDefault = buildDefaultSlideFlipFxText(nextEffDiv);
+        const enriched: Partial<QuickPositionConfig> = { ...patch };
+        if ((quickConfig.flipAnglevPosFxText ?? '').trim() === prevDefault) {
+          enriched.flipAnglevPosFxText = nextDefault;
+        }
+        if ((quickConfig.flipAnglevNegFxText ?? '').trim() === prevDefault) {
+          enriched.flipAnglevNegFxText = nextDefault;
+        }
+        onQuickChange(enriched);
+        return;
+      }
+      onQuickChange(patch);
+    },
+    [quickConfig, onQuickChange]
+  );
   const easing = EASING_MAP[ch.easingId] ?? EASINGS[0];
   const formulaErr = formulaErrors[QUICK_POS_VAR_ID];
   const isGlobalTarget = quickConfig.targets.length === 0;
@@ -512,6 +643,7 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
           onArgChannelChange={onArgChannelChange}
           onArgPreChange={onArgPreChange}
           onArgPreChannelChange={onArgPreChannelChange}
+          onArgPostChannelChange={onArgPostChannelChange}
           onActiveCurveTargetChange={onArgCurveTargetChange}
           onGenerate={onGenerate}
         />
@@ -649,7 +781,7 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
               min={1}
               max={9999}
               fallback={64}
-              onCommit={(div) => onQuickChange({ div })}
+              onCommit={(div) => patchQuickWithDivSync({ div })}
             />
           )}
         </div>
@@ -768,7 +900,7 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
               checked={quickConfig.useSvFunction}
               onChange={(e) => {
                 playToggle(e.target.checked);
-                onQuickChange({ useSvFunction: e.target.checked });
+                patchQuickWithDivSync({ useSvFunction: e.target.checked });
               }}
             />
             <span className="preserve-check-box" aria-hidden="true">
@@ -788,7 +920,7 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
               min={8}
               max={8192}
               fallback={1024}
-              onCommit={(maxFuncDiv) => onQuickChange({ maxFuncDiv })}
+              onCommit={(maxFuncDiv) => patchQuickWithDivSync({ maxFuncDiv })}
             />
             <div className="preset-group" role="group" aria-label="最高分音快捷值">
               {MAX_FUNC_DIV_PRESETS.map((preset) => (
@@ -798,7 +930,7 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
                   className={`preset-btn preset-btn-sm ${quickConfig.maxFuncDiv === preset ? 'active' : ''}`}
                   onClick={() => {
                     playTap();
-                    onQuickChange({ maxFuncDiv: preset });
+                    patchQuickWithDivSync({ maxFuncDiv: preset });
                   }}
                 >
                   {preset}
@@ -832,21 +964,199 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
             </label>
           </div>
           {quickConfig.flipAnglevOnNegSv && (
-            <div className="divisions-row">
-              <div className="wrap-inline-input">
-                <span className="wrap-affix">正流速角度</span>
-                <NumericInput
-                  id="input-quick-anglev"
-                  className="dark-input wrap-num-input"
-                  value={quickConfig.flipAnglevBaseDeg}
-                  mode="decimal"
-                  allowNegative
-                  min={-360}
-                  max={360}
-                  fallback={0}
-                  onCommit={(flipAnglevBaseDeg) => onQuickChange({ flipAnglevBaseDeg })}
-                />
-                <span className="wrap-affix">°</span>
+            <div className="aq-slide-subchecks">
+              <div className="divisions-row">
+                <div className="wrap-inline-input">
+                  <span className="wrap-affix">正流速角度</span>
+                  <NumericInput
+                    id="input-quick-anglev"
+                    className="dark-input wrap-num-input"
+                    value={quickConfig.flipAnglevBaseDeg}
+                    mode="decimal"
+                    allowNegative
+                    min={-360}
+                    max={360}
+                    fallback={0}
+                    onCommit={(flipAnglevBaseDeg) => onQuickChange({ flipAnglevBaseDeg })}
+                  />
+                  <span className="wrap-affix">°</span>
+                </div>
+              </div>
+
+              {/* Synchronized effect/note on switching to positive SV */}
+              <div className="field-group">
+                <div className="field-label-row">
+                  <label
+                    className="preserve-check"
+                    title={'每次切换为正流速（含首个正 SV）时，与 <ANGLEV*...> 在同一槽位同步插入此处填写的指令或音符。\n不允许包含槽位逗号 “,”、分音、BPM 或换行符。'}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={quickConfig.flipAnglevPosFxEnabled}
+                      onChange={(e) => {
+                        const next = e.target.checked;
+                        playToggle(next);
+                        onQuickChange({
+                          flipAnglevPosFxEnabled: next,
+                          ...(next && !(quickConfig.flipAnglevPosFxText ?? '').trim()
+                            ? { flipAnglevPosFxText: defaultFlipFxPlaceholder }
+                            : {}),
+                        });
+                      }}
+                    />
+                    <span className="preserve-check-box" aria-hidden="true">
+                      {quickConfig.flipAnglevPosFxEnabled && <Check size={11} strokeWidth={3} />}
+                    </span>
+                    <span className="preserve-check-label">切换为正流速时同步应用效果</span>
+                  </label>
+                </div>
+                {quickConfig.flipAnglevPosFxEnabled && (
+                  <>
+                    <div className="aq-source-editor-wrap arg-preop-editor-wrap">
+                      <div
+                        ref={posFxBackdropRef}
+                        className="aq-source-textarea aq-source-backdrop arg-preop-input"
+                        aria-hidden="true"
+                      >
+                        {posFxBackdropNodes}
+                      </div>
+                      <textarea
+                        ref={posFxTaRef}
+                        id="input-quick-flip-pos-fx"
+                        rows={1}
+                        className={`dark-input aq-source-textarea arg-preop-input has-highlight-backdrop ${
+                          !posFxValidation.ok ? 'input-error' : ''
+                        }`}
+                        value={posFxText}
+                        placeholder={defaultFlipFxPlaceholder}
+                        spellCheck={false}
+                        onChange={posFxAssist.handleChange}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey) {
+                            e.preventDefault();
+                            return;
+                          }
+                          posFxAssist.handleKeyDown(e);
+                        }}
+                        onFocus={posFxAssist.handleFocus}
+                        onBlur={posFxAssist.handleBlur}
+                        onClick={(e) => posFxAssist.refreshAssist(e.currentTarget)}
+                        onKeyUp={(e) => posFxAssist.refreshAssist(e.currentTarget)}
+                        onScroll={() => {
+                          syncPosFxScroll();
+                          posFxAssist.refreshAssist(posFxTaRef.current);
+                        }}
+                      />
+                    </div>
+                    {!posFxValidation.ok && posFxValidation.error ? (
+                      <ExpandableDiagPill
+                        variant="err"
+                        icon={<AlertCircle size={12} />}
+                        text={posFxValidation.error}
+                      />
+                    ) : posFxValidation.warning ? (
+                      <ExpandableDiagPill
+                        variant="warn"
+                        icon={<AlertTriangle size={12} />}
+                        text={posFxValidation.warning}
+                      />
+                    ) : posFxText.trim() ? (
+                      <ExpandableDiagPill
+                        variant="ok"
+                        icon={<CheckCircle2 size={12} />}
+                        text="正流速同步效果语法通过"
+                      />
+                    ) : null}
+                  </>
+                )}
+              </div>
+
+              {/* Synchronized effect/note on switching to negative SV */}
+              <div className="field-group">
+                <div className="field-label-row">
+                  <label
+                    className="preserve-check"
+                    title={'每次切换为负流速时，与翻转后的 <ANGLEV*...> 在同一槽位同步插入此处填写的指令或音符。\n不允许包含槽位逗号 “,”、分音、BPM 或换行符。'}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={quickConfig.flipAnglevNegFxEnabled}
+                      onChange={(e) => {
+                        const next = e.target.checked;
+                        playToggle(next);
+                        onQuickChange({
+                          flipAnglevNegFxEnabled: next,
+                          ...(next && !(quickConfig.flipAnglevNegFxText ?? '').trim()
+                            ? { flipAnglevNegFxText: defaultFlipFxPlaceholder }
+                            : {}),
+                        });
+                      }}
+                    />
+                    <span className="preserve-check-box" aria-hidden="true">
+                      {quickConfig.flipAnglevNegFxEnabled && <Check size={11} strokeWidth={3} />}
+                    </span>
+                    <span className="preserve-check-label">切换为负流速时同步应用效果</span>
+                  </label>
+                </div>
+                {quickConfig.flipAnglevNegFxEnabled && (
+                  <>
+                    <div className="aq-source-editor-wrap arg-preop-editor-wrap">
+                      <div
+                        ref={negFxBackdropRef}
+                        className="aq-source-textarea aq-source-backdrop arg-preop-input"
+                        aria-hidden="true"
+                      >
+                        {negFxBackdropNodes}
+                      </div>
+                      <textarea
+                        ref={negFxTaRef}
+                        id="input-quick-flip-neg-fx"
+                        rows={1}
+                        className={`dark-input aq-source-textarea arg-preop-input has-highlight-backdrop ${
+                          !negFxValidation.ok ? 'input-error' : ''
+                        }`}
+                        value={negFxText}
+                        placeholder={defaultFlipFxPlaceholder}
+                        spellCheck={false}
+                        onChange={negFxAssist.handleChange}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey) {
+                            e.preventDefault();
+                            return;
+                          }
+                          negFxAssist.handleKeyDown(e);
+                        }}
+                        onFocus={negFxAssist.handleFocus}
+                        onBlur={negFxAssist.handleBlur}
+                        onClick={(e) => negFxAssist.refreshAssist(e.currentTarget)}
+                        onKeyUp={(e) => negFxAssist.refreshAssist(e.currentTarget)}
+                        onScroll={() => {
+                          syncNegFxScroll();
+                          negFxAssist.refreshAssist(negFxTaRef.current);
+                        }}
+                      />
+                    </div>
+                    {!negFxValidation.ok && negFxValidation.error ? (
+                      <ExpandableDiagPill
+                        variant="err"
+                        icon={<AlertCircle size={12} />}
+                        text={negFxValidation.error}
+                      />
+                    ) : negFxValidation.warning ? (
+                      <ExpandableDiagPill
+                        variant="warn"
+                        icon={<AlertTriangle size={12} />}
+                        text={negFxValidation.warning}
+                      />
+                    ) : negFxText.trim() ? (
+                      <ExpandableDiagPill
+                        variant="ok"
+                        icon={<CheckCircle2 size={12} />}
+                        text="负流速同步效果语法通过"
+                      />
+                    ) : null}
+                  </>
+                )}
               </div>
             </div>
           )}
@@ -1266,6 +1576,8 @@ export const QuickConfigSection: React.FC<QuickConfigSectionProps> = ({
           <span className="kbd-badge">{UI_TEXT.config.generateShortcut}</span>
         </button>
       </div>
+      {posFxAssist.popoverNode}
+      {negFxAssist.popoverNode}
         </>
       )}
     </>

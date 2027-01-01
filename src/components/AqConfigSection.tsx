@@ -527,12 +527,38 @@ export const AqConfigSection: React.FC<AqConfigSectionProps> = React.memo(({
         {aqConfig.useSvFuncTransition && (
           <div className="quick-params-grid">
             <div className="field-group">
-              <label className="field-label" htmlFor="select-aq-rise-ease">
-                前段函数（升速）
-              </label>
+              <div className="field-label-row">
+                <label
+                  className={`preserve-check ${
+                    aqConfig.svFuncEnableRise && !aqConfig.svFuncEnableFall ? 'disabled' : ''
+                  }`}
+                  title={
+                    aqConfig.svFuncEnableRise && !aqConfig.svFuncEnableFall
+                      ? '至少保留一侧过渡函数；若均不使用请取消勾选“采用 SV 函数过渡”'
+                      : '勾选启用升速段（基础 SV → 终止值）；取消勾选禁用升速段并自动调高降速段起始值以保持路程积分一致'
+                  }
+                >
+                  <input
+                    type="checkbox"
+                    checked={aqConfig.svFuncEnableRise}
+                    disabled={aqConfig.svFuncEnableRise && !aqConfig.svFuncEnableFall}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      if (!next && !aqConfig.svFuncEnableFall) return;
+                      playToggle(next);
+                      onAqChange({ svFuncEnableRise: next });
+                    }}
+                  />
+                  <span className="preserve-check-box" aria-hidden="true">
+                    {aqConfig.svFuncEnableRise && <Check size={11} strokeWidth={3} />}
+                  </span>
+                  <span className="preserve-check-label">前段函数（升速）</span>
+                </label>
+              </div>
               <select
                 id="select-aq-rise-ease"
-                className="dark-select"
+                className={`dark-select ${aqConfig.svFuncEnableRise ? '' : 'locked-select'}`}
+                disabled={!aqConfig.svFuncEnableRise}
                 value={aqConfig.svFuncRiseEase}
                 onChange={(e) => {
                   playTap();
@@ -551,12 +577,38 @@ export const AqConfigSection: React.FC<AqConfigSectionProps> = React.memo(({
               </select>
             </div>
             <div className="field-group">
-              <label className="field-label" htmlFor="select-aq-fall-ease">
-                后段函数（降速）
-              </label>
+              <div className="field-label-row">
+                <label
+                  className={`preserve-check ${
+                    !aqConfig.svFuncEnableRise && aqConfig.svFuncEnableFall ? 'disabled' : ''
+                  }`}
+                  title={
+                    !aqConfig.svFuncEnableRise && aqConfig.svFuncEnableFall
+                      ? '至少保留一侧过渡函数；若均不使用请取消勾选“采用 SV 函数过渡”'
+                      : '勾选启用降速段（起始值 → 基础 SV）；取消勾选禁用降速段并自动调高升速段终止值以保持路程积分一致'
+                  }
+                >
+                  <input
+                    type="checkbox"
+                    checked={aqConfig.svFuncEnableFall}
+                    disabled={!aqConfig.svFuncEnableRise && aqConfig.svFuncEnableFall}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      if (!next && !aqConfig.svFuncEnableRise) return;
+                      playToggle(next);
+                      onAqChange({ svFuncEnableFall: next });
+                    }}
+                  />
+                  <span className="preserve-check-box" aria-hidden="true">
+                    {aqConfig.svFuncEnableFall && <Check size={11} strokeWidth={3} />}
+                  </span>
+                  <span className="preserve-check-label">后段函数（降速）</span>
+                </label>
+              </div>
               <select
                 id="select-aq-fall-ease"
-                className="dark-select"
+                className={`dark-select ${aqConfig.svFuncEnableFall ? '' : 'locked-select'}`}
+                disabled={!aqConfig.svFuncEnableFall}
                 value={aqConfig.svFuncFallEase}
                 onChange={(e) => {
                   playTap();

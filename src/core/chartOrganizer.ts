@@ -55,18 +55,16 @@ export type ClearEffectScope = 'all' | 'selected';
 export type InheritanceClearKind =
   | 'texture'
   | 'slide_track'
-  | 'touch_offset'
-  | 'other';
+  | 'touch_offset';
 
 export const ORGANIZE_INHERITANCE_KIND_OPTIONS: ReadonlyArray<{
   id: InheritanceClearKind;
   label: string;
   hint: string;
 }> = [
-  { id: 'texture', label: '贴图继承', hint: '清除 ~[文件] 形式的自定义贴图继承' },
-  { id: 'slide_track', label: '星星轨迹继承', hint: '清除 ~[1-5[4:1]] 等星星路径轨迹继承' },
-  { id: 'touch_offset', label: 'Touch 偏移继承', hint: '清除 A1~[0.5] / B2~[-1] 等非 C Touch 位置偏移继承' },
-  { id: 'other', label: '其他继承', hint: '清除 ~5d / 其他数值或简写轨道继承' },
+  { id: 'texture', label: '贴图继承', hint: '清除 ~[相对图片路径] 形式的自定义贴图换肤继承（如 1~[tap.png]）' },
+  { id: 'slide_track', label: '星星轨迹继承', hint: '清除 ~[完整的星星] 形式的轨迹继承（如 1~[5-7[8:1]]、1~[C1-A5[8:1]]）' },
+  { id: 'touch_offset', label: 'Touch 偏移继承', hint: '清除 区域键位~[距离] 形式的非 C Touch 位置偏移继承（如 E1~[4.8]、B3~[1.5]）' },
 ];
 
 export const ORGANIZE_NOTE_TARGET_OPTIONS: ReadonlyArray<{ id: string; label: string }> = [
@@ -166,13 +164,18 @@ export function createDefaultChartOrganizeConfig(): ChartOrganizeConfig {
 }
 
 export function cloneChartOrganizeConfig(cfg: ChartOrganizeConfig): ChartOrganizeConfig {
+  const base = createDefaultChartOrganizeConfig();
+  const validInhKinds = new Set<InheritanceClearKind>(['texture', 'slide_track', 'touch_offset']);
   return {
+    ...base,
     ...cfg,
-    selectedCommands: [...cfg.selectedCommands],
-    selectedNoteTargets: [...cfg.selectedNoteTargets],
-    removeNoteCategories: [...cfg.removeNoteCategories],
-    removeNoteAttrs: [...cfg.removeNoteAttrs],
-    clearInheritanceTypes: [...cfg.clearInheritanceTypes],
+    selectedCommands: Array.isArray(cfg.selectedCommands) ? [...cfg.selectedCommands] : [...base.selectedCommands],
+    selectedNoteTargets: Array.isArray(cfg.selectedNoteTargets) ? [...cfg.selectedNoteTargets] : [...base.selectedNoteTargets],
+    removeNoteCategories: Array.isArray(cfg.removeNoteCategories) ? [...cfg.removeNoteCategories] : [],
+    removeNoteAttrs: Array.isArray(cfg.removeNoteAttrs) ? [...cfg.removeNoteAttrs] : [],
+    clearInheritanceTypes: Array.isArray(cfg.clearInheritanceTypes)
+      ? cfg.clearInheritanceTypes.filter((k): k is InheritanceClearKind => validInhKinds.has(k))
+      : [],
   };
 }
 
@@ -1024,48 +1027,36 @@ export function describeOrganizeAction(cfg: ChartOrganizeConfig): string {
 }
 
 /**
- * Classify a `~[inner]` inheritance block in MajdataViewAlpha:
- * - `slide_track`: Slide trajectory inside brackets (e.g. `~[5d-1d[2:1]]`, `~[1-5[4:1]]`, `~[1^3[8:1]]`).
- * - `touch_offset`: Numeric offset attached to a non-C Touch (`[ABDE][1-8]`, e.g. `A1~[0.5]`, `B2~[-1.2]`).
- * - `texture`: File/skin name inheritance (e.g. `~[my_skin.png]`, `~[custom/tap]`).
- * - `other`: Other numeric or non-touch bracket inheritance.
+ * Classify a `~[inner]` inheritance block in MajdataViewAlpha (all 3 official inheritance syntaxes):
+ * - `slide_track`: Complete slide trajectory inside brackets (e.g. `~[5-7[8:1]]`, `~[5d-1d[2:1]]`,
+ *   `~[C1-A5[8:1]]`, `~[B1-B4[8:3]]`, `~[2P35[8:1]]`).
+ * - `touch_offset`: Numeric drawing distance attached to a Touch region key (`E1~[4.8]`, `B3~[1.5]`, `A5~[4.8]b`).
+ * - `texture`: Relative image path for skin override (`~[tap.png]`, `~[skins/star.png]`).
  */
 function classifyBracketInheritance(
   innerRaw: string,
-  precedingText: string
+  _precedingText: string
 ): InheritanceClearKind {
   const inner = innerRaw.trim();
-  // Slide trajectory inheritance: starts with ring key `[1-8]` (optional `d` and modifiers) + slide operator
-  if (/^[1-8]d?(?:[bxhf$!?@m]*)(?:pp|qq|[-^v<>pqszVw])/.test(inner)) {
+  // Plain signed number inside `~[...]` -> Touch distance/offset inheritance (`E1~[4.8]`, `B3~[1.5]`)
+  if (/^[+-]?\d+(?:\.\d+)?$/.test(inner)) {
+    return 'touch_offset';
+  }
+  // Slide trajectory inheritance: starts with ring key `[1-8]d?` or Touch key `[ABDE][1-8]` / `C[12]?`
+  // followed by a slide / SlideCode operator (`-`, `^`, `v`, `<`, `>`, `p`, `q`, `P`, `Q`, `r`, `s`, `z`, `V`, `w`, `<<`, `>>`)
+  if (
+    /^(?:[1-8]d?|[ABDE][1-8]|C[12]?)(?:[bxhf$!?@m]*)(?:pp|qq|rp|rq|<<|>>|[-^v<>pqPQszVw])/.test(
+      inner
+    )
+  ) {
     return 'slide_track';
   }
-  // Plain signed number inside `~[...]`
-  if (/^[+-]?\d+(?:\.\d+)?$/.test(inner)) {
-    // Check whether the immediately preceding note token is a non-C Touch `[ABDE][1-8]`
-    // (stripping any trailing modifiers like `f`, `h`, `m`, `b`, `[dur]`, or earlier `~[...]` on the same note)
-    const cleanPre = precedingText.replace(/~\[[^\]]*\]/g, '').trimEnd();
-    const lastDelim = Math.max(
-      cleanPre.lastIndexOf(','),
-      cleanPre.lastIndexOf('/'),
-      cleanPre.lastIndexOf('>'),
-      cleanPre.lastIndexOf('}'),
-      cleanPre.lastIndexOf(')'),
-      cleanPre.lastIndexOf('\n'),
-      cleanPre.lastIndexOf(' '),
-      cleanPre.lastIndexOf('\t')
-    );
-    const noteHead = cleanPre.slice(lastDelim + 1);
-    if (/^[ABDE][1-8](?:[fhmbe]|\[[^\]]*\])*$/.test(noteHead)) {
-      return 'touch_offset';
-    }
-    return 'other';
-  }
-  // Non-numeric, non-slide-path `~[...]` -> texture / file inheritance (`~[file.png]`, `~[skin]`)
+  // Relative image path `~[tap.png]`, `~[skins/star.png]` -> texture inheritance
   return 'texture';
 }
 
 /**
- * Strip selected `~[...]` and shorthand `~...` inheritance markers from a Simai/Alpha chart,
+ * Strip selected `~[...]` inheritance markers from a Simai/Alpha chart,
  * leaving comments (`||...`, `|*...*|`) and `<CMD*...>` Alpha effect tags untouched.
  */
 export function stripChartInheritance(
@@ -1107,47 +1098,32 @@ export function stripChartInheritance(
         continue;
       }
     }
-    // Check inheritance marker `~`
-    if (source[i] === '~') {
-      if (i + 1 < len && source[i + 1] === '[') {
-        let depth = 0;
-        let close = -1;
-        for (let k = i + 1; k < len; k++) {
-          if (source[k] === '\n') break;
-          if (source[k] === '[') depth++;
-          else if (source[k] === ']') {
-            depth--;
-            if (depth === 0) {
-              close = k;
-              break;
-            }
+    // Check inheritance marker `~[...]`
+    if (source[i] === '~' && i + 1 < len && source[i + 1] === '[') {
+      let depth = 0;
+      let close = -1;
+      for (let k = i + 1; k < len; k++) {
+        if (source[k] === '\n') break;
+        if (source[k] === '[') depth++;
+        else if (source[k] === ']') {
+          depth--;
+          if (depth === 0) {
+            close = k;
+            break;
           }
         }
-        if (close !== -1) {
-          const inner = source.slice(i + 2, close);
-          const kind = classifyBracketInheritance(inner, out);
-          if (shouldStrip(kind)) {
-            removedCount++;
-            i = close + 1;
-            continue;
-          }
-          out += source.slice(i, close + 1);
+      }
+      if (close !== -1) {
+        const inner = source.slice(i + 2, close);
+        const kind = classifyBracketInheritance(inner, out);
+        if (shouldStrip(kind)) {
+          removedCount++;
           i = close + 1;
           continue;
         }
-      } else {
-        const rest = source.slice(i);
-        const shortM = rest.match(/^~(?:[ABDE][1-8]|C[12]?|[1-8]d?)(?:\([+-]?\d+(?:\.\d+)?\))?/);
-        if (shortM) {
-          if (shouldStrip('other')) {
-            removedCount++;
-            i += shortM[0].length;
-            continue;
-          }
-          out += shortM[0];
-          i += shortM[0].length;
-          continue;
-        }
+        out += source.slice(i, close + 1);
+        i = close + 1;
+        continue;
       }
     }
     out += source[i++];

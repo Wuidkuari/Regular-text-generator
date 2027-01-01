@@ -177,6 +177,8 @@ export interface GenerationResult {
   hoistedDiv: number | null;
   /** Optional Arg Pre-Advance SV preview samples (keyed by ARG_PRE_VAR_ID) */
   argPreSamples?: SamplePoint[];
+  /** Optional Arg Post-Hit SV preview samples (keyed by ARG_POST_VAR_ID) */
+  argPostHitSamples?: SamplePoint[];
   /** Optional Arg Pre-Advance SV computed ending value (for live sync with post-pre constant SV) */
   argPreEndSv?: number;
   /** Optional Arg Pre-Advance actual duration in seconds */

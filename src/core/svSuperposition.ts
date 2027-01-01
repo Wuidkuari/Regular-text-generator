@@ -263,6 +263,27 @@ export function computeAqFuncPairPeak(
   return jumpSvSec / effDt;
 }
 
+/**
+ * Compute delta SV `V_delta` for a single-sided Alpha SV transition on ONE pulse slot (`dt`):
+ * - `side === 'rise'` (fall disabled): `B -> B + V_delta` via `ease`, extra integral = `V_delta * dt * mean(ease)`
+ * - `side === 'fall'` (rise disabled): `B + V_delta -> B` via `ease`, extra integral = `V_delta * dt * (1 - mean(ease))`
+ * Guarantees exact same displacement integral `jumpSvSec` as the constant or two-sided pulse.
+ */
+export function computeAqSingleFuncDelta(
+  jumpSvSec: number,
+  dt: number,
+  ease: string,
+  side: 'rise' | 'fall'
+): number {
+  const mean = meanAlphaBuiltInEasing(ease);
+  const effWeight = side === 'rise' ? mean : 1 - mean;
+  const effDt = dt * effWeight;
+  if (!Number.isFinite(effDt) || Math.abs(effDt) < 1e-6) {
+    return jumpSvSec / Math.max(1e-9, dt);
+  }
+  return jumpSvSec / effDt;
+}
+
 // =========================================================================
 // 2. Exact Rational Helpers (compatible with `Rat` in argConverter.ts)
 // =========================================================================

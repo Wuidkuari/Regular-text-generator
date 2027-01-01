@@ -58,6 +58,8 @@ import {
 
 export const ARG_VAR_ID = 'arg_val';
 export const ARG_PRE_VAR_ID = 'arg_pre_val';
+export const ARG_POST_VAR_ID = 'arg_post_val';
+export type ArgCurveTarget = 'main' | 'pre' | 'post';
 
 export type ArgControlMode = 'sv_direct' | 'note_position';
 export type ArgSvSynthesisMode = 'sv_func' | 'sampled';
@@ -199,16 +201,27 @@ export function createDefaultArgPreAdvanceConfig(): ArgPreAdvanceConfig {
   };
 }
 
-export function cloneArgPreAdvanceConfig(pre: ArgPreAdvanceConfig): ArgPreAdvanceConfig {
+export function cloneArgPreAdvanceConfig(pre?: ArgPreAdvanceConfig): ArgPreAdvanceConfig {
+  const base = createDefaultArgPreAdvanceConfig();
+  if (!pre) return base;
+  const ch = pre.channel ?? base.channel;
   return {
+    ...base,
     ...pre,
     channel: {
-      ...pre.channel,
-      bezierAnchors: pre.channel.bezierAnchors.map((a) => ({
-        ...a,
-        inHandle: { ...a.inHandle },
-        outHandle: { ...a.outHandle },
-      })),
+      ...base.channel,
+      ...ch,
+      bezierAnchors: Array.isArray(ch.bezierAnchors)
+        ? ch.bezierAnchors.map((a) => ({
+            ...a,
+            inHandle: { ...a.inHandle },
+            outHandle: { ...a.outHandle },
+          }))
+        : base.channel.bezierAnchors.map((a) => ({
+            ...a,
+            inHandle: { ...a.inHandle },
+            outHandle: { ...a.outHandle },
+          })),
     },
   };
 }
@@ -287,12 +300,29 @@ export interface ArgConvertConfig {
   formula: string;
   /** In 'note_position' + 'formula' mode, shift by constant C so f(1) == destroyRadius */
   alignFormulaEndToDestroy: boolean;
+  /** Optional Post-Hit SV ("击打后 SV", direct SV curve/formula only; spans group's 1st slot -> last note end) */
+  postHitEnabled: boolean;
+  postHitMode: 'curve' | 'formula';
+  postHitChannel: CurveChannelConfig;
+  postHitFormula: string;
   precision: number;
   wrapMode: WrapMode;
   wrapItemsPerLine: number;
   wrapMaxCharsPerLine: number;
   wrapPreserveItems: boolean;
   randomSeed: number;
+}
+
+export function createDefaultArgPostHitChannel(): CurveChannelConfig {
+  const lin = EASING_MAP['linear'] ?? EASINGS[0];
+  return {
+    easingId: lin.id,
+    power: 2,
+    leftValue: 1,
+    rightValue: 1,
+    useBezierEdit: false,
+    bezierAnchors: createAnchorsFromEasing(lin, 2),
+  };
 }
 
 export function createDefaultArgConvertConfig(): ArgConvertConfig {
@@ -330,6 +360,10 @@ export function createDefaultArgConvertConfig(): ArgConvertConfig {
     },
     formula: 't',
     alignFormulaEndToDestroy: true,
+    postHitEnabled: false,
+    postHitMode: 'curve',
+    postHitChannel: createDefaultArgPostHitChannel(),
+    postHitFormula: '1',
     precision: 3,
     wrapMode: 'items',
     wrapItemsPerLine: 0,
@@ -340,18 +374,44 @@ export function createDefaultArgConvertConfig(): ArgConvertConfig {
 }
 
 export function cloneArgConvertConfig(cfg: ArgConvertConfig): ArgConvertConfig {
+  const base = createDefaultArgConvertConfig();
+  const ch = cfg.channel ?? base.channel;
+  const postCh = cfg.postHitChannel ?? base.postHitChannel;
   return {
+    ...base,
     ...cfg,
     sourceSvCombineMode: cfg.sourceSvCombineMode === 'add' ? 'add' : 'multiply',
-    targets: [...cfg.targets],
+    targets: Array.isArray(cfg.targets) ? [...cfg.targets] : [...base.targets],
     preAdvance: cloneArgPreAdvanceConfig(cfg.preAdvance),
     channel: {
-      ...cfg.channel,
-      bezierAnchors: cfg.channel.bezierAnchors.map((a) => ({
-        ...a,
-        inHandle: { ...a.inHandle },
-        outHandle: { ...a.outHandle },
-      })),
+      ...base.channel,
+      ...ch,
+      bezierAnchors: Array.isArray(ch.bezierAnchors)
+        ? ch.bezierAnchors.map((a) => ({
+            ...a,
+            inHandle: { ...a.inHandle },
+            outHandle: { ...a.outHandle },
+          }))
+        : base.channel.bezierAnchors.map((a) => ({
+            ...a,
+            inHandle: { ...a.inHandle },
+            outHandle: { ...a.outHandle },
+          })),
+    },
+    postHitChannel: {
+      ...base.postHitChannel,
+      ...postCh,
+      bezierAnchors: Array.isArray(postCh.bezierAnchors)
+        ? postCh.bezierAnchors.map((a) => ({
+            ...a,
+            inHandle: { ...a.inHandle },
+            outHandle: { ...a.outHandle },
+          }))
+        : base.postHitChannel.bezierAnchors.map((a) => ({
+            ...a,
+            inHandle: { ...a.inHandle },
+            outHandle: { ...a.outHandle },
+          })),
     },
   };
 }
@@ -2348,9 +2408,17 @@ export function generateArgConvertResult(
       ? Math.max(-4.8, Math.min(4.8, cfg.destroyRadius))
       : DEFAULT_DESTROY_RADIUS;
 
-    if (cfg.preAdvance.controlMode === 'note_position') {
-      const rawRefIdx = Number.isFinite(cfg.preAdvance.refNoteIndex)
-        ? Math.round(cfg.preAdvance.refNoteIndex)
+    // Share the single top-level SV output mode (`svSynthesisMode` / `sampleDiv` / `maxFuncDiv`) across Pre-Advance, Main, and Post-Hit!
+    const unifiedPreStageCfg: ArgPreAdvanceConfig = {
+      ...cfg.preAdvance,
+      svSynthesisMode: cfg.svSynthesisMode,
+      sampleDiv: cfg.sampleDiv,
+      maxFuncDiv: cfg.maxFuncDiv,
+    };
+
+    if (unifiedPreStageCfg.controlMode === 'note_position') {
+      const rawRefIdx = Number.isFinite(unifiedPreStageCfg.refNoteIndex)
+        ? Math.round(unifiedPreStageCfg.refNoteIndex)
         : 1;
       const effRefIdx =
         migratedNoteRefs.length === 0
@@ -2360,7 +2428,7 @@ export function generateArgConvertResult(
       if (effRefIdx === 0) {
         preTargetEndR = preDestroyR;
         const res = synthesizeArgSvStage({
-          stage: cfg.preAdvance,
+          stage: unifiedPreStageCfg,
           bpm,
           baseRingSpeed,
           precision,
@@ -2401,7 +2469,7 @@ export function generateArgConvertResult(
           preTargetEndR =
             effDestroyR - effPosDir * vEff * (refNote.waitSec * postSv + fixedPostSec);
           const res = synthesizeArgSvStage({
-            stage: cfg.preAdvance,
+            stage: unifiedPreStageCfg,
             bpm,
             baseRingSpeed,
             precision,
@@ -2423,7 +2491,7 @@ export function generateArgConvertResult(
             preTargetEndR =
               effDestroyR - effPosDir * vEff * (refNote.waitSec * postSvEst + fixedPostSec);
             const res = synthesizeArgSvStage({
-              stage: cfg.preAdvance,
+              stage: unifiedPreStageCfg,
               bpm,
               baseRingSpeed,
               precision,
@@ -2448,7 +2516,7 @@ export function generateArgConvertResult(
       }
     } else {
       const res = synthesizeArgSvStage({
-        stage: cfg.preAdvance,
+        stage: unifiedPreStageCfg,
         bpm,
         baseRingSpeed,
         precision,
@@ -2463,6 +2531,125 @@ export function generateArgConvertResult(
       preStage = res;
     }
   }
+
+  // 2c. Prepare optional Post-Hit SV ("击打后 SV", direct SV curve/formula only)
+  let postHitEval: ((t: number) => { val: number; raw: number }) | null = null;
+  let argPostHitSamples: SamplePoint[] | undefined;
+  if (cfg.postHitEnabled) {
+    if (cfg.postHitMode === 'formula') {
+      const compiled = compileMathExpression(cfg.postHitFormula, { allowedVars: ['t'] });
+      if (!compiled.ok) {
+        formulaErrors[ARG_POST_VAR_ID] = compiled.error;
+        return makeError(`击打后 SV 公式语法错误：${compiled.error}`);
+      }
+      postHitEval = (t: number) => {
+        const y = compiled.evaluate({ t }, cfg.randomSeed);
+        if (!Number.isFinite(y)) throw new Error(`击打后 SV 公式在 t=${t.toFixed(3)} 处无效`);
+        return { val: y, raw: y };
+      };
+    } else {
+      const postCh = cfg.postHitChannel;
+      const postEasing = EASING_MAP[postCh.easingId] ?? EASINGS[0];
+      postHitEval = (t: number) => {
+        const raw = postCh.useBezierEdit
+          ? evaluatePiecewiseBezier(postCh.bezierAnchors, t)
+          : postEasing.fn(t, postCh.power);
+        return { val: postCh.leftValue + (postCh.rightValue - postCh.leftValue) * raw, raw };
+      };
+    }
+    try {
+      const postSamples: SamplePoint[] = [];
+      const steps = 64;
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        const { val, raw } = postHitEval(t);
+        postSamples.push({
+          index: i,
+          t,
+          rawMap: { [ARG_POST_VAR_ID]: raw },
+          valMap: { [ARG_POST_VAR_ID]: val },
+          rgbMap: {},
+        });
+      }
+      argPostHitSamples = postSamples;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '击打后 SV 曲线计算失败';
+      formulaErrors[ARG_POST_VAR_ID] = msg;
+      return makeError(msg);
+    }
+  }
+
+  const synthesizePostHitEventsForSpan = (spanRat: Rat): SynthesizedSvEventSpec[] => {
+    if (!postHitEval || spanRat.n <= 0) return [];
+    const useSvFunc = cfg.svSynthesisMode === 'sv_func';
+    const postCh = cfg.postHitMode === 'curve' ? cfg.postHitChannel : null;
+    const postEasing = postCh ? (EASING_MAP[postCh.easingId] ?? EASINGS[0]) : null;
+
+    if (useSvFunc) {
+      if (postCh && postEasing && !postCh.useBezierEdit) {
+        const v0Str = formatCleanNum(postCh.leftValue, precision);
+        const v1Str = formatCleanNum(postCh.rightValue, precision);
+        if (v0Str === v1Str) {
+          return [{ offset: rat(0, 1), svExpr: v0Str }];
+        }
+        const alphaFunc = mapEasingToAlphaTransition(postEasing.id, postCh.power);
+        if (alphaFunc) {
+          const pSuffix =
+            alphaFunc.power !== undefined ? `,${formatCleanNum(alphaFunc.power, 4)}` : '';
+          return [
+            {
+              offset: rat(0, 1),
+              svExpr: `(${v0Str},${v1Str},${spanRat.d}:${spanRat.n},${alphaFunc.fnName}${pSuffix})`,
+            },
+          ];
+        }
+      }
+      const maxFuncDiv = Math.max(4, Math.min(4096, Math.round(Number(cfg.maxFuncDiv) || 64)));
+      const exactAlign = maxFuncDiv % spanRat.d === 0;
+      const totalTicks = exactAlign
+        ? Math.max(1, Math.round((spanRat.n * maxFuncDiv) / spanRat.d))
+        : Math.max(1, Math.round(ratToNum(spanRat) * maxFuncDiv));
+      const fitted = fitDirectSvToAlphaFunctions({
+        evalSv: (u: number) => postHitEval!(u).val,
+        totalTicks,
+        maxFuncDiv,
+        precision,
+      });
+      const out: SynthesizedSvEventSpec[] = [];
+      for (const seg of fitted.segments) {
+        const offset = rat(seg.startTick, maxFuncDiv);
+        if (ratCmp(offset, spanRat) >= 0) break;
+        const v0Str = formatCleanNum(seg.v0, precision);
+        const v1Str = formatCleanNum(seg.v1, precision);
+        const svExpr =
+          seg.funcName === 'const' || v0Str === v1Str
+            ? v0Str
+            : `(${v0Str},${v1Str},${seg.durDen}:${seg.durNum},${seg.funcName})`;
+        out.push({ offset, svExpr });
+      }
+      return out;
+    }
+
+    // Discrete sampled mode over spanRat using shared cfg.sampleDiv
+    const sampleDiv = Math.max(1, Math.min(4096, Math.round(Number(cfg.sampleDiv) || 64)));
+    const exactAlign = sampleDiv % spanRat.d === 0;
+    const steps = exactAlign
+      ? Math.max(1, Math.round((spanRat.n * sampleDiv) / spanRat.d))
+      : Math.max(1, Math.ceil(ratToNum(spanRat) * sampleDiv - 1e-9));
+    const out: SynthesizedSvEventSpec[] = [];
+    let prevStr = '';
+    for (let k = 0; k < steps; k++) {
+      const offset = rat(k, sampleDiv);
+      if (ratCmp(offset, spanRat) >= 0) break;
+      const u = steps <= 1 ? 0 : Math.min(1, k / (steps - 1));
+      const svStr = formatCleanNum(postHitEval(u).val, precision);
+      if (k === 0 || svStr !== prevStr) {
+        out.push({ offset, svExpr: svStr });
+        prevStr = svStr;
+      }
+    }
+    return out;
+  };
 
   const leadRat = mainStage.durRat;
   const preRat = preStage ? preStage.durRat : rat(0, 1);
@@ -2618,15 +2805,29 @@ export function generateArgConvertResult(
       }
 
       const hasMultipleSlotsInGroup = lastMigratedIdx > startIdx;
-      const needPosPostRestore =
-        isPosMode &&
-        hasMultipleSlotsInGroup &&
-        Math.abs(mainStage.endSvValue - 1) > 1e-4;
-      if (needPosPostRestore) {
-        presetSvEvents.push({
-          pos: ratAdd(bodyShiftRat, stParsed.slots[startIdx].pos),
-          svExpr: '1',
-        });
+      const groupFirstHitPos = ratAdd(bodyShiftRat, stParsed.slots[startIdx].pos);
+      const postHitSpanRat = ratSub(streamEndPos, groupFirstHitPos);
+      const appliedPostHitSv = cfg.postHitEnabled && postHitSpanRat.n > 0;
+
+      if (appliedPostHitSv) {
+        const postEvents = synthesizePostHitEventsForSpan(postHitSpanRat);
+        for (const pEv of postEvents) {
+          presetSvEvents.push({
+            pos: ratAdd(groupFirstHitPos, pEv.offset),
+            svExpr: pEv.svExpr,
+          });
+        }
+      } else {
+        const needPosPostRestore =
+          isPosMode &&
+          hasMultipleSlotsInGroup &&
+          Math.abs(mainStage.endSvValue - 1) > 1e-4;
+        if (needPosPostRestore) {
+          presetSvEvents.push({
+            pos: groupFirstHitPos,
+            svExpr: '1',
+          });
+        }
       }
 
       emitComposedStreamSvTags({
@@ -2911,6 +3112,7 @@ export function generateArgConvertResult(
     hoistedBpm: bpm,
     hoistedDiv: parsed.slots[0]?.div ?? cfg.fallbackDiv,
     argPreSamples: preStage ? preStage.samples : undefined,
+    argPostHitSamples,
     argPreEndSv: preStage ? preStage.endSvValue : undefined,
     argPreDurSec: preStage ? preStage.durSec : undefined,
     argActiveNoteCount: totalMigratedNotes,

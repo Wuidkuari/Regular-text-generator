@@ -312,29 +312,62 @@ export const SpacingConfigSection: React.FC<SpacingConfigSectionProps> = ({
     spacingConfig.randomSeed,
   ]);
 
-  const s2AlignGhost = useMemo(() => {
+  const s2SpacingLinkGhost = useMemo(() => {
     const st = spacingConfig.stage2;
     if (
       spacingConfig.syncAfterFirstHit ||
-      st.overallControlMode !== 'note_position' ||
-      st.overallMode !== 'formula' ||
-      !st.alignOverallFormulaToDestroy
+      !spacingConfig.stage2LinkPrev ||
+      st.spacingMode !== 'formula'
+    ) {
+      return null;
+    }
+    const compiled = compileMathExpression(st.spacingFormula, { allowedVars: ['t'] });
+    if (!compiled.ok) return null;
+    try {
+      const f0 = compiled.evaluate({ t: 0 }, spacingConfig.randomSeed);
+      if (!Number.isFinite(f0)) return null;
+      const targetStart = Number.isFinite(spacingStage1SpacingEnd)
+        ? spacingStage1SpacingEnd
+        : spacingConfig.stage1.spacingChannel.rightValue;
+      return formatAlignOffsetGhost(targetStart - f0);
+    } catch {
+      return null;
+    }
+  }, [
+    spacingConfig.syncAfterFirstHit,
+    spacingConfig.stage2LinkPrev,
+    spacingConfig.stage2.spacingMode,
+    spacingConfig.stage2.spacingFormula,
+    spacingConfig.stage1.spacingChannel.rightValue,
+    spacingStage1SpacingEnd,
+    spacingConfig.randomSeed,
+  ]);
+
+  const s2OverallLinkGhost = useMemo(() => {
+    const st = spacingConfig.stage2;
+    if (
+      spacingConfig.syncAfterFirstHit ||
+      !spacingConfig.stage2LinkPrev ||
+      st.overallMode !== 'formula'
     ) {
       return null;
     }
     const compiled = compileMathExpression(st.overallFormula, { allowedVars: ['t'] });
     if (!compiled.ok) return null;
     try {
-      const fRef = compiled.evaluate({ t: spacingStage2RefHitT }, spacingConfig.randomSeed);
-      if (!Number.isFinite(fRef)) return null;
-      return formatAlignOffsetGhost(st.destroyRadius - fRef);
+      const f0 = compiled.evaluate({ t: 0 }, spacingConfig.randomSeed);
+      if (!Number.isFinite(f0)) return null;
+      const targetStart = Number.isFinite(spacingStage1EndSv) ? spacingStage1EndSv : 1;
+      return formatAlignOffsetGhost(targetStart - f0);
     } catch {
       return null;
     }
   }, [
     spacingConfig.syncAfterFirstHit,
-    spacingConfig.stage2,
-    spacingStage2RefHitT,
+    spacingConfig.stage2LinkPrev,
+    spacingConfig.stage2.overallMode,
+    spacingConfig.stage2.overallFormula,
+    spacingStage1EndSv,
     spacingConfig.randomSeed,
   ]);
 
@@ -410,14 +443,26 @@ export const SpacingConfigSection: React.FC<SpacingConfigSectionProps> = ({
     const spEasing = EASING_MAP[spCh.easingId] ?? EASINGS[0];
     const ovCh = st.overallChannel;
     const ovEasing = EASING_MAP[ovCh.easingId] ?? EASINGS[0];
-    const isOvPos = st.overallControlMode === 'note_position';
+    const isOvPos = isS1 && st.overallControlMode === 'note_position';
+    const isS2Linked = !isS1 && Boolean(spacingConfig.stage2LinkPrev);
+    const linkedS2SpStart = Number(
+      (Number.isFinite(spacingStage1SpacingEnd)
+        ? spacingStage1SpacingEnd
+        : spacingConfig.stage1.spacingChannel.rightValue
+      ).toFixed(4)
+    );
+    const linkedS2OvStart = Number(
+      (Number.isFinite(spacingStage1EndSv) ? spacingStage1EndSv : 1).toFixed(
+        spacingConfig.precision
+      )
+    );
     const spFormulaErr = formulaErrors[spVarId];
     const ovFormulaErr = formulaErrors[ovVarId];
     const clampedRef =
       spacingActiveNoteCount <= 0
         ? 0
         : Math.max(0, Math.min(spacingActiveNoteCount, Math.round(st.refNoteIndex ?? (isS1 ? 1 : 2))));
-    const alignGhost = isS1 ? s1AlignGhost : s2AlignGhost;
+    const alignGhost = isS1 ? s1AlignGhost : s2OverallLinkGhost;
 
     return (
       <>
@@ -561,17 +606,29 @@ export const SpacingConfigSection: React.FC<SpacingConfigSectionProps> = ({
                   <label className="field-label" htmlFor={`input-spc-${stageKey}-sp-left`}>
                     起始间距比例
                   </label>
-                  <NumericInput
-                    id={`input-spc-${stageKey}-sp-left`}
-                    className="dark-input"
-                    value={spCh.leftValue}
-                    mode="decimal"
-                    allowNegative
-                    fallback={isS1 ? 0 : 1}
-                    onCommit={(leftValue) =>
-                      onStageChannelChange(stageKey, 'spacingChannel', { leftValue })
-                    }
-                  />
+                  {isS2Linked ? (
+                    <input
+                      id={`input-spc-${stageKey}-sp-left`}
+                      type="text"
+                      className="dark-input locked-input"
+                      value={String(linkedS2SpStart)}
+                      disabled
+                      readOnly
+                      title="已勾选“衔接前一段变速”，自动同步为击打前音符间距曲线的结束值"
+                    />
+                  ) : (
+                    <NumericInput
+                      id={`input-spc-${stageKey}-sp-left`}
+                      className="dark-input"
+                      value={spCh.leftValue}
+                      mode="decimal"
+                      allowNegative
+                      fallback={isS1 ? 0 : 1}
+                      onCommit={(leftValue) =>
+                        onStageChannelChange(stageKey, 'spacingChannel', { leftValue })
+                      }
+                    />
+                  )}
                 </div>
                 <div className="field-group">
                   <label className="field-label" htmlFor={`input-spc-${stageKey}-sp-right`}>
@@ -629,6 +686,8 @@ export const SpacingConfigSection: React.FC<SpacingConfigSectionProps> = ({
                 prefixColorClass="var-x"
                 availableVars={['t']}
                 error={spFormulaErr}
+                suffixGhostText={!isS1 ? s2SpacingLinkGhost : null}
+                suffixGhostTitle="自动计算的偏移常数，使击打后间距函数起始值衔接前一段"
                 onChange={(spacingFormula) => {
                   onActiveCurveTargetChange(spacingTarget);
                   onStageChange(stageKey, { spacingFormula });
@@ -658,31 +717,33 @@ export const SpacingConfigSection: React.FC<SpacingConfigSectionProps> = ({
             </div>
           </div>
 
-          <div className="field-group">
-            <div className="field-label-row">
-              <span className="field-label">调控方式</span>
-              <div className="mini-segment" role="tablist" aria-label={`${stageTag}整体调控方式`}>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={!isOvPos}
-                  className={`mini-seg-btn seg-cyan ${!isOvPos ? 'active' : ''}`}
-                  onClick={() => handleSwitchStageOverallMode(stageKey, 'sv_direct')}
-                >
-                  直接调控 SV
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={isOvPos}
-                  className={`mini-seg-btn seg-cyan ${isOvPos ? 'active' : ''}`}
-                  onClick={() => handleSwitchStageOverallMode(stageKey, 'note_position')}
-                >
-                  音符位置调控
-                </button>
+          {isS1 && (
+            <div className="field-group">
+              <div className="field-label-row">
+                <span className="field-label">调控方式</span>
+                <div className="mini-segment" role="tablist" aria-label={`${stageTag}整体调控方式`}>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={!isOvPos}
+                    className={`mini-seg-btn seg-cyan ${!isOvPos ? 'active' : ''}`}
+                    onClick={() => handleSwitchStageOverallMode(stageKey, 'sv_direct')}
+                  >
+                    直接调控 SV
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={isOvPos}
+                    className={`mini-seg-btn seg-cyan ${isOvPos ? 'active' : ''}`}
+                    onClick={() => handleSwitchStageOverallMode(stageKey, 'note_position')}
+                  >
+                    音符位置调控
+                  </button>
+                </div>
               </div>
             </div>
-          </div>
+          )}
 
           <div className="field-group">
             <div className="field-label-row">
@@ -903,17 +964,29 @@ export const SpacingConfigSection: React.FC<SpacingConfigSectionProps> = ({
                   <label className="field-label" htmlFor={`input-spc-${stageKey}-ov-left`}>
                     {isOvPos ? '起点位置' : '起始 SV'}
                   </label>
-                  <NumericInput
-                    id={`input-spc-${stageKey}-ov-left`}
-                    className="dark-input"
-                    value={ovCh.leftValue}
-                    mode="decimal"
-                    allowNegative
-                    fallback={isOvPos ? -1.275 : 1}
-                    onCommit={(leftValue) =>
-                      onStageChannelChange(stageKey, 'overallChannel', { leftValue })
-                    }
-                  />
+                  {isS2Linked ? (
+                    <input
+                      id={`input-spc-${stageKey}-ov-left`}
+                      type="text"
+                      className="dark-input locked-input"
+                      value={String(linkedS2OvStart)}
+                      disabled
+                      readOnly
+                      title="已勾选“衔接前一段变速”，自动同步为击打前整体变速的结束 SV"
+                    />
+                  ) : (
+                    <NumericInput
+                      id={`input-spc-${stageKey}-ov-left`}
+                      className="dark-input"
+                      value={ovCh.leftValue}
+                      mode="decimal"
+                      allowNegative
+                      fallback={isOvPos ? -1.275 : 1}
+                      onCommit={(leftValue) =>
+                        onStageChannelChange(stageKey, 'overallChannel', { leftValue })
+                      }
+                    />
+                  )}
                 </div>
                 <div className="field-group">
                   <label className="field-label" htmlFor={`input-spc-${stageKey}-ov-right`}>
@@ -1022,8 +1095,12 @@ export const SpacingConfigSection: React.FC<SpacingConfigSectionProps> = ({
                 prefixColorClass="var-x"
                 availableVars={['t']}
                 error={ovFormulaErr}
-                suffixGhostText={isOvPos ? alignGhost : null}
-                suffixGhostTitle="自动计算的偏移常数"
+                suffixGhostText={isOvPos || isS2Linked ? alignGhost : null}
+                suffixGhostTitle={
+                  isS2Linked
+                    ? '自动计算的偏移常数，使击打后整体 SV 函数起始值衔接前一段'
+                    : '自动计算的偏移常数'
+                }
                 onChange={(overallFormula) => {
                   onActiveCurveTargetChange(overallTarget);
                   onStageChange(stageKey, { overallFormula });
@@ -1671,7 +1748,7 @@ export const SpacingConfigSection: React.FC<SpacingConfigSectionProps> = ({
             {spacingConfig.syncAfterFirstHit && <Check size={11} strokeWidth={3} />}
           </span>
           <span className="preserve-check-label">
-            第一个音符被击打后变速与前一段变速结束时一致
+            首个音符被击打后变速与前一段变速结束时一致
           </span>
         </label>
         {spacingConfig.syncAfterFirstHit && (
@@ -1684,8 +1761,32 @@ export const SpacingConfigSection: React.FC<SpacingConfigSectionProps> = ({
         )}
       </div>
 
-      {/* Stage 2 (After 1st Note Hit): Only shown when syncAfterFirstHit is UNCHECKED */}
-      {!spacingConfig.syncAfterFirstHit && renderStagePair('stage2')}
+      {/* Stage 2 (After 1st Note Hit): Link-Previous checkbox + curves */}
+      {!spacingConfig.syncAfterFirstHit && (
+        <>
+          <div className="field-group">
+            <label
+              className="preserve-check"
+              title={'勾选后击打后音符间距起始比例与整体 SV 起始值分别自动锁定为击打前两段曲线的结束值（函数模式下自动添加偏移常数使起始值无缝衔接）'}
+            >
+              <input
+                type="checkbox"
+                checked={spacingConfig.stage2LinkPrev}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  playToggle(next);
+                  onSpacingChange({ stage2LinkPrev: next });
+                }}
+              />
+              <span className="preserve-check-box" aria-hidden="true">
+                {spacingConfig.stage2LinkPrev && <Check size={11} strokeWidth={3} />}
+              </span>
+              <span className="preserve-check-label">衔接前一段变速</span>
+            </label>
+          </div>
+          {renderStagePair('stage2')}
+        </>
+      )}
 
       {/* Precision */}
       <div className="field-group">

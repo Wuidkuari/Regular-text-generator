@@ -2437,17 +2437,10 @@ function stripBalancedInheritance(
         i = close + 1;
         continue;
       }
-      // Shorthand trajectory/radius inheritance: `~5`, `~5d`, `~B1`, `~C1(0.5)`
-      const rest = rawTok.slice(i);
-      const shortM = rest.match(/^~(?:[ABDE][1-8]|C[12]?|[1-8]d?)(?:\([+-]?\d+(?:\.\d+)?\))?/);
-      if (shortM) {
-        i += shortM[0].length;
-        continue;
-      }
       issues.push({
         severity: 'error',
         code: 'syntax',
-        message: `皮肤继承语法错误：“${snippet(rawTok)}”`,
+        message: `继承语法错误（请使用 ~[...] 形式）：“${snippet(rawTok)}”`,
       });
       return { tok: rawTok, ok: false };
     }
@@ -2702,7 +2695,16 @@ function validateOutsideChartSlot(
     }
 
     const isTouch = /^(?:[ABDE][1-8]|C[12]?)(?:[fhmxb]|\[[^\]]+\])*$/.test(tok);
-    const isMultiTap = /^[1-8]{2,8}$/.test(tok);
+    // Shorthand adjacent ring taps without '/' ONLY support 2-key each (e.g. `12`, `11`); 3+ digits require '/'
+    if (/^[1-8]{3,}$/.test(tok)) {
+      issues.push({
+        severity: 'error',
+        code: 'syntax',
+        message: `连写无“/”音符仅支持最多 2 个按键双押，3 个及以上请用“/”分隔：“${snippet(rawTok)}”`,
+      });
+      continue;
+    }
+    const isMultiTap = /^[1-8]{2}$/.test(tok);
     // Modifiers (b/x/h/f/$/!/?/@/m/d) are valid both before and after [duration] on holds & slides
     const isButtonNote =
       /^[1-8][bxhf$!?@md]*(?:\[[^\]]+\][bxhf$!?@md]*)?(?:(?:(?:pp|qq|[-^v<>pqszVw])[1-8]+[bxhf$!?@md]*(?:\[[^\]]+\][bxhf$!?@md]*)?)+(?:\*(?:(?:pp|qq|[-^v<>pqszVw])[1-8]+[bxhf$!?@md]*(?:\[[^\]]+\][bxhf$!?@md]*)?)+)*)?$/.test(
@@ -2962,9 +2964,22 @@ function analyzeSerializedChart(
 
       if (ch === '<' && !isSimaiSlideAngle(slot, i)) {
         lineHasNonWs = true;
+        flushOutsideLine(curLine);
         const close = slot.indexOf('>', i + 1);
         const nextOpen = findNextAlphaOpen(slot, i + 1);
         const nextNl = slot.indexOf('\n', i + 1);
+        if (slotHadNonMarkerContent && close !== -1 && (nextNl === -1 || close < nextNl)) {
+          const tagAbsStart = entry.charStart + i;
+          const tagAbsEnd = entry.charStart + close + 1;
+          slotIssues.push({
+            severity: 'error',
+            code: 'syntax',
+            message: `效果指令不能位于音符之后，请置于音符之前：“${snippet(slot.slice(i, close + 1))}”`,
+            localLine: curLine,
+            charStart: tagAbsStart,
+            charEnd: tagAbsEnd,
+          });
+        }
 
         if (
           nextNl !== -1 &&
@@ -3419,35 +3434,25 @@ export function computeAlphaCharColors(text: string): AlphaSyntaxColorKind[] {
         continue;
       }
     }
-    // Skin / trajectory / radius inheritance ~[...] (supports nested brackets) or ~5d
-    if (text[i] === '~') {
-      if (i + 1 < len && text[i + 1] === '[') {
-        let depth = 0;
-        let close = -1;
-        for (let k = i + 1; k < len; k++) {
-          if (text[k] === '\n') break;
-          if (text[k] === '[') depth++;
-          else if (text[k] === ']') {
-            depth--;
-            if (depth === 0) {
-              close = k;
-              break;
-            }
+    // Skin / trajectory / touch-distance inheritance ~[...] (supports nested brackets)
+    if (text[i] === '~' && i + 1 < len && text[i + 1] === '[') {
+      let depth = 0;
+      let close = -1;
+      for (let k = i + 1; k < len; k++) {
+        if (text[k] === '\n') break;
+        if (text[k] === '[') depth++;
+        else if (text[k] === ']') {
+          depth--;
+          if (depth === 0) {
+            close = k;
+            break;
           }
         }
-        if (close !== -1) {
-          borrowSpans.push([i, close + 1]);
-          i = close + 1;
-          continue;
-        }
-      } else {
-        const rest = text.slice(i);
-        const borrowM = rest.match(/^~(?:[ABDE][1-8]|C[12]?|[1-8]d?)(?:\([+-]?\d+(?:\.\d+)?\))?/);
-        if (borrowM) {
-          borrowSpans.push([i, i + borrowM[0].length]);
-          i += borrowM[0].length;
-          continue;
-        }
+      }
+      if (close !== -1) {
+        borrowSpans.push([i, close + 1]);
+        i = close + 1;
+        continue;
       }
     }
     // Overlay directive markers `@* ... *@` and single-line line-start `@`
